@@ -30,7 +30,7 @@ window.BOOK_TOC = [
       { id: "p2-02-scaling-traffic", title: "Scaling & Traffic: Load Balancers, Proxies, Gateways, Rate Limits", mins: 80 },
       { id: "p2-03-caching-redis", title: "Caching Strategies & Redis Internals", mins: 80 },
       { id: "p2-04-databases-indexing", title: "Database Selection, SQL vs NoSQL, Indexing & Query Optimization", mins: 90 },
-      { id: "p2-05-replication-sharding", planned: true, title: "Replication, Partitioning & Sharding", mins: 80 },
+      { id: "p2-05-replication-sharding", title: "Replication, Partitioning & Sharding", mins: 80 },
       { id: "p2-06-consistency-transactions", title: "Consistency, CAP, Distributed Transactions, Sagas, Outbox & Idempotency", mins: 100 },
       { id: "p2-07-kafka-event-driven", title: "Kafka Internals, Message Queues & Event-Driven Architecture", mins: 110 },
       { id: "p2-08-microservices-resilience", title: "Microservices, Discovery, Circuit Breakers & Distributed Locks", mins: 90 },
@@ -48,7 +48,7 @@ window.BOOK_TOC = [
       { id: "p3-01-complexity-arrays-hashing", title: "Complexity, Arrays, Strings & Hashing", mins: 70 },
       { id: "p3-02-linked-lists-stacks-queues", title: "Linked Lists, Stacks, Queues & Monotonic Structures", mins: 60 },
       { id: "p3-03-two-pointers-window-search", title: "Two Pointers, Sliding Window, Sorting & Binary Search", mins: 80 },
-      { id: "p3-04-trees-heaps-tries", planned: true, title: "Trees, BSTs, Heaps & Tries", mins: 80 },
+      { id: "p3-04-trees-heaps-tries", title: "Trees, BSTs, Heaps & Tries", mins: 80 },
       { id: "p3-05-graphs", planned: true, title: "Graphs: Traversal, Topological Sort, Union-Find & Shortest Paths", mins: 90 },
       { id: "p3-06-recursion-backtracking-greedy", planned: true, title: "Recursion, Backtracking & Greedy", mins: 70 },
       { id: "p3-07-dynamic-programming", planned: true, title: "Dynamic Programming", mins: 100 },
@@ -104,7 +104,7 @@ window.BOOK_TOC = [
       { id: "p8-01-llm-foundations", title: "LLM Foundations: Training, Tokenization, Context & Sampling", mins: 90 },
       { id: "p8-02-prompting-structured-tools", title: "Prompt Engineering, Structured Outputs, Tool Use & LLM APIs", mins: 90 },
       { id: "p8-03-models-finetuning-quantization", title: "Model Selection, Open Models, Fine-Tuning, LoRA/QLoRA & Quantization", mins: 90 },
-      { id: "p8-04-rag-retrieval", planned: true, title: "RAG: Chunking, Vector Databases, Hybrid Search, Reranking & Evaluation", mins: 120 },
+      { id: "p8-04-rag-retrieval", title: "RAG: Chunking, Vector Databases, Hybrid Search, Reranking & Evaluation", mins: 120 },
       { id: "p8-05-llm-reliability-operations", planned: true, title: "Hallucination, Guardrails, Evaluation, Observability, Cost & Multimodal", mins: 90 },
       { id: "p8-06-agents-mcp-security", planned: true, title: "Agentic AI, Multi-Agent Systems, MCP & AI Application Security", mins: 100 },
       { id: "p8-07-projects-knowledge-support-search", title: "Projects I: Document Q&A, Knowledge Assistant, Support Platform, AI Search", mins: 130 },
@@ -139,7 +139,7 @@ window.BOOK_TOC = [
       { id: "p11-02-identity-oauth-oidc-jwt", title: "Authentication, Authorization, OAuth 2.0, OIDC, JWT & Sessions", mins: 90 },
       { id: "p11-03-appsec-vulnerabilities", title: "API Security, Injection, XSS, CSRF, SSRF & Secure Coding", mins: 90 },
       { id: "p11-04-crypto-cloud-supply-chain", title: "Secrets, Encryption, TLS, IAM, Cloud, Container, Kubernetes & Supply-Chain Security", mins: 100 },
-      { id: "p11-05-ai-llm-security", planned: true, title: "AI/LLM Security: Prompt Injection, Data Leakage, Tool Execution & Agent Security", mins: 80 }
+      { id: "p11-05-ai-llm-security", title: "AI/LLM Security: Prompt Injection, Data Leakage, Tool Execution & Agent Security", mins: 80 }
     ]
   },
   {
