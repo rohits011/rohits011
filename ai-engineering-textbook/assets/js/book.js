@@ -85,7 +85,7 @@
   header.innerHTML =
     '<button class="icon-btn nav-toggle" aria-label="Toggle navigation" aria-expanded="false">' + ICON.menu + '</button>' +
     '<a class="book-brand" href="' + ROOT + '/index.html"><span class="logo">AI</span><span>AI-Era Engineering <span class="brand-sub">· Textbook</span></span></a>' +
-    '<span class="header-spacer"></span>' +
+    '<span class="running-head" aria-hidden="true"></span>' +
     '<button class="search-trigger" aria-label="Search the book">' + ICON.search + '<span>Search chapters…</span><kbd>/</kbd></button>' +
     '<button class="icon-btn theme-toggle" aria-label="Toggle dark mode"></button>';
   var themeBtn = header.querySelector(".theme-toggle");
@@ -156,6 +156,116 @@
   body.insertBefore(progress, body.firstChild);
   renderSidebar();
 
+  // ------------------------------------------------- editorial layout layer
+  var STAGES = {
+    introduction: "understand", history: "understand", fundamentals: "understand", internals: "understand", architecture: "understand",
+    math: "build", code: "build",
+    applications: "apply", "case-studies": "apply", "tradeoffs-limits": "apply", tradeoffs: "apply", mistakes: "apply", production: "apply",
+    exercises: "practice", interview: "practice", "knowledge-check": "practice",
+    "further-reading": "explore"
+  };
+  var STAGE_LABEL = { understand: "Understand", build: "Build", apply: "Apply", practice: "Practice", explore: "Explore" };
+  var meta = flat[curIdx];
+  var partChapters = meta ? meta.part.chapters : [];
+  var chapterNo = meta ? partChapters.indexOf(partChapters.filter(function (c) { return c.id === CURRENT; })[0]) + 1 : 0;
+  var partNo = meta ? (meta.part.short.match(/\d+/) || [""])[0] : "";
+
+  function stageSections() {
+    if (!content) return;
+    content.querySelectorAll("section[id] > h2:first-child").forEach(function (h) {
+      var sec = h.parentNode, st = STAGES[sec.id];
+      var raw = h.textContent.trim();
+      var m = /^(\d+)\.\s*(.*)$/.exec(raw);
+      h.setAttribute("data-title", raw);
+      if (st) { sec.setAttribute("data-stage", st); }
+      if (!m) return;
+      var num = m[1].length < 2 ? "0" + m[1] : m[1];
+      var rest = h.innerHTML.replace(/^\s*\d+\.\s*/, "");
+      h.innerHTML = '<span class="sec-num" aria-hidden="true">' + num + '</span><span class="sec-title">' +
+        (st ? '<span class="sec-stage">' + STAGE_LABEL[st] + "</span>" : "") + rest + "</span>";
+    });
+  }
+
+  function chapterOpener() {
+    var head = content && content.querySelector(".chapter-head");
+    if (!head || !meta) return;
+    var h1 = head.querySelector("h1");
+    if (h1 && partNo) {
+      var num = el("div", { class: "ch-number" }, "<b>" + (chapterNo < 10 ? "0" : "") + chapterNo + "</b><span>Part " + partNo + " · Chapter " + chapterNo + "</span>");
+      head.insertBefore(num, h1);
+    }
+    // KPI row: counts taken from the chapter itself
+    var count = function (sel) { return content.querySelectorAll(sel).length; };
+    var kpis = [
+      [meta.mins ? "~" + meta.mins : "–", "min read"],
+      [count("section[id] > h2"), "sections"],
+      [count("pre.mermaid") + count(".widget"), "diagrams & simulations"],
+      [count(".exercise"), "exercises"],
+      [count("details.qa"), "interview Q&As"],
+      [count(".quiz"), "quiz questions"]
+    ].filter(function (k) { return k[0] !== 0; });
+    var row = el("div", { class: "kpi-row" }, kpis.map(function (k) { return '<div class="kpi"><b>' + k[0] + "</b><span>" + k[1] + "</span></div>"; }).join(""));
+    var metaList = head.querySelector(".chapter-meta");
+    head.insertBefore(row, metaList ? metaList.nextSibling : null);
+    // At a glance: the chapter's own key takeaways + a staged map of its sections
+    var tk = content.querySelector("#knowledge-check ul.takeaways");
+    var secs = content.querySelectorAll("section[id] > h2:first-child");
+    if (!secs.length) return;
+    var glance = el("div", { class: "glance" });
+    if (tk) {
+      var items = Array.prototype.slice.call(tk.querySelectorAll(":scope > li"), 0, 5).map(function (li) { return "<li>" + li.innerHTML + "</li>"; }).join("");
+      glance.appendChild(el("div", null, "<h2>At a glance · key takeaways</h2><ul>" + items + '</ul><a class="more" href="#knowledge-check">All takeaways and the quiz →</a>'));
+    }
+    var map = '<h2>In this chapter</h2><ol class="section-map">';
+    secs.forEach(function (h) {
+      var sec = h.parentNode, st = sec.getAttribute("data-stage");
+      var t = (h.getAttribute("data-title") || h.textContent).replace(/^\d+\.\s*/, "");
+      var n = (/^(\d+)\./.exec(h.getAttribute("data-title") || "") || [, ""])[1];
+      map += '<li><a href="#' + sec.id + '" data-stage="' + (st || "") + '"><i>' + n + "</i><span>" + esc(t) + "</span></a></li>";
+    });
+    map += '</ol><div class="stage-legend">' + Object.keys(STAGE_LABEL).map(function (k) { return '<span data-stage="' + k + '">' + STAGE_LABEL[k] + "</span>"; }).join("") + "</div>";
+    glance.appendChild(el("div", null, map));
+    head.appendChild(glance);
+  }
+
+  function partBand() {
+    if (!meta || !content || partChapters[0].id !== CURRENT || !partNo) return;
+    var html = '<div class="pb-num">Part ' + partNo + "</div><div class=\"pb-title\">" + esc(meta.part.part.replace(/^Part \d+ — /, "")) + "</div><ol>";
+    partChapters.forEach(function (c) { html += "<li" + (c.id === CURRENT ? ' class="here"' : "") + '><a href="' + chapterHref(c.id) + '">' + esc(c.title) + "</a></li>"; });
+    content.insertBefore(el("div", { class: "part-band" }, html + "</ol>"), content.firstChild);
+  }
+
+  function editorialTables() {
+    if (!content) return;
+    content.querySelectorAll("table").forEach(function (t) {
+      t.querySelectorAll("tbody td").forEach(function (td) {
+        var txt = td.textContent.trim();
+        if (/^[~≈<>]?\s*[-+]?[$€£]?\d[\d,.\s]*(%|ms|s|µs|ns|x|×|GB|MB|KB|TB|k|M|B|K)?$/.test(txt) && txt.length < 24) td.classList.add("num");
+      });
+    });
+  }
+
+  function folio() {
+    if (!content || !meta) return;
+    var total = flat.length, idx = curIdx + 1;
+    content.appendChild(el("div", { class: "folio" }, "<span><b>" + esc(meta.part.part) + "</b></span><span>Chapter " + idx + " of " + total + ' · <a class="noprint" href="#top" onclick="window.scrollTo(0,0);return false">Back to top ↑</a></span>'));
+  }
+
+  var runningHead = header.querySelector(".running-head");
+  function setRunningHead(sectionTitle) {
+    if (!runningHead || !meta) return;
+    runningHead.innerHTML = "<i>" + esc(meta.part.short) + "</i><b>" + esc(meta.title) + "</b>" + (sectionTitle ? "<i>/</i><span>" + esc(sectionTitle) + "</span>" : "");
+  }
+
+  if (CURRENT && content) {
+    stageSections();
+    chapterOpener();
+    partBand();
+    editorialTables();
+    folio();
+    setRunningHead("");
+  }
+
   // ---------------------------------------------------------- reading progress
   var ticking = false;
   function onScroll() {
@@ -204,7 +314,7 @@
       }
     });
     content.querySelectorAll("section[id] > h2").forEach(function (h) {
-      sections.push({ id: h.parentNode.id, el: h.parentNode, title: h.textContent.replace(/#$/, "").trim() });
+      sections.push({ id: h.parentNode.id, el: h.parentNode, title: (h.getAttribute("data-title") || h.textContent).replace(/#$/, "").trim() });
     });
     if (sections.length) {
       var oh = '<h2>On this page</h2>';
@@ -225,6 +335,7 @@
     if (id === activeSec) return;
     activeSec = id;
     onpage.querySelectorAll("a").forEach(function (a) { a.classList.toggle("active", a.getAttribute("data-id") === id); });
+    if (typeof setRunningHead === "function") setRunningHead(cur ? cur.title.replace(/^\d+\.\s*/, "") : "");
   }
 
   // ---------------------------------------------------------- chapter tools
@@ -284,7 +395,8 @@
     var prBtn = el("button", { class: "chip-btn", type: "button" }, ICON.print + "Print / PDF");
     prBtn.addEventListener("click", function () { window.print(); });
     [doneBtn, bmBtn, expBtn, prBtn].forEach(function (b) { tools.appendChild(b); });
-    head.appendChild(tools);
+    var glanceEl = head.querySelector(".glance");
+    head.insertBefore(tools, glanceEl || null);
   }
 
   // ------------------------------------------------------------- prev / next
@@ -457,14 +569,41 @@
   var mermaidReady = null;
   function mermaidConfig() {
     var dark = effectiveTheme() === "dark";
+    var font = '"Inter Var", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif';
+    var v = dark ? {
+      background: "#161e28", primaryColor: "#15303a", primaryBorderColor: "#4fb8bf", primaryTextColor: "#f2f5f8",
+      secondaryColor: "#18263a", secondaryBorderColor: "#7ea6e0", secondaryTextColor: "#f2f5f8",
+      tertiaryColor: "#2b2314", tertiaryBorderColor: "#e3b45c", tertiaryTextColor: "#f2f5f8",
+      lineColor: "#9aa5b3", textColor: "#dde3ea", mainBkg: "#15303a", nodeBorder: "#4fb8bf",
+      clusterBkg: "#121a23", clusterBorder: "#364356", titleColor: "#f2f5f8", edgeLabelBackground: "#161e28",
+      actorBkg: "#18263a", actorBorder: "#7ea6e0", actorTextColor: "#f2f5f8", actorLineColor: "#364356",
+      signalColor: "#dde3ea", signalTextColor: "#dde3ea", labelBoxBkgColor: "#15303a", labelBoxBorderColor: "#4fb8bf",
+      labelTextColor: "#f2f5f8", loopTextColor: "#dde3ea", noteBkgColor: "#2b2314", noteBorderColor: "#e3b45c", noteTextColor: "#f2f5f8",
+      activationBkgColor: "#15303a", activationBorderColor: "#4fb8bf", sequenceNumberColor: "#071318"
+    } : {
+      background: "#ffffff", primaryColor: "#e3f1f2", primaryBorderColor: "#0e7c86", primaryTextColor: "#0f1c2e",
+      secondaryColor: "#e8eef8", secondaryBorderColor: "#2b5ba8", secondaryTextColor: "#0f1c2e",
+      tertiaryColor: "#fbf0dc", tertiaryBorderColor: "#a9690e", tertiaryTextColor: "#0f1c2e",
+      lineColor: "#3d4b5c", textColor: "#1f2733", mainBkg: "#e3f1f2", nodeBorder: "#0e7c86",
+      clusterBkg: "#f8f6f1", clusterBorder: "#cdc6b8", titleColor: "#0f1c2e", edgeLabelBackground: "#ffffff",
+      actorBkg: "#0f1c2e", actorBorder: "#0f1c2e", actorTextColor: "#ffffff", actorLineColor: "#b9c1cc",
+      signalColor: "#1f2733", signalTextColor: "#1f2733", labelBoxBkgColor: "#e3f1f2", labelBoxBorderColor: "#0e7c86",
+      labelTextColor: "#0f1c2e", loopTextColor: "#1f2733", noteBkgColor: "#fbf0dc", noteBorderColor: "#a9690e", noteTextColor: "#0f1c2e",
+      activationBkgColor: "#e3f1f2", activationBorderColor: "#0e7c86", sequenceNumberColor: "#ffffff"
+    };
+    v.fontFamily = font;
+    v.fontSize = "14px";
     return {
       startOnLoad: false,
       securityLevel: "strict",
-      theme: dark ? "dark" : "default",
-      fontFamily: "ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif",
-      flowchart: { htmlLabels: true, curve: "basis" },
-      sequence: { mirrorActors: false },
-      themeVariables: dark ? { background: "#1a1d23" } : {}
+      theme: "base",
+      fontFamily: font,
+      themeVariables: v,
+      flowchart: { htmlLabels: true, curve: "basis", nodeSpacing: 46, rankSpacing: 56, padding: 14, diagramPadding: 12 },
+      sequence: { mirrorActors: false, actorMargin: 60, messageMargin: 38, boxMargin: 10, noteMargin: 12, useMaxWidth: true },
+      timeline: { padding: 8 },
+      er: { useMaxWidth: true },
+      state: { useMaxWidth: true }
     };
   }
   function renderMermaid() {
@@ -626,6 +765,19 @@
   // ------------------------------------------------------------------- home
   if (IS_HOME) {
     var done = doneSet();
+    var tocBook = document.getElementById("toc-book");
+    if (tocBook) {
+      var gidx = 0;
+      tocBook.innerHTML = TOC.map(function (part) {
+        var num = (part.short.match(/\d+/) || [""])[0];
+        var mins = part.chapters.reduce(function (a, c) { return a + (c.mins || 0); }, 0);
+        var lis = part.chapters.map(function (c) {
+          gidx++;
+          return '<li><a href="' + chapterHref(c.id) + '"><i>' + (gidx < 10 ? "0" : "") + gidx + "</i><span>" + esc(c.title) + (done[c.id] ? ' <span class="done">✓</span>' : "") + "</span><small>" + (c.mins ? c.mins + " min" : "") + "</small></a></li>";
+        }).join("");
+        return '<div class="tb-part"><div class="tb-num">' + (num ? (num.length < 2 ? "0" : "") + num : "00") + '</div><div><div class="tb-head"><h3>' + esc(part.part.replace(/^Part \d+ — /, "")) + '</h3><span class="tb-meta">' + part.chapters.length + " chapter" + (part.chapters.length > 1 ? "s" : "") + " · ~" + Math.max(1, Math.round(mins / 60)) + " h</span>" + (part.priority ? '<span class="tb-prio">Priority</span>' : "") + "</div><ol>" + lis + "</ol></div></div>";
+      }).join("");
+    }
     var grid = document.getElementById("parts-grid");
     if (grid) {
       grid.innerHTML = TOC.map(function (part, pi) {
@@ -640,7 +792,7 @@
       var dn = flat.filter(function (c) { return done[c.id]; }).length;
       stats.innerHTML =
         '<div class="stat"><b>' + TOC.length + '</b><span>parts incl. front matter</span></div>' +
-        '<div class="stat"><b>' + flat.filter(function (c) { return !c.planned; }).length + ' / ' + flat.length + '</b><span>chapters written (rest planned)</span></div>' +
+        (flat.some(function (c) { return c.planned; }) ? '<div class="stat"><b>' + flat.filter(function (c) { return !c.planned; }).length + ' / ' + flat.length + '</b><span>chapters written (rest planned)</span></div>' : '<div class="stat"><b>' + flat.length + '</b><span>chapters incl. roadmap &amp; references</span></div>') +
         '<div class="stat"><b>~' + Math.round(totalMins / 60) + ' h</b><span>core reading time</span></div>' +
         '<div class="stat"><b>' + dn + '</b><span>chapters you have completed</span></div>';
     }
