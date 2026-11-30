@@ -99,6 +99,8 @@
   <h3>3.7 Parquet and ORC</h3>
   <p><strong>Parquet</strong> files are divided into <em>row groups</em> (horizontal slices, commonly 128 MB–1 GB of uncompressed data), each containing one <em>column chunk</em> per column, each chunk split into <em>pages</em> (around 1 MB) that are the unit of encoding and compression. The file ends with a <em>footer</em> holding the schema and, for every column chunk, statistics (min, max, null count), offsets, encodings and codec. Optional <em>page indexes</em> add per-page min/max, and optional <em>bloom filters</em> help with equality predicates on high-cardinality columns. Parquet supports nested data (structs, lists, maps) via Dremel-style repetition and definition levels. <strong>ORC</strong> has an equivalent structure (stripes, streams, a footer with statistics, lightweight indexes every 10,000 rows) and remains common in Hive-heavy environments; Parquet has become the default almost everywhere else.</p>
 
+  <p><strong>Row-oriented formats still have a place.</strong> <strong>Avro</strong> stores whole records one after another with the schema in the file header (or referenced from a schema registry). Appending one record is cheap and every field of a record is read together, which suits Kafka messages, CDC events and landing-zone files that are written once and read whole. Columnar Parquet and ORC are the opposite: expensive to write record by record, cheap to scan a few columns over billions of rows. CSV and JSON carry no enforced types and must be parsed in full, so they belong only at system boundaries. A common layout is Avro (or Protobuf) on the wire and in the raw landing zone, Parquet in curated lakehouse tables.</p>
+
   <h3>3.8 Predicate pushdown, projection pushdown and partition pruning</h3>
   <p>These three optimizations are why lakehouse queries can be fast despite object storage latency:</p>
   <ul>
@@ -155,6 +157,61 @@
 
   <h3>3.15 DuckDB</h3>
   <p>DuckDB is an in-process columnar SQL engine (like SQLite for analytics): no server, a single library linked into Python, Java (JDBC), Go, Node or the CLI. It uses vectorized execution with morsel-driven parallelism, reads Parquet, CSV, JSON, Iceberg and Delta directly from local disk or object storage, spills to disk for larger-than-memory operations, and integrates zero-copy with pandas, Polars and Arrow. It is ideal for local development against production-shaped data, CI tests of SQL models, embedded analytics inside services, and medium-scale ETL on a single machine.</p>
+  <h3>3.16 Classic analytical SQL patterns interviewers ask</h3>
+  <p>Most SQL interview rounds for data roles reuse a handful of patterns. Learn the pattern and the trap behind each, and the specific question becomes routine. Everything below runs in DuckDB as written; other engines differ mainly in date arithmetic.</p>
+  <p><strong>Logical evaluation order.</strong> A <code>SELECT</code> is written top to bottom but evaluated roughly as <code>FROM</code>/<code>JOIN</code> → <code>WHERE</code> → <code>GROUP BY</code> → aggregates → <code>HAVING</code> → window functions → <code>QUALIFY</code> → <code>SELECT</code> list → <code>DISTINCT</code> → <code>ORDER BY</code> → <code>LIMIT</code>. That order explains three common interview questions. <code>WHERE</code> filters rows before grouping and cannot reference aggregates; <code>HAVING</code> filters groups after aggregation. Window functions run after <code>HAVING</code>, so you cannot filter on them in <code>WHERE</code>; wrap them in a subquery or use <code>QUALIFY</code>. And pushing a condition from <code>HAVING</code> into <code>WHERE</code> when it does not involve an aggregate is a real optimization, because fewer rows reach the aggregation.</p>
+<pre data-file="where_having.sql"><code class="language-sql">-- Customers with at least two orders since February.
+SELECT customer_id, COUNT(*) AS n
+FROM orders
+WHERE ordered_at &gt;= DATE '2026-02-01'   -- row filter, before grouping
+GROUP BY customer_id
+HAVING COUNT(*) &gt;= 2;                    -- group filter, after aggregation</code></pre>
+  <p><strong>NULL traps.</strong> SQL uses three-valued logic: a comparison with <code>NULL</code> is <em>unknown</em>, and <code>WHERE</code> keeps only rows that are <em>true</em>. Consequences that interviewers probe: <code>x NOT IN (subquery)</code> returns no rows at all if the subquery yields a single <code>NULL</code> (because <code>x &lt;&gt; NULL</code> is unknown), so prefer <code>NOT EXISTS</code> or an anti-join; <code>COUNT(*)</code> counts rows while <code>COUNT(col)</code> skips nulls; <code>AVG</code> ignores nulls rather than treating them as zero; <code>NULL = NULL</code> is not true (use <code>IS NOT DISTINCT FROM</code> for null-safe equality); and a <code>LEFT JOIN</code> whose right-table filter sits in <code>WHERE</code> silently becomes an inner join (put the filter in the <code>ON</code> clause).</p>
+<pre data-file="null_traps.sql"><code class="language-sql">-- blocked contains (11) and (NULL).
+SELECT COUNT(*) FROM orders
+WHERE customer_id NOT IN (SELECT customer_id FROM blocked);      -- 0 rows: the NULL poisons NOT IN
+
+SELECT COUNT(*) FROM orders o
+WHERE NOT EXISTS (SELECT 1 FROM blocked b
+                  WHERE b.customer_id = o.customer_id);          -- 5 rows: what you meant</code></pre>
+  <p><strong>Gaps and islands (streaks, sessions, consecutive days).</strong> To find runs of consecutive dates, subtract a per-user row number from the date. Within a run, both increase by one each row, so the difference is constant; it jumps when a day is skipped. Group by that difference. Deduplicate first, or a user with two logins on one day breaks the streak.</p>
+<pre data-file="gaps_and_islands.sql"><code class="language-sql">WITH d AS (SELECT DISTINCT user_id, login_date FROM logins),
+g AS (
+  SELECT user_id, login_date,
+         login_date - CAST(ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY login_date) AS INTEGER) AS grp
+  FROM d)
+SELECT user_id, MIN(login_date) AS streak_start, MAX(login_date) AS streak_end, COUNT(*) AS days
+FROM g
+GROUP BY user_id, grp
+HAVING COUNT(*) &gt;= 2            -- streaks of two or more days
+ORDER BY user_id, streak_start;</code></pre>
+  <p>The same idea sessionizes events: flag a row as a new session when <code>ts - LAG(ts) &gt; INTERVAL 30 MINUTE</code>, then a running <code>SUM(flag) OVER (PARTITION BY user_id ORDER BY ts)</code> numbers the sessions.</p>
+  <p><strong>Cohort retention.</strong> Assign each customer to the month of their first order, compute how many months after that each later order falls, and divide each cell by the cohort's size in month 0. The trap is denominators: retention must be divided by the cohort's original size, not by the previous month's actives.</p>
+<pre data-file="cohort_retention.sql"><code class="language-sql">WITH first AS (
+  SELECT customer_id, date_trunc('month', MIN(ordered_at)) AS cohort_month
+  FROM orders GROUP BY customer_id),
+activity AS (
+  SELECT DISTINCT o.customer_id, f.cohort_month,
+         date_diff('month', f.cohort_month, date_trunc('month', o.ordered_at)) AS month_n
+  FROM orders o JOIN first f USING (customer_id))
+SELECT cohort_month, month_n,
+       COUNT(*) AS active_customers,
+       ROUND(COUNT(*) * 1.0
+             / FIRST_VALUE(COUNT(*)) OVER (PARTITION BY cohort_month ORDER BY month_n), 2) AS retention
+FROM activity
+GROUP BY cohort_month, month_n
+ORDER BY cohort_month, month_n;</code></pre>
+  <p><strong>Recursive CTEs for hierarchies.</strong> An org chart, a category tree or a bill of materials is a self-referencing table. A recursive CTE has an <em>anchor</em> member (the roots) and a <em>recursive</em> member joined to the CTE itself; the engine repeats the recursive member on the rows produced by the previous iteration until it produces none. Carry a depth counter and, on data that may contain cycles, a path or a depth limit so the query terminates.</p>
+<pre data-file="org_chart.sql"><code class="language-sql">WITH RECURSIVE chain AS (
+  SELECT id, name, manager_id, 0 AS depth, name AS path
+  FROM emp WHERE manager_id IS NULL                       -- anchor: the CEO
+  UNION ALL
+  SELECT e.id, e.name, e.manager_id, c.depth + 1, c.path || ' &gt; ' || e.name
+  FROM emp e JOIN chain c ON e.manager_id = c.id          -- recursive step
+)
+SELECT depth, path FROM chain ORDER BY path;</code></pre>
+  <p>Together with Section 3.2's ranking (top-N per group with <code>QUALIFY</code>), period-over-period with <code>LAG</code>, and rolling windows (prefer a <code>RANGE</code> interval frame when dates have gaps, because a <code>ROWS</code> frame counts rows, not days), these patterns cover most of what analytical SQL screens ask. Section 7.2 applies the window-function patterns to the taxi dataset.</p>
+
 </section>
 
 <section id="internals">
@@ -933,6 +990,19 @@ WHERE rn = 1 AND op &lt;&gt; 'd';</code></pre>
   <details class="qa"><summary><span class="qa-kind">Conceptual</span> Kimball versus Inmon versus Data Vault?</summary><div><p>Kimball: bottom-up, business-process star schemas with conformed dimensions, optimized for querying. Inmon: top-down normalized enterprise warehouse feeding marts, optimized for integration. Data Vault: hubs/links/satellites, insert-only, optimized for auditability and absorbing source change, with marts on top. Modern practice often uses a light layered approach with Kimball-style marts.</p></div></details>
   <details class="qa"><summary><span class="qa-kind">Scenario</span> A BigQuery bill doubled this month. How do you investigate and prevent recurrence?</summary><div><p>Query <code>INFORMATION_SCHEMA.JOBS</code> for bytes billed by user, project and query hash; find the top offenders (often a dashboard refreshing a <code>SELECT *</code> on an unpartitioned table, or a scheduled query without partition filters). Fix with partitioning and clustering, <code>require_partition_filter</code>, materialized aggregates for dashboards, per-user quotas, and possibly moving predictable workloads to reserved slots.</p></div></details>
   <details class="qa"><summary><span class="qa-kind">Conceptual</span> When would you use merge-on-read rather than copy-on-write?</summary><div><p>When updates are frequent and small relative to file size (CDC applied every few minutes): MoR writes compact delete markers or log files instead of rewriting large files, then compaction amortizes the rewrite. Reads pay a merge cost until compaction, so it suits write-heavy tables with tolerant readers.</p></div></details>
+  <details class="qa"><summary><span class="qa-kind">Coding</span> Find each user's longest streak of consecutive login days.</summary><div><p>Gaps and islands. Deduplicate to one row per user per day, then subtract a per-user <code>ROW_NUMBER()</code> ordered by date from the date: inside an unbroken streak both advance by one, so the difference is constant and identifies the island.</p>
+<pre><code class="language-sql">WITH d AS (SELECT DISTINCT user_id, login_date FROM logins),
+g AS (SELECT user_id, login_date,
+             login_date - CAST(ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY login_date) AS INTEGER) AS grp
+      FROM d),
+streaks AS (SELECT user_id, grp, COUNT(*) AS days, MIN(login_date) AS start_day
+            FROM g GROUP BY user_id, grp)
+SELECT user_id, days, start_day
+FROM streaks
+QUALIFY ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY days DESC, start_day DESC) = 1;</code></pre>
+<p>Talk through the edge cases: duplicates on a day (handled by <code>DISTINCT</code>), time zones (convert timestamps to the user's local date before truncating), ties (deterministic tiebreak on the latest streak), and engines without date-minus-integer arithmetic (use <code>DATE_SUB</code>/<code>DATEADD</code>). Complexity is one sort per user partition, \( O(n \log n) \).</p></div></details>
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> You must migrate a 2 PB on-premises Hive warehouse to an Iceberg lakehouse on cloud object storage without breaking 400 downstream jobs. How do you plan it?</summary><div><p>Treat it as a migration of contracts, not of files. <strong>Inventory first</strong>: use query logs and lineage to list tables by consumers, freshness and size; many tables will be dead and should be retired rather than moved. <strong>Choose the catalog early</strong> (a REST catalog such as Polaris or a managed Glue/Unity catalog) because it decides how every engine finds tables and how permissions work.</p><p><strong>Move data in waves by domain</strong>, leaf tables first. For each table: copy files to object storage, then either register existing Parquet/ORC files into Iceberg metadata in place (Iceberg's Spark procedures support adding existing files or snapshotting a Hive table) or rewrite with better partitioning and sort order where the old layout was poor. Run <strong>dual pipelines</strong> for a period: the producer writes both old and new, and an automated reconciliation job compares row counts, key sets and aggregates per partition. Switch consumers by changing the catalog or view they read, not by editing 400 jobs; a compatibility layer of views with the old names helps.</p><p>Plan the non-obvious work: small-file compaction and snapshot expiry jobs that Hive never needed; translating Hive partition columns to Iceberg hidden partitioning; permissions and PII masking re-implemented in the new catalog; cost guardrails because object-storage request and egress costs replace a fixed cluster. Define success metrics (jobs migrated, reconciliation pass rate, cost per TB scanned) and a decommission date for the old cluster, or the two systems live forever. <span class="tag opinion">Opinion</span> The schedule risk is almost always in the long tail of undocumented consumers, so invest in lineage before moving a byte.</p></div></details>
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> As a principal engineer, would you standardize the company on a proprietary cloud warehouse or an open table format lakehouse?</summary><div><p><span class="tag opinion">Opinion</span> Frame it as which layer you want to own. A proprietary warehouse gives the best time-to-value: storage, compute, optimizer, security and concurrency are managed, and a small team can serve hundreds of analysts. The cost is coupling: data is reachable at full speed only through that vendor's engine, pricing changes land on you, and ML and streaming workloads that want direct file access pay extra.</p><p>Open table formats (Iceberg, Delta, Hudi) separate the data's <em>format and catalog</em> from the <em>engines</em>. That keeps one copy of data readable by Spark, Flink, Trino, DuckDB and increasingly the warehouses themselves, and lets you switch or mix engines over a multi-year horizon. The cost is operational: compaction, snapshot expiry, catalog operations, and tuning become yours.</p><p>The convergence of the last few years changes the choice: major warehouses now read and write Iceberg tables, so the strategic decision is less "warehouse or lake" and more "who owns the catalog and the storage account." A sound default for a large organisation is open formats in storage you control with a catalog you control, plus one or more managed engines on top for BI. For a small company with no platform team, a managed warehouse is usually the right call; revisit when data volume, ML needs or cost make engine choice valuable. Record the decision with explicit triggers for revisiting it.</p></div></details>
 </section>
 
 <section id="knowledge-check">

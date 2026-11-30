@@ -112,6 +112,73 @@
     <li><strong>Durable workflows</strong> (Temporal with Java workflows calling Python activities).</li>
     <li><strong>In-process embedding</strong>: Jython (Python 2.7 only, effectively obsolete for modern libraries), GraalPy (Python 3 on GraalVM, can run many pure-Python packages and some native ones, embeddable via the polyglot API), JEP (embeds CPython via JNI). Niche: plugin/scripting use-cases, not ML serving.</li>
   </ul>
+
+  <h3>3.13 Logging and memory growth: the two questions every on-call shift asks</h3>
+  <p><strong>Logging.</strong> The stdlib <code>logging</code> module has the same architecture as SLF4J plus Logback: named, hierarchical loggers (<code>getLogger(__name__)</code>), handlers that decide where records go, formatters that decide how they look, and filters. The rule that trips teams is ownership. <em>Libraries</em> only create loggers and never configure handlers. The <em>application entrypoint</em> configures logging exactly once (with <code>logging.config.dictConfig</code> or <code>basicConfig(force=True)</code>), and it does so before Uvicorn, Gunicorn or Celery install their own handlers, or by passing them its config. In containers, write one JSON object per line to stdout and let the platform ship it. Carry request and trace IDs in a <code>contextvars.ContextVar</code>, which follows asyncio tasks the way Logback's MDC follows a thread (a thread-local would leak IDs across tasks on one event loop). The OpenTelemetry logging instrumentation, or structlog's contextvars integration, adds trace and span IDs so logs join traces. Use lazy formatting (<code>log.info("user %s", uid)</code>) or structured fields, and never log secrets, tokens or full prompts containing personal data.</p>
+  <p><strong>Memory growth.</strong> When a Python service's RSS climbs, distinguish three causes before you change anything:</p>
+  <ol>
+    <li><strong>A true leak</strong>: objects stay reachable. Typical culprits are module-level caches without bounds (<code>functools.lru_cache</code> on methods, which also keeps <code>self</code> alive), registries of callbacks, growing lists of tasks, or exception tracebacks stored with their frames. <code>tracemalloc</code> snapshots taken minutes apart and compared by line point at the allocation site. memray shows native allocations too.</li>
+    <li><strong>Fragmentation and allocator retention</strong>: objects were freed, but pymalloc arenas (§3.7 of Chapter 4.1) or glibc malloc arenas are not returned to the OS. The heap measured by <code>tracemalloc</code> is flat while RSS stays high. Mitigations: fewer threads (glibc creates per-thread arenas; <code>MALLOC_ARENA_MAX=2</code> is a common setting), jemalloc, or recycling workers.</li>
+    <li><strong>Native or framework memory</strong>: NumPy and PyTorch buffers, model weights, or C-extension leaks, which <code>tracemalloc</code> cannot see. Look at memray's native mode or the extension's own allocator statistics.</li>
+  </ol>
+  <p>Worker recycling (Gunicorn <code>--max-requests</code> with <code>--max-requests-jitter</code>, Celery <code>max_tasks_per_child</code> or <code>max_memory_per_child</code>) is a legitimate safety net against slow leaks and fragmentation, but it is not a diagnosis. Set it and keep investigating.</p>
+  <pre data-file="obs.py"><code class="language-python">"""Structured JSON logs with a request id, and a tracemalloc leak diff. Stdlib only, Python 3.11+."""
+import contextvars
+import json
+import logging
+import sys
+import tracemalloc
+
+request_id: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default="-")
+
+
+class JsonFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -&gt; str:
+        doc = {
+            "ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S"),
+            "level": record.levelname,
+            "logger": record.name,
+            "msg": record.getMessage(),
+            "request_id": request_id.get(),      # follows the task, like MDC follows a thread
+            **getattr(record, "fields", {}),
+        }
+        if record.exc_info:
+            doc["exc"] = self.formatException(record.exc_info)
+        return json.dumps(doc)
+
+
+def configure_logging() -&gt; None:            # call once, in the entrypoint only
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(JsonFormatter())
+    logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+
+
+log = logging.getLogger("docflow.api")      # libraries: getLogger(__name__), never basicConfig
+
+_cache: list[bytes] = []                    # the "leak": an unbounded module-level list
+
+
+def handle(i: int) -&gt; None:
+    request_id.set(f"req-{i}")
+    _cache.append(b"x" * 10_000)
+    if i % 500 == 0:
+        log.info("handled", extra={"fields": {"cache_items": len(_cache)}})
+
+
+if __name__ == "__main__":
+    configure_logging()
+    tracemalloc.start(10)
+    before = tracemalloc.take_snapshot()
+    for i in range(1, 1001):
+        handle(i)
+    after = tracemalloc.take_snapshot()
+    top = after.compare_to(before, "lineno")[0]
+    print(f"top growth: {top.traceback[0].filename.split('/')[-1]}:{top.traceback[0].lineno} "
+          f"+{top.size_diff / 1e6:.1f} MB in {top.count_diff} blocks")</code></pre>
+  <pre data-file="output"><code class="language-plaintext">{"ts": "...", "level": "INFO", "logger": "docflow.api", "msg": "handled", "request_id": "req-500", "cache_items": 500}
+{"ts": "...", "level": "INFO", "logger": "docflow.api", "msg": "handled", "request_id": "req-1000", "cache_items": 1000}
+top growth: obs.py:39 +10.0 MB in 1001 blocks</code></pre>
+  <p>The snapshot diff points directly at the line that appends to the unbounded list. In production, take the snapshots through a debug endpoint or a signal handler and compare them over an interval long enough for steady-state caches to fill. <code>tracemalloc</code> costs real CPU and memory while tracing, so enable it on one replica, not the whole fleet.</p>
 </section>
 
 <section id="internals">
@@ -1101,6 +1168,8 @@ class AuthAndMetrics(grpc.aio.ServerInterceptor):
   <details class="qa"><summary><span class="qa-kind">Scenario</span> p99 latency doubles after upgrading a transitive dependency; nobody changed code. How do you find it?</summary><div><p>Diff the lockfiles between releases; bisect by pinning versions; profile both images under the same load with py-spy flame graphs; check changelogs of changed packages (e.g. a JSON library falling back to pure Python because a wheel was missing for the platform). Prevent with locked upgrades in small PRs and performance tests in CI.</p></div></details>
   <details class="qa"><summary><span class="qa-kind">Scenario</span> Java calls to the Python gRPC service time out, but Python logs show successful responses a few seconds later. What is wrong?</summary><div><p>The server ignores deadlines: it keeps working after the client gave up. Read <code>context.time_remaining()</code>, pass timeouts to downstream calls (DB statement timeout, HTTP timeouts), check for cancellation, and fix the slow path (likely event-loop blocking or pool exhaustion).</p></div></details>
   <details class="qa"><summary><span class="qa-kind">Behavioral</span> How did you help a Java-centric team adopt Python safely?</summary><div><p>Good answers mention a service template with the toolchain prebuilt, shared contracts, CI gates equivalent to the Java ones, pairing, clear guidance on when to use Python, and production readiness reviews.</p></div></details>
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> How does pytest differ from unittest, and why do most teams standardise on pytest?</summary><div><p><code>unittest</code> is the stdlib xUnit framework, the JUnit 3/4 model: tests are methods on <code>TestCase</code> subclasses, assertions are methods (<code>self.assertEqual</code>), and setup is per-class <code>setUp</code>/<code>tearDown</code>. pytest uses plain functions and bare <code>assert</code> statements, which it rewrites at import time to show both sides of a failed comparison. Its fixture system is composable dependency injection with scopes (function to session) and <code>yield</code>-based teardown. Parametrisation, markers, a plugin ecosystem (xdist for parallelism, asyncio, cov, Hypothesis, testcontainers) and <code>conftest.py</code> sharing round it out.</p><p>pytest also runs existing <code>unittest</code> suites unchanged, so migration can be incremental. The reasons teams standardise on it: less boilerplate, better failure output, and fixtures that scale to large suites without inheritance hierarchies. <code>unittest.mock</code> remains the mocking library in both. The JUnit 5 comparison: fixtures are closer to extensions plus parameter resolution than to <code>@BeforeEach</code>.</p></div></details>
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> A Celery worker's memory grows from 300 MB to 2 GB over a day and then gets OOM-killed. Walk through your investigation.</summary><div><p>First, characterise the growth: is it steady per task (leak-like) or a step change after particular tasks (a large input held on to)? Correlate RSS with task types and counts. Second, separate the Python heap from RSS: add a debug signal handler that takes <code>tracemalloc</code> snapshots on one canary worker, and compare them an hour apart by line. If the Python heap grows, the diff points at the allocating line, usually an unbounded module-level cache, <code>lru_cache</code> on a method, accumulated results, or stored exceptions with tracebacks. Fix it by bounding or removing the reference.</p><p>If the Python heap is flat while RSS grows, suspect allocator fragmentation (many threads, glibc arenas, large temporary objects) or native memory (PDF, imaging or ML libraries). Use memray in native mode, try <code>MALLOC_ARENA_MAX=2</code> or jemalloc, and stream large inputs instead of loading them whole. While investigating, contain the damage: <code>max_memory_per_child</code> or <code>max_tasks_per_child</code> recycles the prefork children before the cgroup limit, the memory limit includes headroom, and late acknowledgement with idempotent tasks makes an OOM kill a retry rather than data loss. Then close the loop with a dashboard of RSS per worker and an alert on slope, not just level.</p></div></details>
 </section>
 
 <section id="knowledge-check">

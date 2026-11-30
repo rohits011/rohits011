@@ -173,6 +173,82 @@
 
   <h3>3.15 Goroutine leaks</h3>
   <p>A goroutine leak is a goroutine that will never finish because it is blocked forever on an operation that no other goroutine will ever complete: a send on a channel nobody reads, a receive on a channel nobody closes, a <code>select</code> with no reachable case, a <code>Lock</code> on a mutex whose holder has gone. Leaked goroutines are never collected (the GC cannot kill a goroutine), and they pin everything their stacks reference. A leak of a few goroutines per request turns into gigabytes and hundreds of thousands of goroutines over days. Java has the same failure mode with threads blocked on a <code>Future</code> that is never completed, but a leaked platform thread is so expensive that it surfaces quickly; a leaked goroutine costs 2&nbsp;KiB plus whatever it pins, so leaks hide for weeks. §4.13 and §7.12 show how the runtime now detects them.</p>
+
+  <h3>3.16 Maps under concurrency, and why goroutines have no IDs</h3>
+  <p><strong>Built-in maps are not safe for concurrent use.</strong> Concurrent reads are fine. A write concurrent with any other read or write is a data race on the hash table's internals. The Go FAQ explains the choice: most maps are used by one goroutine or are already protected by a larger lock that guards several pieces of state, so making every map operation atomic would slow the common case to protect the rare one. Java made the same call with <code>HashMap</code> versus <code>ConcurrentHashMap</code>. The difference is the failure mode. The runtime has cheap, best-effort detection of concurrent map writes and aborts the whole process with <code>fatal error: concurrent map writes</code> (or <code>concurrent map read and map write</code>). This is a fatal error, not a panic, so <code>recover</code> cannot catch it. A Java <code>HashMap</code> race corrupts data silently; Go usually crashes loudly, often only under production load.</p>
+  <p>The options, in order of preference:</p>
+  <ul>
+    <li><strong>A plain map owned by one type and guarded by a <code>sync.Mutex</code> or <code>sync.RWMutex</code></strong>. This is the default. It keeps compound operations (read-modify-write, check-then-insert, updating a map and a counter together) atomic under one lock, which no concurrent map can do for you. <code>RWMutex</code> pays off only when reads dominate and critical sections are not tiny. Under heavy contention on many cores, its reader-count cache line becomes a bottleneck of its own.</li>
+    <li><strong><code>sync.Map</code></strong>, which the documentation says is specialised for two patterns: keys written once and read many times (caches that only grow), and goroutines working on disjoint sets of keys. It is untyped (<code>any</code> keys and values), has no length, and is usually slower than a mutex-guarded map for mixed read-write workloads. Go 1.24 reimplemented it on a concurrent hash-trie, which improved write-heavy performance. <span class="tag version">Version-sensitive · checked Nov 2026</span></li>
+    <li><strong>Sharding</strong>: N maps each with its own mutex, chosen by key hash. This is what <code>ConcurrentHashMap</code> did internally before Java 8, and it is worth building only when a profile shows lock contention.</li>
+    <li><strong>Confinement</strong>: one goroutine owns the map and others send it requests over a channel. This is clean for actor-like state machines, but it costs a channel round trip per operation.</li>
+  </ul>
+  <pre data-file="main.go"><code class="language-go">// Three ways to share a map between goroutines. Go 1.22+. Run with: go run -race .
+package main
+
+import (
+	"fmt"
+	"sync"
+)
+
+// 1. The default: a plain map guarded by a mutex, owned by one type.
+type Sessions struct {
+	mu sync.RWMutex
+	m  map[string]int
+}
+
+func (s *Sessions) Get(k string) (int, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	v, ok := s.m[k]
+	return v, ok
+}
+
+func (s *Sessions) Add(k string, delta int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.m[k] += delta // read-modify-write stays atomic under one lock
+}
+
+func main() {
+	s := &amp;Sessions{m: make(map[string]int)}
+	var wg sync.WaitGroup
+	for i := range 100 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.Add(fmt.Sprintf("user-%d", i%4), 1)
+		}()
+	}
+	wg.Wait()
+	v, _ := s.Get("user-0")
+	fmt.Println("mutex map, user-0 =", v)
+
+	// 2. sync.Map: for write-once/read-many keys (caches that only grow)
+	//    or goroutines touching disjoint key sets.
+	var cache sync.Map
+	for i := range 100 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			key := i % 4
+			actual, loaded := cache.LoadOrStore(key, fmt.Sprintf("value-%d", key))
+			_ = actual
+			_ = loaded // true for every caller after the first per key
+		}()
+	}
+	wg.Wait()
+	n := 0
+	cache.Range(func(_, _ any) bool { n++; return true })
+	fmt.Println("sync.Map keys =", n)
+
+	// 3. Unsafe: uncommenting this loop usually ends the process with
+	//    "fatal error: concurrent map writes", which recover cannot catch.
+	// bad := map[int]int{}
+	// for i := range 100 { go func() { bad[i] = i }() }
+}</code></pre>
+  <p><strong>No goroutine IDs, by design.</strong> The runtime has an internal goroutine ID (it appears in stack traces), but no API exposes it. The Go FAQ gives the reason: an ID invites goroutine-local storage, the equivalent of Java's <code>ThreadLocal</code>. Code would then behave differently depending on which goroutine runs it, and work could no longer be handed to helper goroutines freely. Go's answer is explicit: request-scoped values travel in <code>context.Context</code> (§3.14) or as parameters. If you find yourself parsing <code>runtime.Stack</code> output to get an ID for logging, put a request ID in the context instead.</p>
+  <p>Two rarely needed runtime calls complete the picture. <code>runtime.Gosched()</code> yields the processor voluntarily. Since asynchronous preemption (Go 1.14, §4.4) it is almost never needed for fairness. <code>runtime.LockOSThread()</code> wires a goroutine to its current OS thread, which matters for C libraries and OS APIs that use thread-local state (OpenGL, some GUI toolkits, Linux namespaces via <code>setns</code>).</p>
 </section>
 
 <section id="internals">
@@ -2335,6 +2411,7 @@ func First[T any](ctx context.Context, calls ...func(context.Context) (T, error)
   <details class="qa"><summary><span class="qa-kind">Behavioral</span> Tell me about a time you had to choose between a Go rewrite and fixing a Java service's concurrency.</summary><div>
     <p>A strong answer is structured as situation, options, evidence, decision, result. For example: a Spring MVC aggregator calling twelve downstreams exhausted its 200-thread Tomcat pool whenever one dependency slowed down. Options were a Go rewrite, WebFlux, or virtual threads. The evidence gathered: thread dumps showing all workers blocked on one client; the absence of per-call timeouts; a load test of a virtual-thread build. The decision: enable virtual threads (one property in Spring Boot 3.2+), add per-dependency timeouts and a bulkhead, and remove <code>synchronized</code> blocks around I/O that would pin carriers on the JDK version in use; a rewrite was rejected because the bottleneck was missing timeouts, which Go would not have fixed by itself. Result: stable p99 under the dependency-degradation test. The interviewer is checking that you diagnose before you choose a language, and that you understand that goroutines and virtual threads remove the thread-count limit but not the need for deadlines and bounds.</p>
   </div></details>
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> Why are Go map operations not atomic, what happens if you race on a map, and when would you use <code>sync.Map</code>?</summary><div><p>The Go designers judged that most maps are used from one goroutine or sit inside a structure already protected by a lock covering several fields, so internal locking would tax every map operation to help a minority. That is the same trade-off as <code>HashMap</code> versus <code>ConcurrentHashMap</code>. Concurrent reads are safe; a write concurrent with any other access is a race. The runtime detects many such races cheaply and terminates the process with <code>fatal error: concurrent map writes</code>, which <code>recover</code> cannot intercept, and <code>go test -race</code> detects them precisely in tests.</p><p>The default fix is a mutex (or <code>RWMutex</code> when reads dominate) guarding a map inside a type that owns it, because compound operations (get-or-create, increment, updating two structures together) need one lock anyway. <code>sync.Map</code> fits the two cases its documentation names: write-once, read-many keys such as a lazily populated cache of compiled templates or per-type metadata, and goroutines touching disjoint key sets. It lacks type safety and a length, and it is typically slower for mixed workloads. If a profile shows mutex contention on a hot map, shard it by key hash before reaching for anything exotic. A strong answer adds that a concurrent map does not make the surrounding logic atomic: <code>Load</code> followed by <code>Store</code> is still a race, which is why <code>LoadOrStore</code> and <code>CompareAndSwap</code> exist.</p></div></details>
 </section>
 
 <section id="knowledge-check">

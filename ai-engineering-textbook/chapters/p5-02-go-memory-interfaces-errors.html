@@ -113,6 +113,110 @@
 
   <h3>3.14 panic and recover</h3>
   <p><code>panic</code> unwinds the goroutine's stack, running deferred functions; if no deferred function calls <code>recover</code>, the program crashes with a stack trace. <code>recover</code> only works inside a deferred function in the panicking goroutine. Panics are for situations that indicate a bug or an impossible state: index out of range, nil map write, failed invariants in initialisation, <code>regexp.MustCompile</code> on a bad literal. They are not for expected failures such as a missing record or a network timeout. Libraries should not let panics cross their API boundary; servers recover at the request boundary to contain the blast radius of a bug. The nearest Java parallel is <code>Error</code> versus <code>Exception</code>: an <code>OutOfMemoryError</code> or <code>AssertionError</code> is not something business code should catch.</p>
+
+  <h3>3.15 Methods, receivers and embedding: composition instead of inheritance</h3>
+  <p><strong>Method sets.</strong> A method declared with a value receiver, <code>func (c Counter) Value()</code>, belongs to the method set of both <code>Counter</code> and <code>*Counter</code>. A method with a pointer receiver, <code>func (c *Counter) Inc()</code>, belongs only to <code>*Counter</code>. The reason is addressability. Calling a pointer method needs an address, and a value stored inside an interface (or a map element, or a function's return value) has no stable address the compiler can take. So <code>var i Incrementer = c</code> fails to compile while <code>= &amp;c</code> works. Within ordinary code Go hides the difference: <code>c.Inc()</code> on an addressable variable is rewritten to <code>(&amp;c).Inc()</code>. That convenience is why the interface case surprises people. The Go FAQ entry "Why do T and *T have different method sets?" adds the deeper reason: if interfaces could call pointer methods on a copy, mutations would silently apply to the copy and vanish.</p>
+  <p><strong>Choosing the receiver.</strong> Use a pointer receiver when the method mutates the receiver, when the struct is large, or when it contains a <code>sync.Mutex</code> or other field that must not be copied. Use a value receiver for small, immutable value types (<code>time.Time</code>, a <code>Money</code> struct). Keep one style per type (§11.1).</p>
+  <p><strong>Embedding is promotion, not inheritance.</strong> Go has no classes, no subtype polymorphism between structs and no <code>extends</code>. The FAQ argues that type hierarchies force early design decisions that are hard to change, and that interfaces satisfied implicitly give polymorphism without that coupling. Embedding a type, <code>type SMSNotifier struct { Notifier }</code>, makes the embedded type's fields and methods <em>promoted</em>: <code>s.Send(...)</code> is shorthand for <code>s.Notifier.Send(...)</code>. The outer type can declare a method with the same name, which shadows the promoted one. But there is <strong>no virtual dispatch</strong>. Inside <code>Notifier.Send</code>, the receiver is a <code>Notifier</code>, so its call to <code>n.Channel()</code> always runs <code>Notifier.Channel</code>, never the outer type's version. The template-method pattern you would write with an abstract class in Java therefore does not work through embedding. Pass the varying behaviour in as an interface or a function field instead.</p>
+  <p>Embedding is still extremely useful. Embedding an interface in a struct lets you implement only the methods you need (common in test fakes and <code>http.ResponseWriter</code> wrappers). Embedding interfaces in interfaces composes them (<code>io.ReadWriter</code>). Embedding <code>sync.Mutex</code> gives a type <code>Lock</code>/<code>Unlock</code> methods, though that also exports them, which is usually undesirable. Use a named field <code>mu sync.Mutex</code> unless you mean it.</p>
+
+  <h3>3.16 defer, new, make and conversions: small rules with large consequences</h3>
+  <ul>
+    <li><strong><code>defer</code> evaluates its arguments immediately</strong> and runs the call when the surrounding <em>function</em> returns, in last-in, first-out order. <code>defer fmt.Println(i)</code> captures the current <code>i</code>; <code>defer func() { fmt.Println(i) }()</code> reads <code>i</code> at exit. A deferred closure can read and modify <strong>named result parameters</strong>, which is the idiom for wrapping a returned error or capturing a <code>Close</code> error. Deferred calls run during panics too, which is what makes <code>recover</code> possible.</li>
+    <li><strong><code>defer</code> in a loop</strong> runs at function exit, not at the end of each iteration. Opening 10,000 files in a loop with <code>defer f.Close()</code> holds all 10,000 descriptors open until the function returns. Move the loop body into its own function or close explicitly. Open-coded defers (Go 1.14) made <code>defer</code> nearly free in the common case, so performance is no longer a reason to avoid it outside loops.</li>
+    <li><strong><code>new(T)</code> versus <code>make</code>.</strong> <code>new(T)</code> allocates a zeroed <code>T</code> and returns <code>*T</code>; it works for any type. <code>make</code> exists only for slices, maps and channels, the three built-in types whose zero value is not ready to use, and it returns an initialised value, not a pointer: a slice header with length and capacity, a hash table, a channel buffer. A nil map can be read but panics on write. A nil slice is fine to append to. A nil channel blocks forever. Whether either one ends up on the heap is decided by escape analysis (§3.3), not by which keyword you used.</li>
+    <li><strong><code>[]T</code> does not convert to <code>[]any</code></strong> (FAQ: "Can I convert []T to []interface{}?"). Each element of a <code>[]string</code> is a 16-byte string header, while each element of a <code>[]any</code> is a 16-byte interface pair (type word and data pointer). The memory layouts differ, so the conversion would need a loop that allocates, and Go never hides an O(n) allocation behind a conversion. Write the loop, or make the function generic (<code>func Print[T any](xs []T)</code>). The same reasoning explains why <code>[]Dog</code> is not a <code>[]Animal</code> even when <code>Dog</code> implements <code>Animal</code>, and why Go has no covariant slices (which is how Java's array covariance produces <code>ArrayStoreException</code>).</li>
+  </ul>
+  <pre data-file="main.go"><code class="language-go">// Methods, receivers, embedding and defer. Go 1.22+.
+package main
+
+import (
+	"errors"
+	"fmt"
+)
+
+// ---- Method sets ----
+type Counter struct{ n int }
+
+func (c Counter) Value() int { return c.n } // value receiver: in the method set of Counter and *Counter
+func (c *Counter) Inc()      { c.n++ }      // pointer receiver: only in the method set of *Counter
+
+type Incrementer interface{ Inc() }
+
+// ---- Embedding is promotion, not inheritance ----
+type Notifier struct{}
+
+func (Notifier) Channel() string { return "email" }
+func (n Notifier) Send(msg string) string {
+	return n.Channel() + ": " + msg // n is a Notifier, always: no virtual dispatch
+}
+
+type SMSNotifier struct {
+	Notifier // embedded: Send and Channel are promoted
+}
+
+func (SMSNotifier) Channel() string { return "sms" } // shadows, does not override
+
+// ---- defer ----
+func deferOrder() {
+	for i := range 3 {
+		defer fmt.Print(i, " ") // argument evaluated now; calls run LIFO
+	}
+}
+
+func readConfig() (err error) {
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("readConfig: %w", err) // a deferred closure can rewrite named results
+		}
+	}()
+	return errors.New("file not found")
+}
+
+func main() {
+	var c Counter
+	c.Inc() // fine: c is addressable, so Go calls (&amp;c).Inc()
+	var _ Incrementer = &amp;c
+	// var _ Incrementer = c // compile error: Counter does not implement Incrementer (Inc has pointer receiver)
+	fmt.Println("1.", c.Value())
+
+	m := map[string]Counter{"a": {}}
+	// m["a"].Inc() // compile error: cannot take the address of m["a"]
+	tmp := m["a"]
+	tmp.Inc()
+	m["a"] = tmp
+	fmt.Println("2.", m["a"].Value())
+
+	s := SMSNotifier{}
+	fmt.Println("3.", s.Channel(), "|", s.Send("hi")) // sms | email: hi
+
+	fmt.Print("4. ")
+	deferOrder()
+	fmt.Println()
+	fmt.Println("5.", readConfig())
+
+	p := new(int)              // *int pointing at a zeroed int
+	sl := make([]int, 2, 8)    // initialised slice header, len 2, cap 8
+	mp := make(map[string]int) // ready-to-use map; var mp map[string]int would panic on write
+	mp["k"] = *p
+	fmt.Println("6.", *p, len(sl), cap(sl), mp)
+
+	names := []string{"a", "b"}
+	// fmt.Println(names...) // compile error: cannot use names (type []string) as []any
+	args := make([]any, len(names))
+	for i, v := range names {
+		args[i] = v // each element must be boxed into a 16-byte interface value
+	}
+	fmt.Println(append([]any{"7."}, args...)...)
+}</code></pre>
+  <pre data-file="output"><code class="language-plaintext">1. 1
+2. 1
+3. sms | email: hi
+4. 2 1 0
+5. readConfig: file not found
+6. 0 2 8 map[k:0]
+7. a b</code></pre>
+  <p>Line 3 is the embedding trap in one line. <code>s.Channel()</code> finds the outer method, but the promoted <code>Send</code> calls <code>Notifier.Channel</code>, so a Java developer expecting "sms: hi" gets "email: hi".</p>
 </section>
 
 <section id="internals">
@@ -1462,6 +1566,9 @@ flowchart TD
     <li><strong>No <code>GOMEMLIMIT</code> in containers.</strong> With <code>GOGC=100</code>, a service whose live heap is 60% of the container limit will be OOM-killed at its next heap-goal target of 120%.</li>
     <li><strong>Using <code>sync.Pool</code> for things that are not buffers.</strong> Pools are emptied by GC, so they are useless for connection pooling and dangerous for objects that hold state between uses unless reset.</li>
     <li><strong>Micro-optimising without profiles.</strong> Converting everything to pointers "to avoid copies" usually increases heap allocation and GC work; measure with benchmarks and pprof.</li>
+    <li><strong>Expecting embedding to override.</strong> A method on the outer struct shadows the embedded one only for callers of the outer type. The embedded type's own methods keep calling its own versions, so template-method designs ported from Java silently run the base behaviour. Inject the variation as an interface or a function value.</li>
+    <li><strong><code>defer</code> inside a loop</strong> over files, rows or locks. Nothing is released until the function returns. Extract the body into a function so each iteration's <code>defer</code> runs at the end of that iteration.</li>
+    <li><strong>Writing to a nil map.</strong> <code>var m map[string]int; m["a"] = 1</code> panics, typically in a struct whose constructor forgot <code>make</code>. Initialise maps in a constructor, or lazily under the same lock that guards writes.</li>
   </ol>
 </section>
 
@@ -1846,6 +1953,9 @@ func closeAll(closers ...io.Closer) error {
   <details class="qa"><summary><span class="qa-kind">Behavioral</span> Describe a time you reduced a service's memory or GC cost. How did you measure success?</summary><div>
     <p>A strong answer names a measurable starting point, the diagnosis, the change and the result. For example: an ingestion service spent 35% CPU in GC; heap profiles showed most allocations came from decoding JSON into <code>map[string]any</code> and converting byte slices to strings for lookups. The change: decode into typed structs, pre-size slices, use <code>m[string(b)]</code> lookups that the compiler does not allocate for, and set <code>GOMEMLIMIT</code> with <code>GOGC=200</code>. The result was GC CPU below 10%, p99 latency down, and the same pods handling more throughput, verified with benchstat on microbenchmarks and a before/after load test and production dashboards. Interviewers are looking for profiling before changing code, a hypothesis tied to how the runtime works, and verification with real metrics, plus awareness of trade-offs such as higher memory use.</p>
   </div></details>
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> Go has no inheritance. How do you reuse behaviour, and what goes wrong when Java developers use embedding as inheritance?</summary><div><p>Go separates the two things inheritance bundles together. <strong>Polymorphism</strong> comes from interfaces, satisfied implicitly by any type with the right methods and usually declared by the consumer. <strong>Code reuse</strong> comes from composition: embedding promotes an inner type's fields and methods to the outer type, and plain fields and functions do the rest. The FAQ's argument is that hierarchies force early taxonomy decisions and couple subclasses to base-class internals (the fragile base class problem), while small interfaces plus composition keep types decoupled.</p><p>The trap is that embedding has no dynamic dispatch. If <code>Base.Process</code> calls <code>b.Validate()</code>, and <code>Derived</code> embeds <code>Base</code> and defines its own <code>Validate</code>, then <code>derived.Process()</code> still calls <code>Base.Validate</code>, because inside <code>Process</code> the receiver is a <code>Base</code>. Template-method and "abstract class with hooks" designs ported from Java therefore silently run the default behaviour. The idiomatic fix is to make the variable part an interface or a function field that <code>Process</code> receives (strategy instead of template method). A second, quieter issue: embedding exports the embedded type's methods, so embedding <code>sync.Mutex</code> or a database handle leaks <code>Lock</code> or <code>Exec</code> into your public API.</p></div></details>
+  <details class="qa"><summary><span class="qa-kind">Coding</span> Explain the output: a loop of <code>defer fmt.Print(i)</code> for i in 0..2, and a function whose deferred closure wraps a named <code>err</code> result.</summary><div><p>The loop prints <code>2 1 0</code>. <code>defer</code> evaluates the function value and its arguments when the statement executes, so the three deferred calls capture 0, 1 and 2, and deferred calls run last-in, first-out when the function returns. If the body were <code>defer func() { fmt.Print(i) }()</code>, each closure would read <code>i</code> at exit. Since Go 1.22 each iteration has its own <code>i</code>, so the output is still <code>2 1 0</code>; before 1.22 the closures shared one variable and printed <code>3 3 3</code> for a three-clause loop.</p><p>With <code>func readConfig() (err error)</code> and <code>defer func() { if err != nil { err = fmt.Errorf("readConfig: %w", err) } }()</code>, the statement <code>return errors.New("file not found")</code> first assigns the value to the named result <code>err</code>, then runs the deferred closure, which rewrites it, and only then does the function return. The caller sees <code>readConfig: file not found</code>, and <code>errors.Is</code> still finds the original through <code>%w</code>. The same mechanism lets <code>defer</code> capture the error from <code>Close</code> on a written file, and lets a <code>recover</code> in a deferred function turn a panic into a returned error at a boundary.</p></div></details>
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> Why can't you pass a <code>[]string</code> to a function that takes <code>[]any</code>, and how does that compare with Java's generics and arrays?</summary><div><p>Because the two slices have different memory layouts. A <code>[]string</code>'s backing array holds 16-byte string headers; a <code>[]any</code>'s holds 16-byte interface values (a type word plus a data pointer). Converting means allocating a new array and boxing each element, which is O(n) work Go refuses to hide behind a conversion, so you write the loop. Go also has no variance: <code>[]Dog</code> is not a <code>[]Animal</code>, even if <code>Dog</code> implements <code>Animal</code>, because a callee could store a <code>Cat</code> in it. Java arrays are covariant and pay for it with a runtime <code>ArrayStoreException</code>. Java generics are invariant (<code>List&lt;String&gt;</code> is not a <code>List&lt;Object&gt;</code>) and recover flexibility with wildcards. Go's modern answer is a type parameter: <code>func Join[T fmt.Stringer](xs []T)</code> accepts any element type with no copy.</p></div></details>
 </section>
 
 <section id="knowledge-check">

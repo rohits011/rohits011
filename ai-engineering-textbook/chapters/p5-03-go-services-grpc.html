@@ -223,6 +223,85 @@ func getEvent(w http.ResponseWriter, r *http.Request) {
     <li><strong>Constructor injection in <code>main</code></strong> is the application context. A <code>run(ctx, getenv, stdout) error</code> function holds the whole lifecycle so it can return errors, run defers and be called from tests. For larger graphs, Google's Wire generates this wiring at compile time; most services do not need it.</li>
     <li><strong>Configuration from the environment</strong>, parsed once into a typed struct and validated with all errors reported together.</li>
   </ul>
+
+  <h3>3.16 The outbound side: <code>http.Client</code> and <code>Transport</code></h3>
+  <p>Most of a service's latency budget is spent calling other services, and Go's outbound HTTP stack has defaults that suit a command-line tool better than a busy microservice. Two types matter. <code>http.Client</code> is a thin policy layer: redirects, cookies, and an overall <code>Timeout</code> covering dial, headers and reading the body. <code>http.Transport</code> is the connection pool, the equivalent of Apache HttpClient's <code>PoolingHttpClientConnectionManager</code> or Reactor Netty's <code>ConnectionProvider</code>. Both are safe for concurrent use and meant to be created once and shared. Creating a client or transport per request throws away the pool, so every call pays for TCP and TLS handshakes.</p>
+  <ul>
+    <li><strong>Timeouts in layers.</strong> <code>http.DefaultClient</code> has no timeout at all. Set <code>Client.Timeout</code> as a ceiling, plus <code>DialContext</code>, <code>TLSHandshakeTimeout</code> and <code>ResponseHeaderTimeout</code> on the transport so a dead peer fails fast. Then pass a per-call deadline derived from the inbound request's context (<code>http.NewRequestWithContext</code>), so a cancelled caller cancels the downstream call. Streaming responses cannot use <code>Client.Timeout</code>, because it would cut the stream; rely on context cancellation and idle checks instead.</li>
+    <li><strong>Pool sizing.</strong> <code>DefaultTransport</code> keeps 100 idle connections in total but only <code>MaxIdleConnsPerHost = 2</code> per host. At a few hundred requests per second to one downstream, every response beyond two concurrent ones closes its connection instead of returning it to the pool. The client churns through new connections, pays the handshakes, and piles up <code>TIME_WAIT</code> sockets until ephemeral ports run out. Raise <code>MaxIdleConnsPerHost</code> to roughly the expected concurrency per host (Little's law, §6.1), and set <code>MaxConnsPerHost</code> as a bulkhead so one slow dependency cannot open unbounded connections.</li>
+    <li><strong>Return connections to the pool.</strong> A connection is reused only after the response body has been read to EOF and closed. Always <code>defer resp.Body.Close()</code> once <code>err == nil</code>, and drain a bounded amount (<code>io.Copy(io.Discard, io.LimitReader(resp.Body, n))</code>) even on error statuses you do not parse.</li>
+    <li><strong>HTTP/2.</strong> Over TLS the transport negotiates HTTP/2 automatically when you use the default TLS configuration, or set <code>ForceAttemptHTTP2</code> when you customise dialing or TLS. HTTP/2 multiplexes many requests over one connection per host, so per-host connection limits matter less but connection-level failures affect more requests. This is also why gRPC needs connection ageing behind L4 load balancers (§12).</li>
+    <li><strong>Retries.</strong> The transport retries only in narrow cases, such as a request on a reused idle connection that failed before any response bytes for an idempotent method. Application retries need backoff with jitter, a retry budget, and idempotency keys for non-idempotent operations.</li>
+  </ul>
+  <pre data-file="main.go"><code class="language-go">// A production-shaped outbound HTTP client, and proof of connection reuse. Go 1.22+.
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httptrace"
+	"sync/atomic"
+	"time"
+)
+
+func newClient() *http.Client {
+	t := &amp;http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&amp;net.Dialer{Timeout: 2 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   2 * time.Second,
+		ResponseHeaderTimeout: 3 * time.Second,
+		MaxIdleConns:          200,
+		MaxIdleConnsPerHost:   64,  // default is 2: the usual cause of connection churn
+		MaxConnsPerHost:       128, // hard cap per downstream: a bulkhead
+		IdleConnTimeout:       90 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+	return &amp;http.Client{Transport: t, Timeout: 5 * time.Second} // whole-exchange ceiling
+}
+
+func call(ctx context.Context, c *http.Client, url string, reused *atomic.Int64) error {
+	trace := &amp;httptrace.ClientTrace{GotConn: func(i httptrace.GotConnInfo) {
+		if i.Reused {
+			reused.Add(1)
+		}
+	}}
+	ctx, cancel := context.WithTimeout(httptrace.WithClientTrace(ctx, trace), time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	// Drain (bounded) so the connection goes back to the idle pool.
+	_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 1&lt;&lt;20))
+	return err
+}
+
+func main() {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"ok":true}`)
+	}))
+	defer srv.Close()
+
+	c := newClient()
+	var reused atomic.Int64
+	for range 50 {
+		if err := call(context.Background(), c, srv.URL, &amp;reused); err != nil {
+			panic(err)
+		}
+	}
+	fmt.Printf("50 sequential calls, %d reused a pooled connection\n", reused.Load())
+}</code></pre>
+  <pre data-file="output"><code class="language-plaintext">50 sequential calls, 49 reused a pooled connection</code></pre>
+  <p><code>httptrace.ClientTrace</code> is the tool for this class of problem. Its <code>GotConn</code> hook reports whether each request reused a pooled connection, and its DNS, connect and TLS hooks break a slow call into phases, much like a browser's network waterfall. Remove the body drain or set <code>MaxIdleConnsPerHost</code> to 0 under concurrent load and the reuse count collapses.</p>
 </section>
 
 <section id="internals">
@@ -3266,6 +3345,7 @@ func (f sinkFunc) WriteBatch(ctx context.Context, ev []Event) error { return f(c
   <details class="qa"><summary><span class="qa-kind">Behavioral</span> Tell me about a time you introduced a new language or framework into a team's stack. How would you introduce Go into a Spring Boot organisation?</summary><div>
     <p>A strong answer is concrete and risk-aware. Start with a narrow, measurable problem where Go's properties matter (an ingestion tier where Spring pods are memory-bound, a sidecar, a CLI), not a rewrite of a domain service. Write down success criteria in advance (cost per million events, p99 latency, operational incidents). Make the Go service a first-class citizen of the existing platform from day one: same CI templates, same observability (Prometheus/OTel naming conventions), same deployment (Helm/Argo), same proto contracts and API guidelines, so operations do not fork. Invest in people: a small group of interested engineers, pairing, a service template like ingestgw, a Go style guide and code review norms (errors, context, no global state). Review after a quarter against the criteria and be willing to stop. Mention what you would not do: mandate Go for everything, or let one enthusiast own a service nobody else can maintain.</p>
   </div></details>
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> A Go service calling one downstream at 2,000 requests per second shows rising latency, thousands of sockets in TIME_WAIT and occasional "cannot assign requested address" errors. What is wrong?</summary><div><p>The client is not reusing connections, so every request dials a new TCP (and probably TLS) connection, and the closing side accumulates TIME_WAIT sockets until ephemeral ports run out ("cannot assign requested address"). Three usual causes, in order of likelihood: (1) <code>DefaultTransport</code>'s <code>MaxIdleConnsPerHost</code> of 2, so with 100 requests in flight only 2 connections return to the pool and the rest are closed after use; (2) response bodies not fully read and closed (for example, an early return on a non-2xx status without draining), which prevents reuse and can also leak goroutines and descriptors; (3) a new <code>http.Client</code> or <code>http.Transport</code> created per request or per handler.</p><p>Confirm with <code>httptrace</code>'s <code>GotConn.Reused</code> counter or a <code>ss -tan state time-wait | wc -l</code> trend, and look at handshake time in traces. Fix: one shared transport per downstream, <code>MaxIdleConnsPerHost</code> sized to the expected concurrency (throughput times latency), <code>MaxConnsPerHost</code> as a bulkhead, a bounded drain plus <code>Close</code> on every response, and layered timeouts with the inbound request's context propagated. If the downstream supports HTTP/2, multiplexing removes most of the problem. Mention the Java parallel: a misconfigured pool in Apache HttpClient (default max per route is small) produces the same symptoms.</p></div></details>
 </section>
 
 <section id="knowledge-check">
