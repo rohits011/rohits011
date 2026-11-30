@@ -46,6 +46,30 @@
 
 <section id="history">
   <h2>2. History: From Log Shipping to Self-Sharding Databases</h2>
+  <figure class="diagram">
+<pre class="mermaid">
+timeline
+  title From log shipping to self-sharding databases
+  section Replication and consensus
+    1989 : Paxos written (published 1998)
+    1997 : Consistent hashing (Karger et al.)
+    2000 : MySQL 3.23 statement-based replication
+    2006–2007 : Bigtable, Chubby, Dynamo, Paxos Made Live
+    2008 : Cassandra open-sourced, MySQL row-based replication
+  section Web-scale sharding
+    2010 : PostgreSQL 9.0 streaming replication, Vitess begins
+    2011 : PostgreSQL synchronous replication
+    2012 : Spanner paper, DynamoDB
+    2014 : Raft paper
+  section Sharding as a product
+    2016 : Citus open-sourced
+    2017 : PostgreSQL logical replication
+    2019 : Vitess graduates CNCF, Microsoft acquires Citus
+    2021–2024 : GitHub, Notion, Figma sharding write-ups
+</pre>
+  <figcaption>Figure 5.1 — Replication and sharding milestones from the subsections below.</figcaption>
+  </figure>
+  <p><strong>Reading the timeline:</strong> replication shipped in mainstream databases a decade before consensus became practical to implement; web companies then sharded relational databases by hand, and the last decade has turned both sharding and consensus-based failover into features of the database or of a proxy in front of it.</p>
   <h3>2.1 Primary/backup and log shipping (1980s–2000s)</h3>
   <p>Commercial databases offered primary/standby replication long before the web: a standby replays the primary's redo log, initially by shipping whole log files. MySQL introduced statement-based replication in version 3.23 (2000), later adding row-based replication (5.1, 2008) because replaying statements such as <code>UPDATE ... LIMIT 10</code> or <code>NOW()</code> on a replica is non-deterministic. PostgreSQL shipped built-in streaming physical replication and hot standby in 9.0 (2010), synchronous replication in 9.1 (2011), and built-in logical replication in 10 (2017). MySQL's semi-synchronous replication arrived as a plugin in 5.5 (2010); the "lossless" <code>AFTER_SYNC</code> wait point became the default in 5.7 (2015). MySQL Group Replication (Paxos-based) became generally available in 5.7.17 (2016).</p>
   <h3>2.2 Consensus (1989–2014)</h3>
@@ -147,6 +171,14 @@
 
   <h3>3.11 Directory-based partitioning</h3>
   <p>Store an explicit lookup table from key (or tenant) to shard. Maximum flexibility: you can move one large tenant to dedicated hardware, place tenants by region for data residency, or migrate tenants one at a time. The directory becomes a critical dependency (cache it aggressively, replicate it, and design what happens when it is unavailable). Shopify's pods and many B2B SaaS platforms use tenant directories; §9.3 shows how.</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Scheme</th><th>Great advantage</th><th>Main danger</th><th>Used by (examples above)</th></tr></thead>
+    <tbody>
+      <tr><td>Key-range (§3.9)</td><td>Efficient range scans on adjacent keys; splits adapt to the data</td><td>Sequential keys (timestamps, increasing IDs) send all writes to one partition</td><td>HBase, Bigtable, CockroachDB</td></tr>
+      <tr><td>Hash (§3.10)</td><td>Spreads even sequential keys uniformly</td><td>Range queries on the partition key hit every partition; naive mod N remaps most keys</td><td>Cassandra, Dynamo, Redis Cluster slots</td></tr>
+      <tr><td>Directory (§3.11)</td><td>Move or isolate individual tenants; place data by region</td><td>The directory is a critical dependency to cache and replicate</td><td>Shopify pods, B2B SaaS tenant maps</td></tr>
+    </tbody>
+  </table></div>
 
   <h3>3.12 Secondary indexes on partitioned data</h3>
   <p>A primary-key lookup goes to one partition. A query on another attribute ("orders with status = PENDING", "users with email = x") needs a secondary index, and there are two ways to partition one:</p>
@@ -155,6 +187,34 @@
     <li><strong>Global (term-partitioned) index</strong>: the index itself is partitioned by the indexed value, so all rows with <code>email = x</code> are found in one index partition. Reads hit one index partition (then fetch rows, possibly from several data partitions). Writes must update an index partition that is usually on a different node, so the index is either updated asynchronously (DynamoDB Global Secondary Indexes are eventually consistent) or with a distributed transaction (Spanner, CockroachDB, YugabyteDB, which keep it consistent at the cost of write latency).</li>
   </ul>
   <p>In application-level sharding you typically build a global index by hand: a separate lookup table such as <code>email → user_id</code>, itself sharded by email, maintained in the same request (with retry and reconciliation) or asynchronously via CDC. Uniqueness across shards (no two accounts with one email) is enforceable only through such a global structure.</p>
+  <figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  subgraph Local["Local index: scatter/gather"]
+    direction TB
+    Q1["WHERE status = PENDING"] --> P1["Partition 1 + its index"]
+    Q1 --> P2["Partition 2 + its index"]
+    Q1 --> P3["Partition 3 + its index"]
+  end
+  subgraph Global["Global index: one index partition"]
+    direction TB
+    Q2["WHERE email = x"] --> GI["Index partition for x"]
+    GI -->|"fetch rows"| D1["Data partition"]
+    W["Row write"] -.->|"async or distributed txn"| GI
+  end
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
+  class Q1,Q2,W client
+  class P1,P2,P3,D1 data
+  class GI infra
+</pre>
+  <figcaption>Figure 5.2 — Local versus global secondary indexes: where the cost lands (reads versus writes).</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> a local index makes writes cheap and pushes the cost to reads, which fan out to every partition and wait for the slowest. A global index makes reads targeted but turns every write into a second, usually remote, update (the dashed edge), which is either eventually consistent or paid for with a distributed transaction.</p>
 
   <h3>3.13 Request routing</h3>
   <p>Something must translate a key into a node address, and keep that mapping current as partitions move. Three placements:</p>
@@ -164,6 +224,35 @@
     <li><strong>Partition-aware client</strong>: the client library holds the map and connects directly (Kafka producers, Redis Cluster clients reacting to <code>MOVED</code>/<code>ASK</code> redirects, DynamoDB's SDK via the request router, your own Spring routing <code>DataSource</code>).</li>
   </ol>
   <p>Whichever you choose, the map changes during rebalancing, so the protocol must handle stale routing: a node that no longer owns a key must reject or redirect, never silently serve.</p>
+  <figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  subgraph A1["1. Any node forwards"]
+    direction TB
+    CA["Client"] --> N1["Any node"] -->|forward| N2["Owning node"]
+  end
+  subgraph A2["2. Routing tier"]
+    direction TB
+    CB["Client"] --> PX["Proxy (VTGate, mongos)"] --> N3["Owning node"]
+    PX -.-> MD[("Metadata in consensus store")]
+  end
+  subgraph A3["3. Partition-aware client"]
+    direction TB
+    CC["Client with partition map"] --> N4["Owning node"]
+  end
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
+  class CA,CB,CC client
+  class N1,PX infra
+  class N2,N3,N4 data
+  class MD infra
+</pre>
+  <figcaption>Figure 5.3 — The three placements of request routing.</figcaption>
+  </figure>
 
   <h3>3.14 Rebalancing strategies</h3>
   <p>Rebalancing moves load when nodes are added, removed or overloaded. Requirements: load is fair afterwards; the database keeps serving during the move; and no more data moves than necessary. Decide also whether it is <strong>automatic or operator-triggered</strong>. Fully automatic rebalancing combined with automatic failure detection is dangerous: an overloaded node that responds slowly is declared dead, its partitions are moved, the extra streaming load slows the remaining nodes, and the cluster cascades. Many teams let the system propose moves and require a human (or a rate-limited controller) to apply them. <span class="tag opinion">Opinion</span></p>
@@ -176,6 +265,28 @@
     <li><strong>Witness (voter-only) replicas.</strong> A consensus group needs a majority, but not every voter needs a full copy of the data. A witness participates in elections and write quorums with little or no data, which lets two full replicas plus a cheap witness in a third zone or region tolerate the loss of any one site. Google Cloud Spanner documents witness replicas for its multi-region configurations; the same idea appears as tie-breaker nodes in many failover managers.</li>
   </ul>
   <p>The general lesson is that "how many copies" and "how many votes" are separate design parameters. Separating them is how systems reach a quorum across three failure domains while paying for only two full copies of a large dataset.</p>
+  <figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  C["Client"] -->|write| H["Head"]
+  H -->|forward| M["Middle"]
+  M -->|forward| T["Tail"]
+  T -->|"ack once all have it"| C
+  C -->|"read (strongly consistent)"| T
+  CFG["Configuration service (consensus)"] -.->|"repairs chain on failure"| M
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
+  class C client
+  class H,M,T data
+  class CFG infra
+</pre>
+  <figcaption>Figure 5.4 — Chain replication: writes enter at the head, reads and acknowledgements come from the tail.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> because the tail only ever holds writes that every node already has, reading from it is strongly consistent without a quorum. The cost is visible in the chain itself: write latency grows with each hop, and a slow middle node stalls every write until the configuration service removes it.</p>
 </section>
 
 <section id="internals">
@@ -239,6 +350,26 @@
     <li><strong>Clean up</strong> after a bake period: stop reverse replication and drop the source.</li>
   </ol>
   <p>The alternative, application <strong>dual writes</strong> (write to old and new locations from the service), is tempting and error-prone: the two writes are not atomic, retries reorder them, and you must still backfill historical data. CDC-based copying has one source of truth for ordering, the log. <span class="tag opinion">Opinion</span></p>
+  <figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  P["1. Provision targets"] --> CP["2. Copy snapshot, record log position"] --> CU["3. Catch up from change stream"] --> V["4. Verify (VDiff, checksums)"] --> R["5. Switch reads"] --> W["6. Switch writes, reverse replication"] --> CL["7. Clean up after bake"]
+  V -->|mismatch| CU
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
+  class P,CP,CU infra
+  class V decision
+  class R service
+  class W risk
+  class CL data
+</pre>
+  <figcaption>Figure 5.5 — The seven-step online resharding pattern; only step 6 needs a brief write pause.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> every step before the write switch is reversible without user impact. The write switch (red) is the only moment writes pause, and reverse replication keeps even that step reversible until clean-up.</p>
 </section>
 
 <section id="architecture">
@@ -264,7 +395,7 @@ sequenceDiagram
   R2-->>P: ACK (later, not waited for)
   R1->>R1: apply asynchronously
 </pre>
-  <figcaption>Figure 5.1 — Semi-synchronous (or ANY 1 synchronous) commit: the client waits for the fastest replica, not all of them.</figcaption>
+  <figcaption>Figure 5.6 — Semi-synchronous (or ANY 1 synchronous) commit: the client waits for the fastest replica, not all of them.</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> the acknowledgement depends on the primary's own fsync plus one replica round trip, so commit latency is roughly local flush time plus the fastest replica's RTT. Durability: if the primary dies after replying, Replica 1 has the transaction, so promoting it loses nothing. Visibility: Replica 1 has <em>received</em> the change but may not have <em>applied</em> it, so a read-your-writes query sent to Replica 1 immediately can still miss it. Durability and read consistency are different guarantees.</p>
 
@@ -287,7 +418,7 @@ sequenceDiagram
   D-->>A: leader is B, epoch 8
   A->>A: pg_rewind and follow B
 </pre>
-  <figcaption>Figure 5.2 — Lease-based leadership: the old leader fences itself before anyone else can be elected.</figcaption>
+  <figcaption>Figure 5.7 — Lease-based leadership: the old leader fences itself before anyone else can be elected.</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> safety rests on the ordering "A stops writing before its lease can expire and B can acquire it". That ordering depends on bounded clock drift between A and etcd and on A actually acting on its own timer even if it is paused; a process frozen by a long GC pause or VM migration can wake up after expiry still believing it leads. Hence the extra layers: a watchdog (Patroni can use the Linux watchdog to reset a node that fails to demote in time) and fencing tokens checked by storage.</p>
 
@@ -306,22 +437,33 @@ flowchart LR
   S2P -. CDC .-> K
   K --> GI["Global index and search (email to user, full-text)"]
   K --> WH[("Warehouse for cross-shard analytics")]
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
+  class U client
+  class API,RT service
+  class M,K infra
+  class S1P,S2P,S1R,S2R data
+  class GI,WH data
 </pre>
-  <figcaption>Figure 5.3 — Logical shards on a few physical clusters, with CDC feeding the cross-shard views.</figcaption>
+  <figcaption>Figure 5.8 — Logical shards on a few physical clusters, with CDC feeding the cross-shard views.</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> requests carry a shard key (tenant ID, user ID); the router maps it to one of 512 logical shards and then, via a cached shard map, to the physical cluster holding that logical shard. Moving a logical shard means copying one schema or set of rows and updating one map entry. Queries that cannot carry the shard key (search, admin reports, uniqueness on email) are served by derived stores fed by CDC rather than by scatter/gather on the OLTP shards.</p>
 
   <h3>5.4 Interactive: quorums, failures and stale reads</h3>
   <figure class="diagram">
     <div class="widget" data-widget="quorum"></div>
-    <figcaption>Figure 5.4 — N/W/R quorum simulator: write and read with replicas going up and down.</figcaption>
+    <figcaption>Figure 5.9 — N/W/R quorum simulator: write and read with replicas going up and down.</figcaption>
   </figure>
   <p>Start with N=3, W=2, R=2 and perform a write, then a read: the read and write sets must overlap, so the read returns the latest version. Now take one replica down: both operations still succeed, which is the availability argument for quorums. Take two down: writes and reads both fail, because neither can collect two responses. Next set W=1, R=1 (W + R = N, not greater): write while one replica is down, bring it back, and read repeatedly; some reads hit the replica that missed the write and return a stale value. Finally try W=3, R=1: reads are fast and fresh, but a single replica failure blocks all writes. The widget makes the trade-off concrete: W and R slide availability between reads and writes, and only W + R &gt; N buys overlap.</p>
 
   <h3>5.5 Interactive: consistent hashing and virtual nodes</h3>
   <figure class="diagram">
     <div class="widget" data-widget="consistent-hashing"></div>
-    <figcaption>Figure 5.5 — Hash ring with configurable virtual nodes; observe key movement on node add/remove.</figcaption>
+    <figcaption>Figure 5.10 — Hash ring with configurable virtual nodes; observe key movement on node add/remove.</figcaption>
   </figure>
   <p>Set one virtual node per server and look at the arc sizes: with few points, arcs vary wildly, so some servers own several times the average share. Increase the vnode count and watch the load distribution flatten. Then add a server and count the keys that move: with consistent hashing it is roughly 1/(N+1) of the keys, taken from many servers when vnodes are high, or all from a single neighbour when vnodes are 1. Compare with mod-N hashing, where adding the fifth server moves around 80% of keys. Removing a server shows the reverse: with many vnodes its keys disperse across the survivors instead of doubling one neighbour's load.</p>
 </section>
@@ -342,6 +484,16 @@ flowchart LR
     <li><strong>Consistent hashing / fixed partitions / jump hash</strong>: optimal movement, an expected \(1/(N+1)\) of keys going to the new node and nothing moving between old nodes.</li>
   </ul>
   <p>Back-of-envelope: 20 TB over 10 nodes, add one: mod-N moves about 18 TB, consistent hashing about 1.8 TB. At a throttled 100 MB/s of streaming per node that is the difference between hours and days of elevated I/O <span class="tag illus">Illustrative</span>.</p>
+  <figure class="diagram">
+<pre class="mermaid">
+xychart-beta
+  title "Data moved when adding an 11th node to 20 TB"
+  x-axis ["mod-N hashing", "Consistent hashing"]
+  y-axis "Data moved (TB)" 0 --> 20
+  bar [18, 1.8]
+</pre>
+  <figcaption>Figure 5.11 — The back-of-envelope example above as a chart (Illustrative): about 18 TB versus about 1.8 TB.</figcaption>
+  </figure>
 
   <h3>6.3 Load balance with virtual nodes</h3>
   <p>With one point per node on a ring, arc lengths follow (approximately) an exponential distribution; the largest of \(N\) arcs is about \(\ln N\) times the mean, so with 100 nodes the busiest owns around 4.6 times its fair share. With \(V\) virtual nodes each node's share is a sum of \(V\) arcs, whose relative standard deviation shrinks like \(1/\sqrt{V}\). With \(V=100\), expect roughly ±10% spread; with \(V=256\) about ±6%. More vnodes cost memory for the ring, more ranges to repair and stream, and in Cassandra worse availability when several nodes fail together (more vnodes means more distinct replica sets, so any two-node failure is more likely to cover all replicas of some range at RF=3), which is why Cassandra 4.0 lowered the default <code>num_tokens</code> from 256 to 16 together with a smarter token allocation algorithm <span class="tag version">Version-sensitive · checked Nov 2026</span>.</p>
@@ -921,19 +1073,29 @@ public final class ScatterGather {
 <figure class="diagram">
 <pre class="mermaid">
 flowchart TD
-  A["Single primary near a limit?"] -->|No| B["Do not shard: tune, scale up, cache, replicas"]
-  A -->|Yes| C["Is load concentrated in a few domains?"]
+  A{"Single primary near a limit?"} -->|No| B["Do not shard: tune, scale up, cache, replicas"]
+  A -->|Yes| C{"Load concentrated in a few domains?"}
   C -->|Yes| D["Functional partitioning first"]
-  C -->|No| E["Does a key scope most requests and invariants?"]
+  C -->|No| E{"Does a key scope most requests and invariants?"}
   D --> E
   E -->|No| F["Consider distributed SQL, or redesign the model"]
-  E -->|Yes| G["Starting fresh or can migrate engines?"]
+  E -->|Yes| G{"Starting fresh or can migrate engines?"}
   G -->|Yes| H["Distributed SQL or managed sharded service"]
-  G -->|No| I["MySQL or PostgreSQL in place?"]
+  G -->|No| I{"MySQL or PostgreSQL in place?"}
   I -->|MySQL| J["Vitess"]
   I -->|PostgreSQL| K["Citus, or app-level sharding with logical shards"]
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
+  class A,C,E,G,I decision
+  class B,D service
+  class F risk
+  class H,J,K data
 </pre>
-<figcaption>Figure 5.6 — A decision flow for sharding a relational workload.</figcaption>
+<figcaption>Figure 5.12 — A decision flow for sharding a relational workload.</figcaption>
 </figure>
   <p><strong>Reading the diagram:</strong> the flow pushes sharding as late as possible and functional partitioning first, then asks the question that determines whether sharding will be pleasant: does one key scope both requests and invariants? If not, any sharded design will be dominated by cross-shard work, and a database that hides it (distributed SQL) or a model change is the better investment. Between Vitess, Citus and in-house routing, the deciding factors are the engine you already run and whether your managed provider supports the tool (Citus is available as a managed service on Azure; many managed PostgreSQL services do not support it) <span class="tag version">Version-sensitive · checked Nov 2026</span>. <span class="tag opinion">Opinion</span></p>
 

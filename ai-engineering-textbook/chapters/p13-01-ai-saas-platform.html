@@ -50,6 +50,20 @@
   <p>In the late 1990s, "application service providers" hosted a separate copy of enterprise software per customer, a model we would now call <em>siloed</em>. Salesforce, founded in 1999, popularised the <strong>multi-tenant</strong> architecture in which all customers share one application and one database schema, separated by an organisation identifier and metadata-driven customisation. Shared infrastructure brought the economics that made SaaS a mass market.</p>
   <p>Cloud infrastructure (Amazon S3 and EC2 launched in 2006) made per-use pricing familiar to engineers: you pay for requests, gigabytes and instance-hours. Developer-facing APIs such as Twilio and Stripe made <strong>usage-based pricing</strong> standard for API businesses in the 2010s, and metering became core infrastructure. AWS later formalised SaaS architecture vocabulary (silo, pool, bridge; tenant isolation strategies) in its SaaS Lens and whitepapers. Its Builders' Library described <strong>shuffle sharding</strong> as a way to contain noisy neighbours.</p>
   <p>LLM APIs, from OpenAI's API beta in 2020 onwards and then many providers, priced <em>per token</em>, separately for input and output, with discounts for cached and batched tokens. AI products therefore inherited a variable COGS per request at a scale classic SaaS never had. A single heavy user can cost more than their subscription. Since 2023, the industry has converged on a few patterns: an internal <strong>LLM gateway</strong> as the choke point, credits or token-based plans, hybrid pricing (seat plus usage), and billing platforms adding first-class AI metering. Stripe documents an LLM token billing feature, in preview at the time of writing, that meters tokens per customer by model and token type <span class="tag version">Version-sensitive · checked Nov 2026</span>.</p>
+  <figure class="diagram">
+<pre class="mermaid">
+timeline
+  title From hosted software to token-metered SaaS
+  Late 1990s : ASPs host a siloed copy per customer
+  1999 : Salesforce founded, multi-tenant shared schema
+  2006 : Amazon S3 and EC2, per-use infrastructure pricing
+  2010s : Twilio and Stripe make usage-based API pricing standard : AWS names silo, pool and bridge
+  2020 : OpenAI API beta, per-token pricing
+  2023 onwards : LLM gateways, credits and hybrid seat plus usage plans
+</pre>
+  <figcaption>Figure 13.1.1 — The pricing and tenancy milestones described above.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> tenancy (silo to pool) was settled in the SaaS era; what the AI era adds is a variable cost per request, which is why metering and gateways appear only in the last entry.</p>
 </section>
 
 <section id="fundamentals">
@@ -139,7 +153,7 @@ sequenceDiagram
   GW->>RL: settle(r-91, actual credits)
   GW->>K: UsageEvent(id=requestId, tid, model, tokens, credits, feature)
 </pre>
-  <figcaption>Figure 13.1.1 — A model call: entitlement lookup, rate-limit and credit reservation, forward with fallback, settlement and metering.</figcaption>
+  <figcaption>Figure 13.1.2 — A model call: entitlement lookup, rate-limit and credit reservation, forward with fallback, settlement and metering.</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> the gateway <em>reserves</em> an estimated number of credits before calling the provider (based on input token count and <code>max_tokens</code>) and <em>settles</em> to the actual amount afterwards. Without the reservation, 50 concurrent requests from one tenant would all pass a "balance &gt; 0" check and overspend. The usage event is emitted after the stream ends, keyed by a request ID, so a retried emission is deduplicated downstream. The fallback is a plan-level policy. Enterprise tenants with residency requirements never fall back to a provider or region outside their allowed set, so the routing table is part of the tenant's entitlements.</p>
 
@@ -166,8 +180,18 @@ flowchart LR
   BILL -->|meter events, idempotent| STRIPE["Billing provider"]
   PG --> DASH["tenant usage dashboards"]
   LAKE --> FIN["finance: margin and reconciliation"]
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
+  class GW,DOC,STO,DD,AGG,BILL service
+  class K1,K2,PG,LAKE data
+  class STRIPE risk
+  class DASH,FIN client
 </pre>
-  <figcaption>Figure 13.1.2 — Usage events flow from producers through deduplication to aggregates, billing and the lake.</figcaption>
+  <figcaption>Figure 13.1.3 — Usage events flow from producers through deduplication to aggregates, billing and the lake. Teal: services we run; amber: topics and stores; red: the external billing provider; blue: consumers of the numbers.</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> raw events are append-only and never mutated. The dedupe stage uses a state store keyed by event ID, with exactly-once semantics in Kafka Streams, so producer retries do not double-bill. Aggregates are written as upserts keyed by <code>(tenant, meter, hour)</code>, so re-processing produces the same numbers. Billing sync sends meter events to the billing provider with an <code>identifier</code> per tenant, meter and hour, which the provider uses for idempotency. The lake copy supports finance analytics and reconciliation against provider invoices. The reconciliation job compares our token totals per model per day with the provider's usage API.</p>
 
@@ -188,39 +212,48 @@ flowchart TB
   subgraph CP["Control plane (global, Spring Boot)"]
     TR["tenant-registry"]
     PL["plans and entitlements"]
-    BS["billing-sync"]
     IDF["identity federation (OIDC/SAML, SCIM)"]
     PROV["provisioner (saga + GitOps)"]
+    BS["billing-sync"]
   end
   subgraph DPEU["Data plane EU (pooled)"]
-    EDGE1["API edge"]
-    SVC1["app services"]
-    GW1["llm-gateway"]
-    PG1[("Postgres pooled + RLS")]
-    R1[("Redis limits")]
+    EDGE1["API edge"] --> SVC1["app services"]
+    SVC1 --> GW1["llm-gateway"]
+    SVC1 --> PG1[("Postgres pooled + RLS")]
+    GW1 --> R1[("Redis limits")]
   end
   subgraph DPUS["Data plane US (pooled + bridge)"]
-    EDGE2["API edge"]
-    SVC2["app services"]
-    GW2["llm-gateway"]
-    PG2[("Postgres pooled")]
-    PG3[("Postgres bridge: schema per tenant")]
+    EDGE2["API edge"] --> SVC2["app services"]
+    SVC2 --> GW2["llm-gateway"]
+    SVC2 --> PG2[("Postgres pooled")]
+    SVC2 --> PG3[("Postgres bridge: schema per tenant")]
   end
-  subgraph SILO["Silo: tenant acme-bank (dedicated namespace + DB + KMS key)"]
-    SVC3["app services"]
-    GW3["llm-gateway (residency-locked routes)"]
-    PG4[("Postgres dedicated")]
+  subgraph SILO["Silo: tenant acme-bank"]
+    SVC3["app services"] --> GW3["llm-gateway (residency-locked routes)"]
+    SVC3 --> PG4[("Postgres dedicated")]
   end
   K[("Kafka usage")]
-  CP --> DPEU
-  CP --> DPUS
-  CP --> SILO
+  PROV -->|"provisions"| EDGE1
+  PROV -->|"provisions"| EDGE2
+  PROV -->|"provisions"| SVC3
+  PL -.->|"entitlements"| GW1
   GW1 --> K
   GW2 --> K
   GW3 --> K
-  K --> BS
+  BS -.->|"consumes usage"| K
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
+  class TR,PL,BS,IDF,PROV infra
+  class EDGE1,EDGE2 client
+  class SVC1,SVC2,SVC3 service
+  class GW1,GW2,GW3 risk
+  class PG1,PG2,PG3,PG4,R1,K data
 </pre>
-  <figcaption>Figure 13.1.3 — One control plane managing pooled, bridged and siloed data planes across regions.</figcaption>
+  <figcaption>Figure 13.1.4 — One control plane managing pooled, bridged and siloed data planes across regions; the silo has a dedicated namespace, database and KMS key. Each subgraph is a tier or region. Violet: control-plane services; blue: API edge; teal: application services; red: LLM gateways, the cost and trust choke point; amber: data stores and the usage topic.</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> the control plane holds no customer content. It holds tenant metadata, plans and billing state, so it can be global while data planes are regional. A silo runs the same images and charts as the pooled plane with different values (dedicated DB endpoint, KMS key, routing table), which keeps the code path identical. Usage events from every plane converge on one metering pipeline. Events carry the data-plane ID and contain no customer content, only counts.</p>
 
@@ -275,14 +308,14 @@ erDiagram
     text reference
   }
 </pre>
-  <figcaption>Figure 13.1.4 — Control-plane entities for plans, keys, usage and credits.</figcaption>
+  <figcaption>Figure 13.1.5 — Control-plane entities for plans, keys, usage and credits.</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> credits are a <strong>ledger</strong> (grants, purchases, consumption, adjustments), not a mutable balance column. The balance is a sum, and every change has a reference: an invoice, a usage hour or a support ticket. Redis holds the <em>real-time</em> balance for enforcement and is periodically reconciled against the ledger, which is the source of truth.</p>
 
   <h3>5.3 Try the rate limiter</h3>
   <figure class="diagram">
     <div class="widget" data-widget="rate-limiter"></div>
-    <figcaption>Figure 13.1.5 — Interactive: token bucket vs fixed window vs sliding-window log under bursts.</figcaption>
+    <figcaption>Figure 13.1.6 — Interactive: token bucket vs fixed window vs sliding-window log under bursts.</figcaption>
   </figure>
   <p>Set a burst larger than the bucket capacity and compare the algorithms. The token bucket allows a short burst up to its capacity and then a steady rate. That suits AI requests, where a user often fires a few in a row and then pauses. Fixed windows let through up to twice the limit at window edges. The gateway uses token buckets for requests and tokens per minute, and a reservation ledger (not a bucket) for monthly credits.</p>
 
@@ -311,6 +344,17 @@ erDiagram
   <p>where \(u\) is the COGS value of one credit. If a credit sells for $0.01 and the target gross margin on usage is 70%, then \(u = \$0.003\). A typical RAG answer on Sonnet 5.5 (7,000 input tokens, 400 output) costs \(7{,}000 \cdot 2/10^6 + 400 \cdot 10/10^6 = \$0.018\), which is 6 credits. The same answer on Haiku 5.5 costs about \(7{,}000 \cdot 0.1/10^6 + 400 \cdot 0.5/10^6 = \$0.0009\), or 0.3 credits. Publish the per-model credit rates so customers can choose cheaper models, and round up per request to whole tenths of a credit.</p>
   <h3>6.2 Plan margin under a heavy-tailed workload</h3>
   <p>Usage per seat is heavy-tailed: a few power users dominate. Suppose a Team plan costs $30 per seat per month and includes 1,500 credits ($4.50 of COGS at \(u\)). If seat usage follows a distribution with mean 900 credits and a 99th percentile of 9,000, then the <em>expected</em> COGS per seat is \(900 \cdot u = \$2.70\), a 91% margin on the seat fee before infrastructure. Without a cap, a 99th-percentile seat costs \(9{,}000 \cdot u = \$27\), nearly the entire fee. Included credits plus metered overage (charged at the credit price) bound the downside: the overage revenue on that seat is \((9{,}000 - 1{,}500) \cdot \$0.01 = \$75\) against \$22.50 of extra COGS.</p>
+  <figure class="diagram">
+<pre class="mermaid">
+%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#0e7c86, #a9690e"}}}}%%
+xychart-beta
+  title "Team plan: seat fee versus usage COGS per seat (USD per month)"
+  x-axis ["Seat fee", "Included 1,500 credits", "Mean seat (900 credits)", "p99 seat uncapped (9,000)"]
+  y-axis "US dollars per seat per month" 0 --> 35
+  bar [30, 4.50, 2.70, 27]
+</pre>
+  <figcaption>Figure 13.1.7 — <span class="tag illus">Illustrative</span> The worked example above at u = $0.003 per credit: a $30 seat fee against $4.50 of included-credit COGS, $2.70 expected COGS for a mean seat and $27 for an uncapped 99th-percentile seat.</figcaption>
+  </figure>
   <h3>6.3 Rate-limit sizing</h3>
   <p>A token bucket has capacity \(b\) (burst) and refill rate \(r\). Over any interval \(t\), a tenant can send at most \(b + rt\) requests. Choose \(r\) from plan throughput and \(b\) from the burst you want to tolerate. For tokens-per-minute limits, charge the bucket with an <em>estimate</em> on admission (input tokens + <code>max_tokens</code>) and refund the difference on completion. Otherwise a tenant that sets <code>max_tokens=64000</code> on many concurrent streams bypasses the limit.</p>
   <p>Provider capacity allocation: if the organisation's limit on a model is \(C\) tokens per minute and plans have weights \(w_p\) with current demand \(d_p\), weighted max-min fairness allocates \(a_p = \min(d_p, \frac{w_p}{\sum_{q \in A} w_q} C_{\text{remaining}})\), iterating over unsatisfied plans \(A\). In practice, a reserved fraction for Enterprise (say 40%) plus weighted sharing of the remainder is simpler and almost as good.</p>
@@ -755,6 +799,24 @@ class CrossTenantIT {
       <tr><td>M7 Reconciliation and margin</td><td>Daily provider-usage reconciliation; per-plan margin reports</td><td>Reconciliation error &lt; 0.5% for 30 consecutive days; margin dashboard reviewed by finance</td></tr>
     </tbody>
   </table></div>
+  <figure class="diagram">
+<pre class="mermaid">
+timeline
+  title Lumen milestone sequence
+  section Foundations
+    M1 Tenancy core : tenant registry and RLS
+    M2 Gateway v1 : streaming proxy, buckets, usage events
+  section Money
+    M3 Metering : dedupe and hourly aggregates
+    M4 Billing : meters, credit ledger, webhooks
+  section Scale and enterprise
+    M5 Fairness and fallbacks : capacity by plan, load shedding
+    M6 Enterprise tiers : bridge and silo via GitOps
+    M7 Reconciliation and margin : daily reconciliation, margin reports
+</pre>
+  <figcaption>Figure 13.1.8 — The seven milestones in build order, grouped into phases. The order reflects dependencies (no billing before deduplicated metering), not calendar dates; acceptance criteria are in the table above.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> each phase leaves a demonstrable system. After M2 you have an isolated, rate-limited AI platform; after M4 it can charge correctly; M5 to M7 make it safe to sell to enterprises and to finance.</p>
 </section>
 
 <section id="case-studies">
@@ -804,8 +866,19 @@ flowchart TD
   S -->|no| POOL["Pool tier (Free/Team)"]
   S -->|yes| BR["Bridge tier: schema + KMS key per tenant"]
   R -->|yes| SI["Silo tier: dedicated namespace, DB, key, routes"]
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
+  class C client
+  class R,S decision
+  class POOL service
+  class BR data
+  class SI infra
 </pre>
-  <figcaption>Figure 13.1.6 — Choosing a tenancy model at onboarding.</figcaption>
+  <figcaption>Figure 13.1.9 — Choosing a tenancy model at onboarding.</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> the tenancy model is a <em>commercial</em> decision with technical consequences. Making it a field in the tenant registry, driven by the same provisioning saga, is what keeps it cheap to offer all three.</p>
 </section>

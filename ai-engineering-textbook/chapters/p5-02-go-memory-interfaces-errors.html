@@ -66,6 +66,29 @@
       <tr><td>Aug 2026</td><td>Go 1.27: generic methods (methods with their own type parameters)</td><td>Removes the most common complaint about Go generics.</td></tr>
     </tbody>
   </table></div>
+<figure class="diagram">
+<pre class="mermaid">
+timeline
+  title Go memory management and type system milestones
+  section Founding design
+    2009 : Open-sourced with interfaces, error values, STW GC
+    2012 : Go 1.0 freezes the error interface
+  section Low-pause GC
+    2015 : Go 1.5 concurrent tri-colour collector
+    2017 : Go 1.8 hybrid write barrier
+    2019 : Go 1.13 error wrapping with %w
+    2020 : Go 1.14 asynchronous preemption
+  section Generics and limits
+    2022 : Go 1.18 generics, Go 1.19 GOMEMLIMIT
+    2023 : Go 1.20 errors.Join, Go 1.21 PGO
+    2024 : Go 1.23 range-over-func iterators
+  section Faster runtime
+    2025 : Go 1.24 Swiss tables, Go 1.25 Green Tea experiment
+    2026 : Go 1.26 Green Tea default, Go 1.27 generic methods
+</pre>
+  <figcaption>Figure 5.2.1 — The same history as the table, grouped into four eras; years with two releases are merged into one entry.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> the first decade was spent making the collector concurrent without moving objects; the second added the type-system and error features that the original design left out (wrapping, generics, joined errors) and container-aware memory limits, and the latest releases speed up the runtime’s core data structures.</p>
   <p>Over the same years the JVM went the other way on several axes: from a world of mostly stop-the-world collectors to concurrent, region-based and moving collectors (G1 default in JDK 9, ZGC production-ready in JDK 15, generational ZGC in JDK 21), and from checked exceptions everywhere to frameworks that wrap almost everything in unchecked ones. Both ecosystems converged on low-pause concurrent collection; they differ in that the JVM achieves it with moving collectors and read or load barriers, while Go achieves it without moving anything, relying on fewer, inline-allocated objects. <span class="tag opinion">Opinion</span></p>
 </section>
 
@@ -116,6 +139,13 @@
 
   <h3>3.15 Methods, receivers and embedding: composition instead of inheritance</h3>
   <p><strong>Method sets.</strong> A method declared with a value receiver, <code>func (c Counter) Value()</code>, belongs to the method set of both <code>Counter</code> and <code>*Counter</code>. A method with a pointer receiver, <code>func (c *Counter) Inc()</code>, belongs only to <code>*Counter</code>. The reason is addressability. Calling a pointer method needs an address, and a value stored inside an interface (or a map element, or a function's return value) has no stable address the compiler can take. So <code>var i Incrementer = c</code> fails to compile while <code>= &amp;c</code> works. Within ordinary code Go hides the difference: <code>c.Inc()</code> on an addressable variable is rewritten to <code>(&amp;c).Inc()</code>. That convenience is why the interface case surprises people. The Go FAQ entry "Why do T and *T have different method sets?" adds the deeper reason: if interfaces could call pointer methods on a copy, mutations would silently apply to the copy and vanish.</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Method declared on</th><th>In method set of <code>Counter</code>?</th><th>In method set of <code>*Counter</code>?</th><th><code>var i Iface = c</code> compiles?</th></tr></thead>
+    <tbody>
+      <tr><td>Value receiver: <code>func (c Counter) Value()</code></td><td><strong>Yes</strong></td><td>Yes</td><td>Yes</td></tr>
+      <tr><td>Pointer receiver: <code>func (c *Counter) Inc()</code></td><td>No (no stable address)</td><td><strong>Yes</strong></td><td>No; use <code>= &amp;c</code></td></tr>
+    </tbody>
+  </table></div>
   <p><strong>Choosing the receiver.</strong> Use a pointer receiver when the method mutates the receiver, when the struct is large, or when it contains a <code>sync.Mutex</code> or other field that must not be copied. Use a value receiver for small, immutable value types (<code>time.Time</code>, a <code>Money</code> struct). Keep one style per type (§11.1).</p>
   <p><strong>Embedding is promotion, not inheritance.</strong> Go has no classes, no subtype polymorphism between structs and no <code>extends</code>. The FAQ argues that type hierarchies force early design decisions that are hard to change, and that interfaces satisfied implicitly give polymorphism without that coupling. Embedding a type, <code>type SMSNotifier struct { Notifier }</code>, makes the embedded type's fields and methods <em>promoted</em>: <code>s.Send(...)</code> is shorthand for <code>s.Notifier.Send(...)</code>. The outer type can declare a method with the same name, which shadows the promoted one. But there is <strong>no virtual dispatch</strong>. Inside <code>Notifier.Send</code>, the receiver is a <code>Notifier</code>, so its call to <code>n.Channel()</code> always runs <code>Notifier.Channel</code>, never the outer type's version. The template-method pattern you would write with an abstract class in Java therefore does not work through embedding. Pass the varying behaviour in as an interface or a function field instead.</p>
   <p>Embedding is still extremely useful. Embedding an interface in a struct lets you implement only the methods you need (common in test fakes and <code>http.ResponseWriter</code> wrappers). Embedding interfaces in interfaces composes them (<code>io.ReadWriter</code>). Embedding <code>sync.Mutex</code> gives a type <code>Lock</code>/<code>Unlock</code> methods, though that also exports them, which is usually undesirable. Use a named field <code>mu sync.Mutex</code> unless you mean it.</p>
@@ -322,6 +352,7 @@ func main() {
   <figure class="diagram">
 <pre class="mermaid">
 flowchart TB
+  ALLOC["mallocgc(size, type)"]
   subgraph PER_P["Per P (no locks)"]
     MC["mcache: one span per size class x scan/noscan"]
     TINY["tiny allocator (under 16 B, no pointers)"]
@@ -332,33 +363,44 @@ flowchart TB
     SCAV["background scavenger returns pages to OS"]
   end
   OS["OS: mmap / madvise"]
-  ALLOC["mallocgc(size, type)"] --&gt; TINY
+  ALLOC --&gt; TINY
   ALLOC --&gt; MC
   ALLOC --&gt;|large| MHEAP
   MC --&gt;|span full| MCEN
   MCEN --&gt;|no free span| MHEAP
   MHEAP --&gt; OS
   SCAV --&gt; OS
+  class ALLOC client
+  class MC,TINY service
+  class MCEN,MHEAP data
+  class SCAV,OS infra
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
 </pre>
-  <figcaption>Figure 5.2.1 — The allocator hierarchy: per-P caches, central lists, and the page heap.</figcaption>
+  <figcaption>Figure 5.2.2 — The allocator hierarchy: per-P caches, central lists, and the page heap.</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> the common path is the top box: an allocation finds a free slot in the P's cached span with no lock, much like a JVM thread allocating in its TLAB. Only when a span fills does the P go to the shared <code>mcentral</code> for its size class, and only when that has nothing does the global page heap get involved. Large objects skip the caches. Unlike the JVM there is no eden/survivor/old structure: all small objects of a given size class share spans regardless of age.</p>
 
   <figure class="diagram">
 <pre class="mermaid">
 stateDiagram-v2
-  [*] --&gt; Off
-  Off --&gt; SweepTermination: heap reaches trigger
+  state "Off" as GCoff
+  [*] --&gt; GCoff
+  GCoff --&gt; SweepTermination: heap reaches trigger
   SweepTermination --&gt; Mark: STW pause, enable write barrier
   Mark --&gt; MarkTermination: no grey objects left
   MarkTermination --&gt; Sweep: STW pause, disable write barrier
-  Sweep --&gt; Off: all spans swept
+  Sweep --&gt; GCoff: all spans swept
   note right of Mark
     concurrent: 25 percent of Ps as workers,
     plus mutator assists and idle Ps
   end note
 </pre>
-  <figcaption>Figure 5.2.2 — Phases of a GC cycle.</figcaption>
+  <figcaption>Figure 5.2.3 — Phases of a GC cycle.</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> only the two transitions labelled STW stop all goroutines, and each is short because no stack rescanning or relocation happens there. All real work, marking and sweeping, overlaps your program. The cost you feel is CPU (25% during marking, plus assists) and the extra memory needed to hold garbage until the cycle completes.</p>
 
@@ -370,8 +412,22 @@ flowchart LR
   B --&gt; C["C (white)"]
   A -.-&gt;|"mutator writes A.f = C, deletes B.f"| C
   WB["write barrier shades C grey"] --&gt; C
+  classDef black fill:#0f1c2e,stroke:#0f1c2e,color:#ffffff
+  classDef grey fill:#d9dde3,stroke:#5b6472,color:#0f1c2e
+  classDef white fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
+  class A black
+  class B grey
+  class C white
+  class R client
+  class WB infra
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
 </pre>
-  <figcaption>Figure 5.2.3 — Why a write barrier is needed during concurrent marking.</figcaption>
+  <figcaption>Figure 5.2.4 — Why a write barrier is needed during concurrent marking.</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> A is already scanned (black). If the program stores a pointer to white C into A and removes the only other path (from grey B), the collector would never visit C and would free a live object. The write barrier intercepts the pointer write and shades C (and, with the deletion half, the overwritten pointer), restoring the invariant that black objects never point to unvisited white ones.</p>
 
@@ -402,7 +458,7 @@ classDiagram
   itab --&gt; typedesc
   eface --&gt; typedesc
 </pre>
-  <figcaption>Figure 5.2.4 — Runtime representation of interface values (typedesc stands for the runtime's <code>_type</code> descriptor).</figcaption>
+  <figcaption>Figure 5.2.5 — Runtime representation of interface values (typedesc stands for the runtime's <code>_type</code> descriptor).</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> every interface value is two words. The empty interface points straight at a type descriptor; a non-empty interface points at an itab that pairs the interface with the concrete type and carries the method table. The nil-interface pitfall is visible here: an <code>iface</code> with a non-nil <code>tab</code> and a nil <code>data</code> is not equal to <code>nil</code>.</p>
 
@@ -416,10 +472,20 @@ flowchart TD
   H -- no --&gt; W["wrap with context: fmt.Errorf with %w"]
   W --&gt; RET["return to caller"]
   RET --&gt; EDGE{"At the edge (HTTP or gRPC handler)?"}
-  EDGE -- no --&gt; E
+  EDGE -- "no, next layer up" --&gt; E
   EDGE -- yes --&gt; MAP["map with errors.Is / errors.As to status, log once with full chain"]
+  class E risk
+  class N,H,EDGE decision
+  class OK,HANDLE,W,RET service
+  class MAP client
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
 </pre>
-  <figcaption>Figure 5.2.5 — The life of an error through a layered service.</figcaption>
+  <figcaption>Figure 5.2.6 — The life of an error through a layered service.</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> each layer either handles an error or wraps and returns it, never both logging and returning (which produces the same failure logged five times). Only the edge translates errors into transport status, in one function, the equivalent of a Spring <code>@ControllerAdvice</code>. The chain of wrapped messages becomes a readable causal trace: <code>withdraw 900 from acc-1 (balance 500): insufficient funds</code>.</p>
 </section>
@@ -599,6 +665,18 @@ BenchmarkByPointer            	74807955	        16.20 ns/op	      16 B/op	      
 BenchmarkDynamicBufferSmall   	659177918	         1.984 ns/op	       0 B/op	       0 allocs/op
 BenchmarkDynamicBufferLarge   	  788941	      1543 ns/op	    4096 B/op	       1 allocs/op
 ok  	example.com/g2/escape	4.944s</code></pre>
+<figure class="diagram">
+<pre class="mermaid">
+xychart-beta
+  title "Value vs pointer argument (Illustrative)"
+  x-axis ["ByValue (0 allocs)", "ByPointer (1 alloc, 16 B)"]
+  y-axis "Time per call (ns)" 0 --&gt; 18
+  bar [1.186, 16.20]
+</pre>
+  <figcaption>Figure 5.2.7 — <code>BenchmarkByValue</code> versus <code>BenchmarkByPointer</code> from the output above. <span class="tag illus">Illustrative</span> Machine-specific measurements.</figcaption>
+  </figure>
+  <p><strong>Reading the chart:</strong> the only difference between the two bars is a 16-byte heap allocation caused by escape analysis, and it makes the call more than ten times slower. The two <code>DynamicBuffer</code> lines (1.984 ns versus 1543 ns) tell the same story at larger scale and are left out of the chart only because their range would flatten these bars.</p>
+
   <p>Read the output line by line against §4.1. <code>ByPointer</code> moves <code>p</code> to the heap and costs one 16-byte allocation and about 15&nbsp;ns per call; <code>ByValue</code> costs about 1&nbsp;ns and zero allocations. <code>LocalPointer</code> takes an address that never leaves, so it allocates nothing, and the <code>TestAllocs</code> test pins that fact so a future refactor cannot silently regress it (a technique worth copying for hot paths). <code>Counter</code>'s captured <code>n</code> moves to the heap with the closure. <code>Log</code> shows that passing a struct to <code>fmt.Println</code> boxes it into an interface that escapes. The two <code>DynamicBuffer</code> benchmarks show the Go 1.25 small-buffer optimisation: 16 bytes fit the stack buffer, 4,096 do not. <code>-gcflags=-m=2</code> prints the full escape path ("flow: ~r0 = &amp;p") when you need to know <em>why</em>.</p>
   <div class="callout java"><p class="callout-title">Java angle</p><p>HotSpot's escape analysis happens at JIT time, varies with inlining decisions and warm-up, and is invisible unless you use diagnostic flags such as <code>-XX:+PrintEscapeAnalysis</code> on a debug build. The closest everyday equivalent of <code>-gcflags=-m</code> plus <code>ReportAllocs</code> is JMH with <code>-prof gc</code>, which reports <code>gc.alloc.rate.norm</code> bytes per operation.</p></div>
 
@@ -885,6 +963,29 @@ GOGC=400  GOMEMLIMIT=-      cycles=8    heapGoal= 326 MiB gcCPU=0.00s totalMem= 
 GOGC=50   GOMEMLIMIT=-      cycles=57   heapGoal=  98 MiB gcCPU=0.03s totalMem= 109 MiB wall=361ms
 GOGC=off  GOMEMLIMIT=200MiB cycles=13   heapGoal= 185 MiB gcCPU=0.01s totalMem= 195 MiB wall=419ms
 GOGC=100  GOMEMLIMIT=100MiB cycles=66   heapGoal=  91 MiB gcCPU=0.04s totalMem= 104 MiB wall=372ms</code></pre>
+<figure class="diagram">
+<pre class="mermaid">
+xychart-beta
+  title "Heap goal per GC setting (Illustrative)"
+  x-axis ["GOGC=50", "GOGC=100", "GOGC=400", "off + 200MiB limit", "100 + 100MiB limit"]
+  y-axis "Heap goal (MiB)" 0 --&gt; 350
+  bar [98, 130, 326, 185, 91]
+</pre>
+  <figcaption>Figure 5.2.8 — Heap goal from the five runs above. <span class="tag illus">Illustrative</span> Machine-specific measurements.</figcaption>
+  </figure>
+  <p><strong>Reading the chart:</strong> the first three bars show <code>GOGC</code> scaling the heap goal; the last two show <code>GOMEMLIMIT</code> taking over, first as the only trigger (185 MiB, just under its 200 MiB limit), then overriding <code>GOGC=100</code> to hold the goal at 91 MiB.</p>
+<figure class="diagram">
+<pre class="mermaid">
+xychart-beta
+  title "GC cycles per setting (Illustrative)"
+  x-axis ["GOGC=50", "GOGC=100", "GOGC=400", "off + 200MiB limit", "100 + 100MiB limit"]
+  y-axis "GC cycles in the run" 0 --&gt; 70
+  bar [57, 30, 8, 13, 66]
+</pre>
+  <figcaption>Figure 5.2.9 — GC cycle counts from the same five runs. <span class="tag illus">Illustrative</span></figcaption>
+  </figure>
+  <p><strong>Reading the chart:</strong> cycle count is the mirror image of the heap goal: the smaller the goal, the more cycles. The tightest setting, a 100 MiB limit, runs the most cycles (66).</p>
+
 <pre data-file="GODEBUG=gctrace=1 (first three cycles)"><code class="language-plaintext">gc 1 @0.000s 26%: 0.11+0.58+0.008 ms clock, 0.46+0.34/0.51/0.86+0.034 ms cpu, 4-&gt;4-&gt;4 MB, 4 MB goal, 0 MB stacks, 0 MB globals, 4 P
 gc 2 @0.001s 23%: 0.28+0.23+0.026 ms clock, 1.1+0.054/0.056/0.14+0.10 ms cpu, 9-&gt;9-&gt;9 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 4 P
 gc 3 @0.002s 19%: 0.021+0.068+0.002 ms clock, 0.087+0.042/0.061/0.007+0.011 ms cpu, 18-&gt;18-&gt;18 MB, 18 MB goal, 0 MB stacks, 0 MB globals, 4 P</code></pre>
@@ -1093,6 +1194,18 @@ BenchmarkInterface      	414588758	         3.367 ns/op
 BenchmarkGeneric        	395737364	         3.422 ns/op
 BenchmarkErrorValue     	349488178	         3.308 ns/op
 BenchmarkPanicRecover   	 7799972	       144.1 ns/op</code></pre>
+<figure class="diagram">
+<pre class="mermaid">
+xychart-beta
+  title "Dispatch and error cost, inlining disabled (Illustrative)"
+  x-axis ["direct call", "error value", "interface call", "generic call", "panic + recover"]
+  y-axis "Time per operation (ns)" 0 --&gt; 150
+  bar [1.912, 3.308, 3.367, 3.422, 144.1]
+</pre>
+  <figcaption>Figure 5.2.10 — The dispatch benchmark output above. <span class="tag illus">Illustrative</span> Machine-specific; the ratios are what matter.</figcaption>
+  </figure>
+  <p><strong>Reading the chart:</strong> the first four bars are within a factor of two of each other, so choosing between direct, interface and generic dispatch or returning an error is rarely a performance question. The panic bar is in a different league, which is why panics are reserved for bugs and impossible states.</p>
+
   <p>With inlining disabled to isolate call costs: a direct call is about 1.9&nbsp;ns, an interface call about 3.4&nbsp;ns, and a generic function calling a method on its type parameter costs the same as the interface version, confirming §4.10's dictionary dispatch. In real code the bigger difference is that direct calls can be inlined and interface calls usually cannot, which also blocks escape analysis through them. Returning an error value costs about the same as a plain call; panicking and recovering costs about 40 times more, and a Java exception with a stack trace is typically more expensive still because of stack walking (which is why the JVM has <code>-XX:+OmitStackTraceInFastThrow</code>). <span class="tag illus">Illustrative</span> absolute numbers vary by CPU; the ratios are what matter.</p>
 
   <h3>7.8 Generics in practice</h3>
@@ -1517,15 +1630,25 @@ acc-1    -5 -&gt; 400  amount must be positive</code></pre>
   <figure class="diagram">
 <pre class="mermaid">
 flowchart TD
-  Q["Need to abstract over types?"] --&gt; A{"Does behaviour differ per type?"}
+  Q(["Need to abstract over types?"]) --&gt; A{"Does behaviour differ per type?"}
   A -- "yes, different implementations" --&gt; I["Interface (small, defined by the consumer)"]
   A -- "no, same code for every type" --&gt; B{"Container or algorithm over element types?"}
   B -- yes --&gt; G["Generics with the narrowest constraint"]
   B -- no --&gt; C["Concrete type, no abstraction yet"]
   I --&gt; P{"Hot path and only one implementation in practice?"}
   P -- yes --&gt; C2["Consider concrete type or PGO devirtualisation"]
+  P -- no --&gt; KEEP["Keep the interface"]
+  class Q client
+  class A,B,P decision
+  class I,G,C,C2,KEEP service
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
 </pre>
-  <figcaption>Figure 11.1 — Choosing between interfaces, generics and concrete types.</figcaption>
+  <figcaption>Figure 5.2.11 — Choosing between interfaces, generics and concrete types.</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> interfaces are for behaviour that varies (storage backends, notifiers, clocks in tests); generics are for code identical across types (collections, <code>Map</code>/<code>Filter</code>, typed caches, numeric algorithms). The Go team's own rule from "When To Use Generics": if you find yourself writing the exact same code several times with different types, use type parameters; if you are calling methods, an interface parameter is usually simpler. And "don't design with interfaces, discover them": start concrete and extract an interface when a second implementation or a test needs it.</p>
 
@@ -1546,6 +1669,27 @@ flowchart TD
 
   <h3>11.4 Tuning GC: GOGC, GOMEMLIMIT or code?</h3>
   <p>Order of preference: first set <code>GOMEMLIMIT</code> in containers (safety); then reduce allocation in the top allocation sites from profiles (benefits CPU, GC and latency at once); then raise <code>GOGC</code> if memory is plentiful and GC CPU is still significant; restructure pointer-dense long-lived data last, because it is the most invasive. <span class="tag opinion">Opinion</span></p>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  S1["1. Set GOMEMLIMIT (safety)"] --&gt; S2["2. Cut top allocation sites"]
+  S2 --&gt; S3["3. Raise GOGC if memory allows"]
+  S3 --&gt; S4["4. Restructure pointer-dense data"]
+  class S1 infra
+  class S2 service
+  class S3 data
+  class S4 risk
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
+</pre>
+  <figcaption>Figure 5.2.12 — GC tuning order of preference, least to most invasive. <span class="tag opinion">Opinion</span></figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> move right only when the previous step has not solved the problem. Step 2 is the one with the widest benefit (CPU, GC and latency at once); step 4 is coloured as a risk because it changes data structures throughout the code.</p>
+
 </section>
 
 <section id="mistakes">

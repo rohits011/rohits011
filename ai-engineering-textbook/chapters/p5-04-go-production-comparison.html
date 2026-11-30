@@ -59,6 +59,28 @@
       <tr><td>2026</td><td>Go 1.26: Green Tea GC on by default, <code>pprof -http</code> opens on the flame graph</td><td>Lower GC overhead for allocation-heavy services without code changes.</td></tr>
     </tbody>
   </table></div>
+<figure class="diagram">
+<pre class="mermaid">
+timeline
+  title Go production tooling milestones
+  section Built-in from the start
+    2009 : pprof from gperftools, go test benchmarks by 2012
+    2015 : Go 1.5 concurrent GC and execution tracer
+    2016 : Subtests, benchstat, then Shutdown in 2017
+  section Containers and workarounds
+    2017 : distroless images, automaxprocs
+    2018 : Tracer annotations, pprof web UI
+    2019 : Twitch memory ballast, testcontainers-go
+  section The runtime gets smarter
+    2022 : Native fuzzing, GOMEMLIMIT
+    2023 : PGO preview, then GA with default.pgo
+    2024 : Low-overhead tracer, flight recorder
+    2025 : b.Loop, container-aware GOMAXPROCS, synctest
+    2026 : Green Tea GC by default
+</pre>
+  <figcaption>Figure 5.4.1 — Go production-tooling milestones from the table above, grouped into three eras.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> the profiling and testing tools were in the toolchain from the first years; the middle band shows the community filling gaps with workarounds (<code>automaxprocs</code>, the memory ballast); the last band shows the runtime absorbing those fixes (<code>GOMEMLIMIT</code>, container-aware <code>GOMAXPROCS</code>) and feeding production profiles back into the compiler. The 2009 to 2012 range in the table is placed at 2009.</p>
   <p>The pattern mirrors the JVM's history in reverse. Java started with a sophisticated runtime (JIT, generational GC, many tuning flags) and spent the 2010s making it container-aware and observable (JFR open-sourced in JDK 11, container support in JDK 10, then virtual threads in 21). Go started with a simple runtime and a strong toolchain, and spent the same decade making the runtime smarter (concurrent GC, memory limit, PGO, container awareness) without adding many knobs. Both ecosystems converged on the same operational goals; they kept different philosophies about how many decisions the operator should make.</p>
 </section>
 
@@ -216,19 +238,44 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/ingestgw ./cmd/ingestgw
 <figure class="diagram">
 <pre class="mermaid">
 flowchart LR
-  A["git push"] --> B["CI: go vet, staticcheck, govulncheck"]
-  B --> C["go test -race ./..."]
-  C --> D["go test -tags=integration with testcontainers"]
-  D --> E["fuzz seeds + short fuzz run"]
-  E --> F["benchmarks vs main, benchstat gate"]
-  F --> G["docker build: static binary with default.pgo, distroless nonroot"]
-  G --> H["sign image, SBOM"]
-  H --> I["deploy: rolling update, readiness gates"]
-  I --> J["production: Prometheus, OTel traces, continuous profiling"]
-  J -->|"weekly CPU profile export"| K["refresh cmd/ingestgw/default.pgo"]
-  K --> A
+  A["git push"]
+  subgraph Verify["Verify (CI)"]
+    B["go vet, staticcheck, govulncheck"]
+    C["go test -race ./..."]
+    D["integration tests with testcontainers"]
+    E["fuzz seeds + short fuzz run"]
+    F["benchmarks vs main, benchstat gate"]
+    B --&gt; C --&gt; D --&gt; E --&gt; F
+  end
+  subgraph Ship["Build and ship"]
+    G["static binary with default.pgo, distroless nonroot"]
+    H["sign image, SBOM"]
+    G --&gt; H
+  end
+  subgraph Run["Run"]
+    I["rolling update, readiness gates"]
+    J["Prometheus, OTel traces, continuous profiling"]
+    I --&gt; J
+  end
+  K["refresh cmd/ingestgw/default.pgo"]
+  A --&gt; B
+  F --&gt; G
+  H --&gt; I
+  J --&gt;|"weekly CPU profile export"| K
+  K --&gt;|"next commit"| A
+  class A client
+  class B,C,D,E,F service
+  class G,H infra
+  class I,J infra
+  class K data
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
 </pre>
-<figcaption>Figure 5.4.1 — The build, verification and feedback loop. Production profiles flow back into the next build through PGO.</figcaption>
+<figcaption>Figure 5.4.2 — The build, verification and feedback loop. Production profiles flow back into the next build through PGO.</figcaption>
 </figure>
   <p><strong>Reading the diagram:</strong> every box is a standard Go command or a thin wrapper around one; there is no build plugin ecosystem to maintain. The loop at the bottom is what distinguishes a mature Go deployment: profiles from production are both a diagnostic tool and a build input. The benchmark gate should compare against the main branch on the same CI machine type and fail only on statistically significant regressions in the benchmarks you care about, otherwise it becomes noise that everyone learns to ignore.</p>
 
@@ -253,7 +300,7 @@ sequenceDiagram
   P->>P: flush spans, exit 0
   Note over K: SIGKILL only if still running after 35s
 </pre>
-<figcaption>Figure 5.4.2 — Shutdown ordering. Intake stops before the queue drains, and the queue drains before the process exits.</figcaption>
+<figcaption>Figure 5.4.3 — Shutdown ordering. Intake stops before the queue drains, and the queue drains before the process exits.</figcaption>
 </figure>
   <p><strong>Reading the diagram:</strong> the first two arrows happen at the same time, which is the whole reason for the drain delay: the process cannot know when every proxy has stopped routing to it. The budget must satisfy drain delay + HTTP/gRPC drain + queue drain + telemetry flush &lt; <code>terminationGracePeriodSeconds</code>; §6.4 computes it.</p>
 
@@ -261,17 +308,26 @@ sequenceDiagram
 <figure class="diagram">
 <pre class="mermaid">
 flowchart TD
-  S["p99 latency regression"] --> A{"CPU near the limit or throttled?"}
-  A -->|Yes| B["CPU profile: what grew? diff against last week"]
-  A -->|No| C{"Time spent off-CPU?"}
-  C -->|"waiting on DB or downstream"| D["Distributed trace spans, pool wait metrics"]
-  C -->|"waiting on locks or channels"| E["Block and mutex profiles"]
-  C -->|"unclear, spiky"| F["Execution trace or flight recorder snapshot"]
-  B --> G{"GC or allocation heavy?"}
-  G -->|Yes| H["Heap profile alloc_space, reduce allocations, set GOMEMLIMIT"]
-  G -->|No| I["Optimise hot code, then consider PGO"]
+  S(["p99 latency regression"]) --&gt; A{"CPU near the limit or throttled?"}
+  A --&gt;|Yes| B["CPU profile: what grew? diff against last week"]
+  A --&gt;|No| C{"Time spent off-CPU?"}
+  C --&gt;|"waiting on DB or downstream"| D["Distributed trace spans, pool wait metrics"]
+  C --&gt;|"waiting on locks or channels"| E["Block and mutex profiles"]
+  C --&gt;|"unclear, spiky"| F["Execution trace or flight recorder snapshot"]
+  B --&gt; G{"GC or allocation heavy?"}
+  G --&gt;|Yes| H["Heap profile alloc_space, reduce allocations, set GOMEMLIMIT"]
+  G --&gt;|No| I["Optimise hot code, then consider PGO"]
+  class S risk
+  class A,C,G decision
+  class B,D,E,F,H,I service
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
 </pre>
-<figcaption>Figure 5.4.3 — Which tool answers which latency question.</figcaption>
+<figcaption>Figure 5.4.4 — Which tool answers which latency question.</figcaption>
 </figure>
   <p><strong>Reading the diagram:</strong> the first question is always on-CPU versus off-CPU, because the CPU profile is blind to waiting. Throttling shows up as <code>container_cpu_cfs_throttled_periods_total</code> in cAdvisor metrics; a CPU-bound regression shows up as a fatter flame graph; anything else needs wall-clock tools. Spiky tail latency with no obvious culprit (GC assists, scheduler latency, a burst of syscalls) is exactly what execution traces were built for.</p>
 </section>
@@ -283,6 +339,18 @@ flowchart TD
   \[ U = \sum_{i=1}^{n_1} \sum_{j=1}^{n_2} \mathbf{1}[X_i &gt; Y_j] + \tfrac{1}{2}\mathbf{1}[X_i = Y_j] \]
   <p>and the p-value is the probability of a \( U \) at least this extreme if both samples came from the same distribution. benchstat's default threshold is \( \alpha = 0.05 \). With \( n = 8 \) per side, the smallest achievable p-value is about 0.0002, so complete separation is detectable; with \( n = 3 \) it is 0.1, so <em>no</em> difference can ever be significant. That is why the commands in this chapter use <code>-count=8</code> or more.</p>
   <p>Our measured examples: replacing a regexp token check with a byte loop gave <code>771.1n ± 4%</code> → <code>143.0n ± 4%</code>, −81.45% with p=0.000 (n=8); sharding the rate limiter gave <code>175.10n ± 6%</code> → <code>97.66n ± 4%</code>, −44.23% with p=0.000 (n=8). Both are real effects. The end-to-end PGO comparison below is the cautionary tale.</p>
+<figure class="diagram">
+<pre class="mermaid">
+xychart-beta
+  title "benchstat medians, n = 8 (Illustrative)"
+  x-axis ["regexp check (before)", "byte loop (after)", "limiter, unsharded (before)", "limiter, sharded (after)"]
+  y-axis "Time per operation (ns)" 0 --&gt; 800
+  bar [771.1, 143.0, 175.10, 97.66]
+</pre>
+  <figcaption>Figure 5.4.5 — Before and after medians for the two optimisations above: 771.1 to 143.0 ns (−81.45%) and 175.10 to 97.66 ns (−44.23%). <span class="tag illus">Illustrative</span></figcaption>
+  </figure>
+  <p><strong>Reading the chart:</strong> both pairs separate by far more than their ±4–6% noise bands, which is why benchstat reports p=0.000 with eight runs per side.</p>
+
 
   <h3>6.2 Drift: the PGO measurement</h3>
   <p><span class="tag illus">Illustrative</span> We ran the gateway under the same 64-connection load, 10 s per run, on the same VM:</p>
@@ -297,6 +365,18 @@ flowchart TD
       <tr><td>8 (8 s)</td><td>default build</td><td>24,079</td></tr>
     </tbody>
   </table></div>
+<figure class="diagram">
+<pre class="mermaid">
+xychart-beta
+  title "Throughput in run order (Illustrative)"
+  x-axis ["1 default", "2 default", "3 PGO", "4 PGO", "5 PGO", "6 default", "7 PGO", "8 default"]
+  y-axis "Requests per second" 20000 --&gt; 31000
+  bar [29715, 28576, 25949, 25209, 25836, 24472, 26437, 24079]
+</pre>
+  <figcaption>Figure 5.4.6 — The eight runs from the table, in the order they were executed. The y-axis starts at 20,000 req/s to make the drift visible. <span class="tag illus">Illustrative</span></figcaption>
+  </figure>
+  <p><strong>Reading the chart:</strong> read the bars left to right and the downward drift is obvious: the first two default runs are the highest of all because they ran first. In the interleaved second half (runs 5 to 8) each PGO bar is higher than the default bar next to it.</p>
+
   <p>Run back to back, PGO looks 12% <em>slower</em>. Interleaved, it looks 6–8% faster. The explanation is drift: throughput fell over time for both binaries (the events table grew by hundreds of thousands of rows, PostgreSQL's background work competed for the same four CPUs, and the load generator shares the machine). Sequential A-then-B designs confound the treatment with time. Interleaving (ABAB) and many repetitions remove the confounder; separate machines for load generation and the system under test remove the shared-CPU noise. Only after that does the Go team's 2–14% expectation become testable.</p>
 
   <h3>6.3 GC cost model</h3>
@@ -305,11 +385,47 @@ flowchart TD
   <p>A GC cycle runs each time the program allocates \( H_{\text{target}} - H_{\text{live}} = H_{\text{live}} \cdot g/100 \) bytes, so with allocation rate \( a \) bytes/s the cycle frequency is</p>
   \[ f_{\text{GC}} = \frac{a}{H_{\text{live}} \cdot g / 100} \]
   <p>and since each cycle's mark cost is roughly proportional to \( H_{\text{live}} \) (plus roots), GC CPU is roughly proportional to \( a / (g/100) \): <strong>independent of live heap size, proportional to allocation rate, inversely proportional to GOGC</strong>. Doubling <code>GOGC</code> halves GC CPU and doubles the headroom memory. <span class="tag illus">Illustrative</span> In our heap profile, about 2.2 GB had been allocated since process start, during one 10 s load run of about 260,000 requests: roughly 8 KB per request (headers, request copies, JSON buffers, telemetry attributes), with a live heap of about 10 MB (<code>go_memstats_heap_inuse_bytes</code> was 10.7 MB). With \( g = 100 \), that is a GC cycle every 10 MB of allocation, many per second; this is a workload where reducing per-request allocation, or raising <code>GOGC</code> while <code>GOMEMLIMIT</code> guards the ceiling, directly buys CPU.</p>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  A["Allocation rate a"] --&gt; F["Cycles per second: a / (H_live x g/100)"]
+  H["Live heap H_live"] --&gt; F
+  H --&gt; MK["Mark cost per cycle, proportional to H_live"]
+  F --&gt; CPU["GC CPU proportional to a / (g/100)"]
+  MK --&gt; CPU
+  G["GOGC = g"] --&gt; F
+  class A,G client
+  class H data
+  class F,MK service
+  class CPU risk
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
+</pre>
+  <figcaption>Figure 5.4.7 — Why GC CPU does not depend on live heap size: H_live appears in both terms and cancels.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> a bigger live heap means fewer cycles but more work per cycle, and the two effects cancel. What is left is the allocation rate and <code>GOGC</code>, so the levers that actually reduce GC CPU are allocating less per request and raising <code>GOGC</code> under a <code>GOMEMLIMIT</code> ceiling.</p>
+
   <p>With a memory limit \( M \), the target becomes \( \min(H_{\text{target}}, M - \text{non-heap}) \), so setting <code>GOGC=off</code> together with <code>GOMEMLIMIT</code> means "use all the memory you are allowed, collect only when near the limit": the most CPU-efficient configuration for a service with a small, stable live heap, and the most dangerous if the live heap can grow toward the limit.</p>
 
   <h3>6.4 The shutdown budget</h3>
   \[ T_{\text{drain delay}} + T_{\text{in-flight}} + T_{\text{queue}} + T_{\text{flush}} &lt; T_{\text{grace}} \]
   <p>The queue term is bounded by Chapter 5.3's \( Q/\mu \): with \( Q = 20{,}000 \) and \( \mu \approx 60{,}000 \) events/s it is about 0.3 s in normal conditions, but if the database is slow (the most likely reason the queue is full) \( \mu \) could be 2,000/s and the queue term 10 s. With a 5 s drain delay, 15 s write timeout for in-flight requests in the worst case, 10 s queue and 1 s flush, we need \( T_{\text{grace}} &gt; 31 \) s: hence 35 s in the manifest and a 25 s internal shutdown timeout, so the process gives up and reports (rather than being SIGKILLed silently) before the kubelet's deadline.</p>
+<figure class="diagram">
+<pre class="mermaid">
+xychart-beta
+  title "Worst-case shutdown budget (31 s, grace period 35 s)"
+  x-axis ["drain delay", "in-flight requests", "queue drain", "telemetry flush"]
+  y-axis "Seconds" 0 --&gt; 16
+  bar [5, 15, 10, 1]
+</pre>
+  <figcaption>Figure 5.4.8 — The four worst-case terms of the shutdown budget from the calculation above.</figcaption>
+  </figure>
+  <p><strong>Reading the chart:</strong> the in-flight term (the 15 s write timeout) and the slow-database queue term dominate. Shrinking either is the way to shorten <code>terminationGracePeriodSeconds</code>; the drain delay and flush are small and fixed.</p>
+
 
   <h3>6.5 Memory sizing in the pod</h3>
   <p>For a 1 GiB limit: reserve about 10% for non-heap runtime memory, stacks and OS buffers, and set <code>GOMEMLIMIT=900MiB</code>. The worst-case live heap is the queue's byte bound (§6.3 of Chapter 5.3, or Exercise 5's byte budget) plus in-flight request bodies (connections × <code>maxBodyBytes</code>, 1 MiB each in the worst case, which is why a connection limit or the byte budget matters) plus caches. If that worst case exceeds about 70% of the limit, the GC will run constantly near the limit: lower the bounds rather than raising the limit blindly.</p>
@@ -1252,6 +1368,18 @@ ingest_batch_size_sum 260019
 ingest_batch_size_count 1611                 # avg batch = 161 events
 ingest_batch_write_seconds_sum 34.04
 ingest_batch_write_seconds_count 1611        # avg write = 21 ms</code></pre>
+<figure class="diagram">
+<pre class="mermaid">
+xychart-beta
+  title "Latency at 26,002 req/s, limit raised (Illustrative)"
+  x-axis ["p50", "p99", "p99.9", "max"]
+  y-axis "Latency (ms)" 0 --&gt; 50
+  bar [1.72, 13.12, 22.15, 45.55]
+</pre>
+  <figcaption>Figure 5.4.9 — Latency percentiles from the second load-generator run above. <span class="tag illus">Illustrative</span> Gateway, PostgreSQL and load generator share one 4-vCPU VM.</figcaption>
+  </figure>
+  <p><strong>Reading the chart:</strong> the median is under 2 ms, but the tail is an order of magnitude higher: p99 is about 7.6 times p50. That gap, not the median, is what the profiling steps below set out to explain.</p>
+
   <p>Step 2: read the CPU profile cumulatively to see where the request path spends time.</p>
   <pre><code class="language-plaintext">$ go tool pprof -top -cum bin/ingestgw cpu2.pprof
       flat  flat%        cum   cum%
@@ -1363,16 +1491,16 @@ go version -m bin/ingestgw-pgo | grep pgo
     <thead><tr><th>Dimension</th><th>Java 21+ / Spring Boot 4</th><th>Go 1.26</th><th>Python 3.13+ / FastAPI</th></tr></thead>
     <tbody>
       <tr><td>I/O-bound throughput per core</td><td>High (warm)</td><td>High</td><td>Medium-low (per process)</td></tr>
-      <tr><td>CPU-bound hot loops</td><td>Very high (JIT)</td><td>High</td><td>Low unless in native libs</td></tr>
+      <tr><td>CPU-bound hot loops</td><td><strong>Very high (JIT)</strong></td><td>High</td><td>Low unless in native libs</td></tr>
       <tr><td>Tail latency, small heap</td><td>Very good (ZGC), after warm-up</td><td>Very good, no warm-up</td><td>Fair</td></tr>
-      <tr><td>Tail latency, very large heap</td><td>Best (generational ZGC, compaction)</td><td>Good to fair (no compaction, non-generational)</td><td>Fair</td></tr>
+      <tr><td>Tail latency, very large heap</td><td><strong>Best (generational ZGC, compaction)</strong></td><td>Good to fair (no compaction, non-generational)</td><td>Fair</td></tr>
       <tr><td>Memory baseline per service</td><td>Hundreds of MB (native image: tens)</td><td>Tens of MB</td><td>Tens of MB per process × processes; large with ML libs</td></tr>
-      <tr><td>Startup</td><td>Seconds (native/CRaC: fast)</td><td>Milliseconds</td><td>Sub-second to seconds</td></tr>
+      <tr><td>Startup</td><td>Seconds (native/CRaC: fast)</td><td><strong>Milliseconds</strong></td><td>Sub-second to seconds</td></tr>
       <tr><td>Image size</td><td>200–400 MB typical</td><td>Tens of MB</td><td>Hundreds of MB to GBs</td></tr>
-      <tr><td>Concurrency ergonomics</td><td>Good (virtual threads)</td><td>Excellent and uniform</td><td>Good with asyncio discipline</td></tr>
-      <tr><td>Enterprise libraries</td><td>Best</td><td>Adequate</td><td>Adequate</td></tr>
-      <tr><td>AI/ML</td><td>Consume models, LLM apps</td><td>AI infrastructure, gateways</td><td>Best: training, serving, data</td></tr>
-      <tr><td>Built-in tooling</td><td>Excellent but assembled</td><td>Excellent and unified</td><td>Good, mostly third-party</td></tr>
+      <tr><td>Concurrency ergonomics</td><td>Good (virtual threads)</td><td><strong>Excellent and uniform</strong></td><td>Good with asyncio discipline</td></tr>
+      <tr><td>Enterprise libraries</td><td><strong>Best</strong></td><td>Adequate</td><td>Adequate</td></tr>
+      <tr><td>AI/ML</td><td>Consume models, LLM apps</td><td>AI infrastructure, gateways</td><td><strong>Best: training, serving, data</strong></td></tr>
+      <tr><td>Built-in tooling</td><td>Excellent but assembled</td><td><strong>Excellent and unified</strong></td><td>Good, mostly third-party</td></tr>
       <tr><td>Learning curve from Java</td><td>—</td><td>Low</td><td>Low to read, medium to do well</td></tr>
     </tbody>
   </table></div>
@@ -1384,22 +1512,36 @@ go version -m bin/ingestgw-pgo | grep pgo
 <figure class="diagram">
 <pre class="mermaid">
 flowchart TD
-  S["New service or component"] --> M{"Is the core work ML training, inference code or data science?"}
-  M -->|Yes| PY["Python: model code and serving runtime"]
-  M -->|No| D{"Rich domain model, complex authorization, heavy use of Spring ecosystem?"}
-  D -->|Yes| J["Java and Spring Boot"]
-  D -->|No| K{"Extends Kubernetes or cloud-native infrastructure, or is a CLI or agent?"}
-  K -->|Yes| GO["Go"]
-  K -->|No| T{"High fan-in, latency-sensitive, many replicas, memory or startup cost matters?"}
-  T -->|Yes| E{"Does the team have or want Go skills, and can it be operated on the same platform?"}
-  E -->|Yes| GO
-  E -->|No| JN["Java, consider virtual threads or native image"]
-  T -->|No| X{"What does the owning team already run well?"}
-  X -->|Java| J
-  X -->|Python| PY2["Python with strict typing"]
-  X -->|Go| GO
+  S(["New service or component"]) --&gt; M{"Is the core work ML training, inference code or data science?"}
+  M --&gt;|Yes| PY["Python: model code and serving runtime"]
+  M --&gt;|No| D{"Rich domain model, complex authorization, heavy use of Spring ecosystem?"}
+  D --&gt;|Yes| J["Java and Spring Boot"]
+  D --&gt;|No| K{"Extends Kubernetes or cloud-native infrastructure, or is a CLI or agent?"}
+  K --&gt;|Yes| GO["Go"]
+  K --&gt;|No| T{"High fan-in, latency-sensitive, many replicas, memory or startup cost matters?"}
+  T --&gt;|Yes| E{"Does the team have or want Go skills, and can it be operated on the same platform?"}
+  E --&gt;|Yes| GO
+  E --&gt;|No| JN["Java, consider virtual threads or native image"]
+  T --&gt;|No| X{"What does the owning team already run well?"}
+  X --&gt;|Java| J
+  X --&gt;|Python| PY2["Python with strict typing"]
+  X --&gt;|Go| GO
+  classDef java fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef golang fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef python fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  class S client
+  class M,D,K,T,E,X decision
+  class J,JN java
+  class GO golang
+  class PY,PY2 python
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
 </pre>
-<figcaption>Figure 5.4.4 — A language decision for a service in a Spring Boot organisation.</figcaption>
+<figcaption>Figure 5.4.10 — A language decision for a service in a Spring Boot organisation.</figcaption>
 </figure>
   <p><strong>Reading the diagram:</strong> the first two questions are about the <em>nature of the work</em>, and they override everything else: ML code goes where the ML ecosystem is, and domain-heavy services go where the domain tooling and the team's expertise are. Only then do runtime properties (fan-in, latency, cost per replica, startup) enter, and even then the team question is a gate, because a service nobody can maintain is more expensive than any number of extra pods. The final branch encodes the most underrated rule: when the technical axes do not decide, the team's existing operational competence does.</p>
 
@@ -1421,10 +1563,10 @@ flowchart TD
   <div class="table-wrap"><table>
     <thead><tr><th>Option</th><th>Gain</th><th>Cost</th><th>When</th></tr></thead>
     <tbody>
-      <tr><td>Keep Spring, tune (virtual threads, CDS/AOT cache, right-size heap)</td><td>Often 30–60% of the gap at near-zero risk <span class="tag opinion">Opinion</span></td><td>Tuning time</td><td>Always first</td></tr>
-      <tr><td>GraalVM native image for the service</td><td>Startup and memory close to Go</td><td>Build time, reflection config, some libraries unsupported</td><td>Scale-to-zero, functions, CLIs in a Java team</td></tr>
-      <tr><td>Extract one hot path to Go (strangler)</td><td>Large savings where it matters; learning opportunity</td><td>Second stack to operate; contract and data ownership work</td><td>Narrow, high-volume component</td></tr>
-      <tr><td>Rewrite a whole service in Go</td><td>Full benefits</td><td>Highest risk; feature freeze; parity bugs</td><td>Rarely; only with a measured business case</td></tr>
+      <tr><td>Keep Spring, tune (virtual threads, CDS/AOT cache, right-size heap)</td><td>Often 30–60% of the gap at near-zero risk <span class="tag opinion">Opinion</span></td><td>Tuning time</td><td><strong>Always first</strong></td></tr>
+      <tr><td>GraalVM native image for the service</td><td>Startup and memory close to Go</td><td>Build time, reflection config, some libraries unsupported</td><td><strong>Scale-to-zero, functions, CLIs in a Java team</strong></td></tr>
+      <tr><td>Extract one hot path to Go (strangler)</td><td>Large savings where it matters; learning opportunity</td><td>Second stack to operate; contract and data ownership work</td><td><strong>Narrow, high-volume component</strong></td></tr>
+      <tr><td>Rewrite a whole service in Go</td><td>Full benefits</td><td>Highest risk; feature freeze; parity bugs</td><td><strong>Rarely; only with a measured business case</strong></td></tr>
     </tbody>
   </table></div>
 </section>
@@ -1758,7 +1900,7 @@ func TestSlowRequestWritesTrace(t *testing.T) {
     <p>Your Spring Boot organisation plans three new components: (a) a semantic-search reranker that runs a cross-encoder model on each query; (b) a webhook ingestion edge that receives about 40,000 small JSON callbacks per second from partners at peak, validates signatures and forwards to Kafka; (c) a claims-adjudication service with 120 business rules, an audit trail and integration with the existing Spring Security setup. Choose a language for each, justify with the dimensions from §10, and name the main risk of each choice.</p>
     <details class="solution"><summary>Solution</summary><div>
       <p><strong>(a) Python.</strong> The core work is model inference with PyTorch or ONNX and Hugging Face tokenizers; the ML ecosystem decides (§10.7). Serve it with a dedicated runtime (or FastAPI with batching) behind gRPC, and have Java or Go call it with deadlines. Risk: tail latency from batching and GIL-bound pre/post-processing; mitigate with dynamic batching, ONNX Runtime or a GPU server, and a per-call deadline with a fallback to un-reranked results.</p>
-      <p><strong>(b) Go.</strong> High fan-in, small requests, CPU spent on TLS, HMAC verification and JSON, many replicas at peak, stateless: Go's memory per pod, startup for fast autoscaling, uniform concurrency and pgx/Kafka client maturity fit (§10.3–10.5). Use franz-go or confluent-kafka-go for producing with idempotence, and the ingestgw patterns (bounded queue, shedding, graceful drain). Risk: a second stack in a Java organisation; mitigate with two trained maintainers, shared CI and observability templates, and a protobuf or JSON Schema contract owned with the consumers. A Java team without Go capacity could build this in Spring on virtual threads at higher memory cost; that is an acceptable alternative, and the team question in Figure 5.4.4 decides.</p>
+      <p><strong>(b) Go.</strong> High fan-in, small requests, CPU spent on TLS, HMAC verification and JSON, many replicas at peak, stateless: Go's memory per pod, startup for fast autoscaling, uniform concurrency and pgx/Kafka client maturity fit (§10.3–10.5). Use franz-go or confluent-kafka-go for producing with idempotence, and the ingestgw patterns (bounded queue, shedding, graceful drain). Risk: a second stack in a Java organisation; mitigate with two trained maintainers, shared CI and observability templates, and a protobuf or JSON Schema contract owned with the consumers. A Java team without Go capacity could build this in Spring on virtual threads at higher memory cost; that is an acceptable alternative, and the team question in Figure 5.4.10 decides.</p>
       <p><strong>(c) Java with Spring Boot.</strong> A rich domain, many rules, auditing (Spring Data Envers or an outbox), and integration with existing Spring Security make this the archetype of §11.2 item 1. Throughput needs are modest, so Go's runtime advantages buy nothing that matters. Risk: framework magic hiding performance problems (N+1 queries, oversized transactions); mitigate with JPA query logging in tests, explicit fetch plans and architectural tests.</p>
     </div></details>
   </div>

@@ -25,7 +25,14 @@
   <h2>1. Introduction: Concurrency as a Language Feature</h2>
   <p>In Java, concurrency is something you <em>configure</em>. You pick an <code>ExecutorService</code>, size a Tomcat thread pool, decide whether a call returns a <code>CompletableFuture</code> or a <code>Mono</code>, and tune connection pools so that the number of blocked threads never exceeds what the JVM and the kernel can carry. Every one of those decisions exists because a platform thread is expensive: roughly a megabyte of reserved stack, a kernel scheduling entity, and a context switch measured in microseconds. Virtual threads (Java 21) finally removed most of that cost, but the ecosystem around them, from <code>synchronized</code> pinning to <code>ThreadLocal</code>-heavy frameworks, is still catching up.</p>
   <p>Go started from the opposite end. Since 2009, the unit of concurrency has been the <em>goroutine</em>: a function call prefixed with the keyword <code>go</code>, scheduled by a runtime that is compiled into every Go binary. Goroutines start with a 2&nbsp;KiB stack that grows on demand, cost a few hundred nanoseconds to create, and block cheaply: a goroutine waiting on a socket, a channel or a mutex consumes no OS thread. The standard library is written in blocking style on top of this (an <code>http.Server</code> runs one goroutine per connection; <code>net.Conn.Read</code> simply blocks), so there is no separate "reactive" world, no coloured functions, no <code>async</code>/<code>await</code>. Java's virtual threads are the JVM catching up to this model, and understanding Go's implementation is the fastest way to understand both.</p>
-  <p>Cheap concurrency moves the difficulty rather than removing it. When starting a goroutine is as easy as calling a function, programs start thousands of them, and the hard questions become: <em>who waits for this goroutine to finish? who cancels it when the caller gives up? what bounds how many run at once? what memory does it share, and under which happens-before edge?</em> Go answers those questions with three tools that this chapter covers in depth: <strong>channels</strong> (typed, synchronised conduits inspired by Hoare's CSP), the <strong><code>sync</code> package and the Go memory model</strong> (classic shared-memory synchronisation with a precisely specified semantics), and <strong><code>context.Context</code></strong> (a cancellation and deadline signal that flows down every call tree, across process boundaries via HTTP and gRPC metadata).</p>
+  <div class="callout insight"><p class="callout-title">Insight</p><p>Cheap concurrency moves the difficulty rather than removing it.</p></div>
+  <p>When starting a goroutine is as easy as calling a function, programs start thousands of them, and the hard questions become: <em>who waits for this goroutine to finish? who cancels it when the caller gives up? what bounds how many run at once? what memory does it share, and under which happens-before edge?</em> </p>
+  <p>Go answers those questions with three tools that this chapter covers in depth:</p>
+  <ul>
+    <li><strong>channels</strong> (typed, synchronised conduits inspired by Hoare's CSP);</li>
+    <li>the <strong><code>sync</code> package and the Go memory model</strong> (classic shared-memory synchronisation with a precisely specified semantics); and</li>
+    <li><strong><code>context.Context</code></strong> (a cancellation and deadline signal that flows down every call tree, across process boundaries via HTTP and gRPC metadata).</li>
+  </ul>
   <p>For an AI-era backend engineer this matters directly. LLM gateways, retrieval services, streaming token proxies, Kubernetes operators, vector-database clients and most cloud-native infrastructure (Kubernetes, etcd, Prometheus, Docker, Terraform, CockroachDB) are written in Go. They are dominated by fan-out to slow dependencies, streaming responses that must stop when the client disconnects, and strict latency budgets. Those are exactly the problems goroutines, <code>select</code> and <code>context</code> were designed for.</p>
 
 <div class="bridge">
@@ -73,6 +80,31 @@
       <tr><td>Aug 2026</td><td>Go 1.27: <code>goroutineleak</code> profile generally available</td><td>Leak detection becomes a standard <code>pprof</code> endpoint.</td></tr>
     </tbody>
   </table></div>
+<figure class="diagram">
+<pre class="mermaid">
+timeline
+  title Go concurrency milestones
+  section Foundations
+    1978 : Hoare publishes CSP
+    2009 : Go open-sourced with goroutines and channels
+    2012 : Go 1.0 compatibility promise
+  section Scheduler and stacks
+    2013 : Go 1.1 G/M/P work stealing, race detector
+    2014 : Go 1.3 copying stacks, Go 1.4 2 KiB stacks
+    2015 : Go 1.5 GOMAXPROCS = NumCPU, concurrent GC
+  section Cancellation and safety
+    2016 : Go 1.7 context in the standard library
+    2020 : Go 1.14 asynchronous preemption
+    2022 : Go 1.19 memory model, typed atomics
+    2023 : Go 1.20 and 1.21 context causes, Java 21 virtual threads
+  section Operability
+    2024 : Go 1.22 loop variables, Go 1.23 timers
+    2025 : Go 1.25 container-aware GOMAXPROCS, synctest
+    2026 : Go 1.26 and 1.27 goroutine leak profile
+</pre>
+  <figcaption>Figure 5.1.1 — The same milestones as the table, grouped into four eras; years that hold two releases are merged into one entry.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> the model itself (goroutines, channels, <code>select</code>) was fixed in 2009; everything since has made it scale (the 2013 to 2015 scheduler and stack work), made it safe to stop (context, preemption, the memory model) and made it observable in production (container-aware sizing, deterministic tests and leak profiles). Java 21 sits in the third band as the point where the JVM adopted the same M:N model.</p>
   <p>The Java side of the story ran in parallel. <code>java.util.concurrent</code> (JSR-166) and the revised Java Memory Model (JSR-133) both arrived with Java 5 in 2004; <code>CompletableFuture</code> came with Java 8 in 2014; reactive stacks (RxJava, Reactor, Spring WebFlux in 2017) were the industry's answer to expensive threads; and Project Loom, started in 2017, delivered virtual threads in Java 21. It is fair to say that the JVM spent a decade building around the cost of OS threads while Go simply avoided it, and that Go's memory model, after a decade of informality, converged on the same "data-race-free programs are sequentially consistent" contract that Java formalised in 2004. <span class="tag opinion">Opinion</span></p>
 </section>
 
@@ -405,8 +437,19 @@ flowchart TB
   OS["OS kernel scheduler"] --&gt; M0
   OS --&gt; M1
   OS --&gt; M2
+  class GQ,LQ0,LQ1,RN0,RN1 service
+  class MC0,MC1 data
+  class NP,SM infra
+  class M0,M1,OS client
+  class M2 risk
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
 </pre>
-  <figcaption>Figure 5.1.1 — The G/M/P scheduler with two Ps (GOMAXPROCS=2).</figcaption>
+  <figcaption>Figure 5.1.2 — The G/M/P scheduler with two Ps (GOMAXPROCS=2).</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> each P owns a local run queue and allocator cache; an M (OS thread) can run Go code only while attached to a P, so at most two goroutines execute at once here. M2 is in a blocking syscall and has given its P away. An idle P steals half of another P's queue; the global queue and the netpoller feed runnable goroutines back in; sysmon, which runs without a P, retakes Ps from syscalls and preempts long-running goroutines. The OS only ever sees three threads. Map it to Java: Ms are carrier threads, Ps are the <code>ForkJoinPool</code> parallelism slots, local queues are the work-stealing deques.</p>
 
@@ -425,7 +468,7 @@ stateDiagram-v2
   Dead --&gt; Runnable: reused by newproc
   Dead --&gt; [*]
 </pre>
-  <figcaption>Figure 5.1.2 — Goroutine state machine.</figcaption>
+  <figcaption>Figure 5.1.3 — Goroutine state machine.</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> the important edge is <em>Running to Waiting</em>. Every blocking operation that the runtime understands (channels, <code>sync</code>, timers, network I/O) takes this edge and frees the M for other work. Only the Syscall state ties up an OS thread. A leaked goroutine is one stuck forever in Waiting; the goroutine-leak profile identifies those whose wake-up source is unreachable.</p>
 
@@ -444,7 +487,7 @@ sequenceDiagram
   R-&gt;&gt;R: mark G1 runnable, enqueue on a P
   R-&gt;&gt;G1: resume, read(fd) returns bytes
 </pre>
-  <figcaption>Figure 5.1.3 — A blocking-style network read parks the goroutine, not the thread.</figcaption>
+  <figcaption>Figure 5.1.4 — A blocking-style network read parks the goroutine, not the thread.</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> the application code is a plain blocking <code>Read</code>. Underneath, the runtime converts it to non-blocking I/O plus readiness notification, runs other goroutines meanwhile, and resumes G1 transparently. This is the Netty event-loop model with the callbacks compiled away, and it is the same mechanism Java virtual threads use for sockets.</p>
 
@@ -461,8 +504,19 @@ flowchart TD
   W --&gt; WK{"woken by"}
   WK -- receiver --&gt; DONE["send complete"]
   WK -- close --&gt; PANIC
+  class S client
+  class C,R,B,WK decision
+  class D,Q,DONE service
+  class W infra
+  class PANIC risk
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
 </pre>
-  <figcaption>Figure 5.1.4 — Decision path of a channel send inside runtime.chansend.</figcaption>
+  <figcaption>Figure 5.1.5 — Decision path of a channel send inside runtime.chansend.</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> the order of checks explains several behaviours: a waiting receiver is served before the buffer (lower latency, one copy), sends never block while there is buffer space, and a parked sender can still panic if someone closes the channel while it waits. That last case is the reason for the "only the sender closes" rule.</p>
 
@@ -483,8 +537,18 @@ flowchart LR
   CTX["ctx.Done()"] -.-&gt;|cancel tears down every stage| GEN
   CTX -.-&gt; W1
   CTX -.-&gt; M
+  class GEN,W1,W2,W3,W4,M service
+  class IN,OUT data
+  class CONS client
+  class CTX risk
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
 </pre>
-  <figcaption>Figure 5.1.5 — Pipeline with fan-out and fan-in, as implemented in §7.4.</figcaption>
+  <figcaption>Figure 5.1.6 — Pipeline with fan-out and fan-in, as implemented in §7.4.</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> each stage is a goroutine that owns and closes its output channel. Fan-out is several goroutines reading one channel (the channel load-balances them); fan-in is a <code>merge</code> that forwards many channels into one and closes it when all inputs are drained. The dotted context edges are what make the pipeline safe to abandon: when the consumer stops early, every stage's <code>select</code> sees <code>ctx.Done()</code> and returns, so nothing leaks.</p>
 
@@ -497,15 +561,25 @@ flowchart TD
   TO --&gt; DB["db.QueryContext"]
   TO --&gt; GRPC["gRPC call, deadline sent as grpc-timeout header"]
   TO --&gt; HTTP["outbound HTTP via NewRequestWithContext"]
-  TO --&gt; WC["WithoutCancel, for an async audit"]
+  TO -.-&gt;|"cancellation cut, values kept"| WC["WithoutCancel, for an async audit"]
+  class BG,SRV,REQ,TO infra
+  class DB data
+  class GRPC,HTTP service
+  class WC risk
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
 </pre>
-  <figcaption>Figure 5.1.6 — A context tree for one HTTP request.</figcaption>
+  <figcaption>Figure 5.1.7 — A context tree for one HTTP request.</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> cancellation flows strictly downwards. A <code>SIGTERM</code>, a client disconnect or the 100&nbsp;ms budget expiring each cancels everything below it, including the remote gRPC server, which receives the remaining budget in its <code>grpc-timeout</code> header and builds its own context from it. <code>WithoutCancel</code> deliberately cuts the cancellation edge while keeping values (trace IDs), for work that must outlive the request.</p>
 
   <figure class="diagram">
   <div class="widget" data-widget="rate-limiter"></div>
-  <figcaption>Figure 5.1.7 — Token bucket vs fixed window vs sliding-window log under bursts.</figcaption>
+  <figcaption>Figure 5.1.8 — Token bucket vs fixed window vs sliding-window log under bursts.</figcaption>
   </figure>
   <p><strong>What to try:</strong> set a burst size of 5 and a rate of 20 per second, then send a burst of 15 requests. The token bucket admits the first 5 immediately and the rest at the refill rate, which is exactly what <code>golang.org/x/time/rate</code> does in §7.7: 15 events took 500&nbsp;ms because the 10 non-burst events needed 10/20 of a second. Compare the fixed window, which allows double the rate across a window boundary.</p>
 </section>
@@ -529,6 +603,17 @@ BenchmarkAtomicAdd            	  200000	         9.459 ns/op
 BenchmarkMutexContended       	  200000	        87.66 ns/op
 BenchmarkGoroutineSpawnJoin   	  200000	       452.6 ns/op
 </pre>
+<figure class="diagram">
+<pre class="mermaid">
+xychart-beta
+  title "Primitive costs, Go 1.27, Xeon 2.1 GHz, 4 vCPU (Illustrative)"
+  x-axis ["atomic add", "mutex uncontended", "mutex contended", "buffered chan", "unbuffered chan", "spawn + join"]
+  y-axis "Time per operation (ns)" 0 --&gt; 500
+  bar [9.459, 20.57, 87.66, 105.2, 268.0, 452.6]
+</pre>
+  <figcaption>Figure 5.1.9 — The benchmark output above, sorted from cheapest to most expensive. <span class="tag illus">Illustrative</span> Measured on one VM; absolute values are machine-specific.</figcaption>
+  </figure>
+  <p><strong>Reading the chart:</strong> the bars climb roughly an order of magnitude from an atomic add to an unbuffered channel handoff, and the spawn-plus-join bar shows why a goroutine per nanosecond-sized item is wasteful while a goroutine per microsecond-sized item is not.</p>
   <p>The relative ordering is stable across machines: an atomic add is cheapest, an uncontended mutex is a CAS plus a store, a buffered channel operation is several times a mutex (it takes a lock and copies), an unbuffered handoff requires a goroutine switch on every operation, and spawning plus joining a goroutine costs a few hundred nanoseconds. Consequence: a channel per element is fine for items that take microseconds to process and wasteful for items that take nanoseconds, where you should batch (send slices) or use a mutex.</p>
 
   <h3>6.3 Sizing a worker pool: Little's Law</h3>
@@ -1887,25 +1972,25 @@ ok  	example.com/g1/synctestdemo	1.018s</code></pre>
   <div class="table-wrap"><table>
     <thead><tr><th>Situation</th><th>Use</th><th>Why not the alternative</th></tr></thead>
     <tbody>
-      <tr><td>Protecting a struct's invariants (cache, counters, state machine)</td><td><code>sync.Mutex</code></td><td>A channel-owning goroutine works but adds a goroutine, a lifetime and latency per operation</td></tr>
-      <tr><td>Single integer counter or flag, hot path</td><td><code>atomic.Int64</code> / <code>atomic.Bool</code></td><td>A mutex is 2–3× slower; a channel 10×+</td></tr>
-      <tr><td>Read-mostly config replaced wholesale</td><td><code>atomic.Pointer[T]</code> to an immutable value</td><td><code>RWMutex</code> still has reader-side cache-line contention</td></tr>
-      <tr><td>Handing work or ownership of data to another goroutine</td><td>Channel</td><td>A mutex-guarded queue reinvents the channel without <code>select</code></td></tr>
-      <tr><td>Broadcasting "stop" or "done" to many goroutines</td><td>Close a channel (or cancel a <code>context</code>)</td><td><code>Cond.Broadcast</code> needs a lock and a predicate loop</td></tr>
-      <tr><td>Waiting for N goroutines, no errors</td><td><code>sync.WaitGroup</code> (<code>wg.Go</code>)</td><td>Counting channel receives is error-prone</td></tr>
-      <tr><td>Waiting for N tasks that can fail; cancel siblings</td><td><code>errgroup.WithContext</code></td><td><code>WaitGroup</code> plus manual error channel plus cancel is the same thing, hand-written</td></tr>
-      <tr><td>Bounding concurrency of I/O</td><td><code>errgroup.SetLimit</code> or channel semaphore</td><td>A fixed worker pool is more code unless workers hold expensive state</td></tr>
-      <tr><td>Bounding rate to a downstream</td><td><code>rate.Limiter</code></td><td>A semaphore bounds concurrency, not rate</td></tr>
-      <tr><td>Workers holding expensive per-worker state (a model session, a DB connection)</td><td>Fixed worker pool</td><td>Goroutine-per-task would recreate the state per task</td></tr>
-      <tr><td>Deduplicating concurrent identical requests</td><td><code>singleflight.Group</code></td><td>A lock around the whole fetch serialises different keys</td></tr>
-      <tr><td>Lazy init of a shared value</td><td><code>sync.OnceValue</code></td><td>Double-checked locking is subtle; <code>init()</code> runs even when unused</td></tr>
+      <tr><td>Protecting a struct's invariants (cache, counters, state machine)</td><td><strong><code>sync.Mutex</code></strong></td><td>A channel-owning goroutine works but adds a goroutine, a lifetime and latency per operation</td></tr>
+      <tr><td>Single integer counter or flag, hot path</td><td><strong><code>atomic.Int64</code> / <code>atomic.Bool</code></strong></td><td>A mutex is 2–3× slower; a channel 10×+</td></tr>
+      <tr><td>Read-mostly config replaced wholesale</td><td><strong><code>atomic.Pointer[T]</code> to an immutable value</strong></td><td><code>RWMutex</code> still has reader-side cache-line contention</td></tr>
+      <tr><td>Handing work or ownership of data to another goroutine</td><td><strong>Channel</strong></td><td>A mutex-guarded queue reinvents the channel without <code>select</code></td></tr>
+      <tr><td>Broadcasting "stop" or "done" to many goroutines</td><td><strong>Close a channel (or cancel a <code>context</code>)</strong></td><td><code>Cond.Broadcast</code> needs a lock and a predicate loop</td></tr>
+      <tr><td>Waiting for N goroutines, no errors</td><td><strong><code>sync.WaitGroup</code> (<code>wg.Go</code>)</strong></td><td>Counting channel receives is error-prone</td></tr>
+      <tr><td>Waiting for N tasks that can fail; cancel siblings</td><td><strong><code>errgroup.WithContext</code></strong></td><td><code>WaitGroup</code> plus manual error channel plus cancel is the same thing, hand-written</td></tr>
+      <tr><td>Bounding concurrency of I/O</td><td><strong><code>errgroup.SetLimit</code> or channel semaphore</strong></td><td>A fixed worker pool is more code unless workers hold expensive state</td></tr>
+      <tr><td>Bounding rate to a downstream</td><td><strong><code>rate.Limiter</code></strong></td><td>A semaphore bounds concurrency, not rate</td></tr>
+      <tr><td>Workers holding expensive per-worker state (a model session, a DB connection)</td><td><strong>Fixed worker pool</strong></td><td>Goroutine-per-task would recreate the state per task</td></tr>
+      <tr><td>Deduplicating concurrent identical requests</td><td><strong><code>singleflight.Group</code></strong></td><td>A lock around the whole fetch serialises different keys</td></tr>
+      <tr><td>Lazy init of a shared value</td><td><strong><code>sync.OnceValue</code></strong></td><td>Double-checked locking is subtle; <code>init()</code> runs even when unused</td></tr>
     </tbody>
   </table></div>
 
   <figure class="diagram">
 <pre class="mermaid">
 flowchart TD
-  Q["Two goroutines need to coordinate"] --&gt; A{"Transferring data or ownership?"}
+  Q(["Two goroutines need to coordinate"]) --&gt; A{"Transferring data or ownership?"}
   A -- yes --&gt; CH["Channel (buffered if producer and consumer run at different rates)"]
   A -- no --&gt; B{"Protecting shared state?"}
   B -- yes --&gt; C{"Single word, simple op?"}
@@ -1915,8 +2000,17 @@ flowchart TD
   D -- "errors matter" --&gt; EG["errgroup"]
   D -- "no errors" --&gt; WG["WaitGroup"]
   D -- "signal stop" --&gt; CX["context cancel or close(done)"]
+  class Q client
+  class A,B,C,D decision
+  class CH,AT,MU,EG,WG,CX service
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
 </pre>
-  <figcaption>Figure 11.1 — Choosing a synchronisation primitive.</figcaption>
+  <figcaption>Figure 5.1.10 — Choosing a synchronisation primitive.</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> the first question is about ownership, not about which tool is more idiomatic. The Go wiki's guidance is the same: use channels to pass ownership, distribute units of work and communicate async results; use mutexes for caches and state. Teams that choose channels for everything end up with goroutines whose only job is to own a map, which is a slower, leak-prone mutex.</p>
   <p><strong>Goroutine per item or worker pool?</strong> Default to a goroutine per independent item, bounded by <code>errgroup.SetLimit</code> or a semaphore. Choose a long-lived pool when workers hold state that is expensive to create, when you need a queue with priorities or de-duplication (as client-go does), or when tasks arrive continuously from a source rather than as a finite batch. <span class="tag opinion">Opinion</span></p>
