@@ -4,20 +4,1961 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Go Memory, Garbage Collection, Interfaces &amp; Errors — AI-Era Software Engineering</title>
-<meta name="description" content="Planned chapter: not yet written.">
+<meta name="description" content="Stack versus heap and escape analysis, the Go allocator, slice, string and Swiss-table map internals, the concurrent tri-colour garbage collector with GOGC, GOMEMLIMIT and Green Tea, interfaces and itabs, generics, and errors as values, all contrasted with the JVM's heap, GC, type erasure and exceptions.">
 <link rel="stylesheet" href="../assets/css/book.css">
 <script src="../assets/js/theme-init.js"></script>
 </head>
-<body data-chapter="p5-02-go-memory-interfaces-errors" data-root=".." data-status="planned">
+<body data-chapter="p5-02-go-memory-interfaces-errors" data-root="..">
 <article class="chapter" id="content">
+
 <header class="chapter-head">
-  <p class="eyebrow">Part 5 — Go for High-Performance Backend Engineering</p>
+  <p class="eyebrow">Part 5 · Chapter 2</p>
   <h1>Go Memory, Garbage Collection, Interfaces &amp; Errors</h1>
-  <p class="lede">This chapter is planned but not yet written.</p>
+  <p class="lede">A Java engineer can usually ignore where objects live: everything is on the heap, the JIT's escape analysis quietly removes some allocations, and a generational collector makes short-lived garbage almost free. Go makes different bets. Values are laid out inline, the compiler decides at build time what goes on the stack, the collector is concurrent, non-moving and non-generational, and abstraction is built from implicitly satisfied interfaces, type parameters and error values rather than class hierarchies and exceptions. This chapter explains each of those bets from the machine up, shows how to observe them with the compiler and runtime tools, and gives you the rules that make Go services lean, predictable and easy to debug.</p>
+  <ul class="chapter-meta">
+    <li><strong>Prerequisites:</strong> Chapter 5.1 (goroutines and the runtime); familiarity with JVM memory (heap, TLABs, generational GC, G1/ZGC tuning), Java generics and exception handling.</li>
+    <li><strong>You will be able to:</strong> read <code>-gcflags=-m</code> escape output and remove avoidable allocations; predict slice, string and map behaviour from their headers and internals; explain the tri-colour concurrent collector, write barriers and the pacer; tune <code>GOGC</code> and <code>GOMEMLIMIT</code> for containers; design small, consumer-defined interfaces and avoid the typed-nil trap; decide when generics help; and design error types and wrapping that make failures diagnosable, with a clear rule for when to panic.</li>
+  </ul>
 </header>
-<section id="planned">
-  <div class="callout note"><p class="callout-title">Coming later</p><p>The chapter will follow the same 17-section structure as the rest of the book. Until then, use the <a href="references.html">Reference Library</a> for this topic, and see the <a href="roadmap.html">12-month roadmap</a> for where it fits in the study plan.</p></div>
+
+<section id="introduction">
+  <h2>1. Introduction: Values, Not Objects</h2>
+  <p>In Java, <code>new Point(1, 2)</code> creates an object with a header (mark word and class pointer, 12 to 16 bytes) on the heap, and every variable of type <code>Point</code> is a reference. An <code>ArrayList&lt;Point&gt;</code> is an array of references to objects scattered across the heap; Project Valhalla's value classes are still arriving to fix exactly this. In Go, <code>Point{1, 2}</code> is 16 bytes with no header. A <code>[]Point</code> is one contiguous block of 16-byte elements. A struct field of type <code>Point</code> is embedded inline. A variable lives on the goroutine's stack unless the compiler proves it must outlive its function, in which case it moves to the heap. Pointers exist (<code>*Point</code>), but they are explicit and you choose them.</p>
+  <p>That single difference ripples through everything in this chapter. Because values are inline, Go programs allocate far fewer objects than equivalent Java programs, which is why Go can afford a garbage collector that is simpler than HotSpot's (no generations, no compaction, no moving) and still deliver sub-millisecond pauses. Because values are copied on assignment, you need to know what a slice, map, string or interface value actually contains to know what a copy shares. Because there are no class hierarchies, abstraction comes from interfaces that types satisfy implicitly, and from generics that operate on value types without boxing. And because Go has no exceptions for ordinary failures, errors are values you return, wrap and inspect, an approach that looks verbose to a Java engineer until the first production incident where every error message tells you exactly which operation failed with which input.</p>
+  <p>For an AI-era backend this matters in very concrete ways: inference gateways and vector-search sidecars that must hold large in-memory indexes without GC spikes; ingestion services that parse millions of JSON documents per minute where allocations dominate CPU; Kubernetes pods with hard memory limits where an untuned runtime is OOM-killed; and services glued together from dozens of clients where error handling quality decides how long an incident takes.</p>
+
+<div class="bridge">
+  <h4>Bridging from Java &amp; Spring Boot</h4>
+  <dl>
+    <dt>What you already know</dt><dd>Everything non-primitive is a heap object with a header; HotSpot's C2 escape analysis performs scalar replacement for some non-escaping allocations at JIT time; TLAB bump-pointer allocation makes <code>new</code> cheap; generational collectors (G1, generational ZGC since JDK 21) reclaim young garbage cheaply and compact the heap; you tune <code>-Xmx</code>, <code>-XX:MaxRAMPercentage</code>, pause goals; <code>WeakReference</code> and <code>Cleaner</code>; nominal interfaces declared with <code>implements</code>; generics by type erasure with boxing of primitives; checked and unchecked exceptions, <code>try</code>/<code>catch</code>, <code>@ControllerAdvice</code> mapping exceptions to HTTP status.</dd>
+    <dt>Why that is not enough</dt><dd>Go decides stack versus heap at <em>compile</em> time and tells you its decisions; its collector does not move objects and has no young generation, so the cost model for garbage is different; memory limits are a runtime setting (<code>GOMEMLIMIT</code>) rather than a hard heap size; interfaces are satisfied implicitly and hold a (type, value) pair, which creates the typed-nil trap; generics are implemented by GC-shape stenciling, not erasure; and errors are ordinary return values with no stack trace unless you add one.</dd>
+    <dt>The modern approach</dt><dd>Write straightforward value-oriented code, measure allocations with benchmarks and profiles, and remove the ones on hot paths using escape analysis output; set <code>GOMEMLIMIT</code> in containers; define small interfaces at the point of use and return concrete types; use generics for containers and algorithms, interfaces for behaviour; wrap errors with <code>%w</code> at every layer, inspect them with <code>errors.Is</code>/<code>errors.As</code>/<code>errors.AsType</code>, map them to transport status in one place, and reserve <code>panic</code> for programmer errors.</dd>
+    <dt>Where Python and Go fit</dt><dd>CPython allocates every value as a heap object and frees mostly by reference counting, so its "escape analysis" is nonexistent; Go is at the opposite end, closer to C in layout and to Java in safety. Python's exceptions resemble Java's unchecked exceptions; Go's error values resemble Rust's <code>Result</code> without the type-level enforcement. Python's structural <code>typing.Protocol</code> is the closest relative of Go's implicit interfaces.</dd>
+    <dt>In production</dt><dd>Go services typically run with <code>GOGC</code> at its default of 100 plus a <code>GOMEMLIMIT</code> around 80–90% of the container limit, export <code>runtime/metrics</code> (heap goal, GC CPU fraction, pause latencies), collect heap and allocation profiles continuously, and fail on vet and lint checks for ignored errors.</dd>
+    <dt>Use it when / avoid it when</dt><dd>Lean on Go's value layout and low-overhead GC for latency-sensitive network services and memory-dense caches. Be cautious with very large pointer-rich heaps (tens of gigabytes of small linked objects), where a non-generational collector must mark everything every cycle and a JVM with generational ZGC may be the better tool. Avoid generics as a default abstraction and panics as control flow.</dd>
+  </dl>
+</div>
+
+  <h3>1.1 Version baseline</h3>
+  <p><span class="tag version">Version-sensitive · checked Nov 2026</span> All programs were run with <code>go1.27.0 linux/amd64</code> on a 4-vCPU VM. Recent changes covered here: Swiss-table maps, <code>weak</code> pointers, <code>runtime.AddCleanup</code> and generic type aliases (Go 1.24, February 2025); more stack allocation of slice backing stores and the Green Tea collector as an experiment (1.25); Green Tea as the default collector and <code>errors.AsType</code> (1.26, February 2026); generic methods, i.e. methods with their own type parameters (1.27, August 2026).</p>
 </section>
+
+<section id="history">
+  <h2>2. History: How Go's Memory Model and Type System Evolved</h2>
+  <p>Go's designers came from C, C++ and Plan 9, and they wanted C's control over memory layout without its unsafety and without C++'s compile times. Garbage collection was non-negotiable for safety in concurrent programs (who frees a buffer handed between goroutines?), but the early collector was a simple stop-the-world mark-sweep, and the history of Go's runtime is largely the history of making that collector concurrent without giving up the non-moving, value-oriented design.</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Date</th><th>Milestone</th><th>Significance</th></tr></thead>
+    <tbody>
+      <tr><td>Nov 2009</td><td>Go open-sourced with interfaces, error values, <code>panic</code>/<code>recover</code> (added 2010) and a stop-the-world mark-sweep GC</td><td>Implicit interfaces and errors-as-values were original design decisions, not later additions.</td></tr>
+      <tr><td>Mar 2012</td><td>Go 1.0</td><td>The <code>error</code> interface and API conventions frozen under the compatibility promise.</td></tr>
+      <tr><td>Aug 2015</td><td>Go 1.5: concurrent tri-colour mark-sweep collector</td><td>Pause times fell from hundreds of milliseconds to under 10&nbsp;ms on typical heaps.</td></tr>
+      <tr><td>Feb 2017</td><td>Go 1.8: hybrid write barrier, no stack re-scanning</td><td>Stop-the-world pauses routinely under 100&nbsp;µs.</td></tr>
+      <tr><td>Sep 2019</td><td>Go 1.13: error wrapping with <code>%w</code>, <code>errors.Is</code>, <code>errors.As</code>, <code>errors.Unwrap</code></td><td>Error chains became inspectable without string matching.</td></tr>
+      <tr><td>Feb 2020</td><td>Go 1.14: asynchronous preemption</td><td>GC can stop goroutines in tight loops; removed a class of long pauses.</td></tr>
+      <tr><td>Mar 2022</td><td>Go 1.18: generics (type parameters); pacer redesign</td><td>The largest language change since 1.0; GC pacing accounts for stacks and globals.</td></tr>
+      <tr><td>Aug 2022</td><td>Go 1.19: <code>GOMEMLIMIT</code> soft memory limit</td><td>Container-friendly memory management; ended the "memory ballast" hack.</td></tr>
+      <tr><td>Feb 2023</td><td>Go 1.20: <code>errors.Join</code> and multiple <code>%w</code></td><td>Errors became trees, not just chains.</td></tr>
+      <tr><td>Aug 2023</td><td>Go 1.21: profile-guided optimisation (PGO) generally available; <code>min</code>, <code>max</code>, <code>clear</code>; <code>slices</code> and <code>maps</code> packages</td><td>PGO devirtualises hot interface calls; generics reach the standard library.</td></tr>
+      <tr><td>Aug 2024</td><td>Go 1.23: range-over-func iterators (<code>iter.Seq</code>)</td><td>Generic, lazy iteration without goroutines or channels.</td></tr>
+      <tr><td>Feb 2025</td><td>Go 1.24: Swiss-table maps; <code>weak</code> package; <code>runtime.AddCleanup</code>; generic type aliases</td><td>Faster maps; a safer replacement for finalizers.</td></tr>
+      <tr><td>Aug 2025</td><td>Go 1.25: Green Tea GC experiment; more slice backing stores on the stack</td><td>A span-oriented marking algorithm aimed at modern memory hierarchies.</td></tr>
+      <tr><td>Feb 2026</td><td>Go 1.26: Green Tea GC on by default; <code>errors.AsType</code></td><td>Release notes estimate a 10–40% reduction in GC overhead for GC-heavy programs.</td></tr>
+      <tr><td>Aug 2026</td><td>Go 1.27: generic methods (methods with their own type parameters)</td><td>Removes the most common complaint about Go generics.</td></tr>
+    </tbody>
+  </table></div>
+  <p>Over the same years the JVM went the other way on several axes: from a world of mostly stop-the-world collectors to concurrent, region-based and moving collectors (G1 default in JDK 9, ZGC production-ready in JDK 15, generational ZGC in JDK 21), and from checked exceptions everywhere to frameworks that wrap almost everything in unchecked ones. Both ecosystems converged on low-pause concurrent collection; they differ in that the JVM achieves it with moving collectors and read or load barriers, while Go achieves it without moving anything, relying on fewer, inline-allocated objects. <span class="tag opinion">Opinion</span></p>
+</section>
+
+<section id="fundamentals">
+  <h2>3. Fundamentals</h2>
+
+  <h3>3.1 Value semantics and the cost of copies</h3>
+  <p>Assignment, parameter passing and return all copy the value. For an <code>int</code> or a two-field struct, that copy is a couple of register moves and cheaper than following a pointer. For a 4&nbsp;KiB array it is a 4&nbsp;KiB <code>memmove</code>. Several built-in types are small <em>headers</em> that point at shared data, so copying them is cheap but shares the underlying memory: a slice is (pointer, length, capacity), a string is (pointer, length), an interface is (type, data), and maps, channels and functions are single pointers. The rule of thumb: pass structs by value when they are small and immutable in spirit, by pointer when they are large, must be mutated, or contain a <code>sync.Mutex</code>.</p>
+
+  <h3>3.2 Stack and heap</h3>
+  <p>Each goroutine has a stack (Chapter 5.1, §3.5). Stack allocation is free: the frame size is fixed at compile time, the space is reserved by moving the stack pointer, and it is reclaimed when the function returns, with no GC involvement. Heap allocation costs an allocator call and, later, GC work proportional to the object's lifetime and pointer content. The language specification does not mention stack or heap; <code>new(T)</code> and <code>&amp;T{}</code> do not mean "heap". The compiler decides.</p>
+
+  <h3>3.3 Escape analysis</h3>
+  <p>Escape analysis is the compile-time proof that a value's lifetime is bounded by its function's frame. If the proof succeeds, the value lives on the stack. If a reference to it may outlive the frame (returned, stored in a heap object or global, captured by a closure that escapes, sent on a channel, converted to an interface the compiler cannot see through), it "escapes" and is heap-allocated. You see the decisions with <code>go build -gcflags=-m</code> (<code>-m=2</code> explains why). HotSpot does something comparable at JIT time (C2's escape analysis and scalar replacement), but with two differences: Go's analysis is static and deterministic, so you can rely on it in code review, and it operates on a language where values are inline by default, so there are far fewer allocations to remove in the first place.</p>
+
+  <h3>3.4 The allocator</h3>
+  <p>Go's allocator descends from Google's TCMalloc. Small objects (up to 32&nbsp;KiB) are rounded up to one of about 68 size classes; each size class has <em>spans</em> (runs of 8&nbsp;KiB pages) carved into equal slots. Each P has an <code>mcache</code> holding one span per size class (and per "scan/noscan" kind), so most allocations are a lock-free bump within the current span, comparable to a JVM TLAB. When a span is full, the P gets another from the <code>mcentral</code> for that class; <code>mcentral</code> gets pages from the global <code>mheap</code>, which gets memory from the OS. Objects larger than 32&nbsp;KiB get their own span directly from <code>mheap</code>. A separate <em>tiny allocator</em> packs several pointer-free objects smaller than 16 bytes into one 16-byte block. Because objects never move, there is no compaction; fragmentation is controlled by size-class segregation instead.</p>
+
+  <h3>3.5 Slices</h3>
+  <p>A slice header is three words: a pointer to an element of a backing array, a length and a capacity. Slicing (<code>s[i:j]</code>) creates a new header over the same array. <code>append</code> writes into spare capacity if there is any, which is visible to every other slice sharing that array, or allocates a larger array, copies, and returns a header pointing at it. Two consequences dominate real bugs: appends through one slice can overwrite elements seen through another (aliasing), and a small slice of a large array keeps the whole array alive (retention). The three-index form <code>s[i:j:k]</code> limits capacity to force the next append to copy; <code>slices.Clone</code> copies out the data you need.</p>
+
+  <h3>3.6 Strings</h3>
+  <p>A string is an immutable (pointer, length) pair over bytes, conventionally UTF-8. <code>len(s)</code> counts bytes, indexing yields bytes, and <code>for i, r := range s</code> decodes runes (Unicode code points). Substrings share memory with the original, so the retention issue applies here too (<code>strings.Clone</code> fixes it). Conversions between <code>string</code> and <code>[]byte</code> copy, because one is immutable and the other is not, except in specific cases the compiler can prove safe (map lookups with <code>m[string(b)]</code>, comparisons, some concatenations). Compared with Java: no UTF-16, no compact-strings latin-1 mode, no interning pool by default (the <code>unique</code> package, Go 1.23, offers explicit canonicalisation), and building strings with <code>+=</code> in a loop is quadratic exactly as in Java; <code>strings.Builder</code> is <code>StringBuilder</code>.</p>
+
+  <h3>3.7 Maps</h3>
+  <p>A map is a pointer to a runtime hash table. Keys must be <code>comparable</code> (no slices, maps or functions). Lookups of missing keys return the zero value; the comma-ok form distinguishes absence. Iteration order is unspecified and deliberately randomised so that nobody depends on it. Map elements are not addressable (<code>m[k].f = v</code> does not compile) because the table may move elements when it grows. Maps are not safe for concurrent use with any writer; the runtime detects many such misuses and aborts with <code>fatal error: concurrent map writes</code>, which, unlike a panic, cannot be recovered. Deleting entries never shrinks the table. Since Go 1.24 the implementation is a Swiss table (§4.6).</p>
+
+  <h3>3.8 Garbage collection in one paragraph</h3>
+  <p>Go's collector is a <em>concurrent, non-moving, non-generational, tri-colour mark-sweep</em> collector. Concurrent: marking runs alongside your goroutines, with two brief stop-the-world phases per cycle, typically tens to hundreds of microseconds. Non-moving: objects stay at their address forever, so there is no compaction and no forwarding pointers, which simplifies interoperation with C and makes interior pointers cheap. Non-generational: every cycle marks the entire live heap; there is no young-generation shortcut. The collector is triggered not by a full region but by a <em>heap goal</em> computed from the previous cycle's live heap and <code>GOGC</code>, optionally capped by <code>GOMEMLIMIT</code>. The cost of GC is therefore roughly proportional to <em>live heap and pointer density</em> times <em>cycle frequency</em>, and the frequency is set by your allocation rate.</p>
+
+  <h3>3.9 GOGC and GOMEMLIMIT</h3>
+  <p><code>GOGC</code> (default 100) sets how much new allocation is allowed relative to the live heap before the next cycle: with 100&nbsp;MiB live and <code>GOGC=100</code>, the next cycle targets a 200&nbsp;MiB heap. Doubling <code>GOGC</code> roughly halves GC frequency and CPU, at the cost of more memory; <code>GOGC=off</code> disables proportional pacing. <code>GOMEMLIMIT</code> (Go 1.19+) is a soft limit on the runtime's <em>total</em> memory (heap, stacks, runtime structures, but not cgo or mmap'd files): as total memory approaches it, the collector runs more often regardless of <code>GOGC</code>. The two combine: <code>GOGC</code> governs normal operation, <code>GOMEMLIMIT</code> prevents the heap from crossing the container limit during spikes. The JVM analogues are <code>-Xmx</code> (a hard heap limit) and, loosely, G1's <code>-XX:G1PeriodicGCInterval</code> and heap free ratios; there is no single JVM knob equivalent to <code>GOGC</code>.</p>
+
+  <h3>3.10 Interfaces</h3>
+  <p>An interface type is a method set. Any type whose method set includes those methods satisfies the interface, with no <code>implements</code> declaration. An interface <em>value</em> holds two words: the dynamic type (with its method table) and a pointer to or copy of the dynamic value. Interfaces are the main tool of abstraction and decoupling in Go, and the idioms differ from Java's: interfaces are small (one to three methods is normal: <code>io.Reader</code>, <code>io.Writer</code>, <code>fmt.Stringer</code>, <code>error</code>), they are usually defined by the <em>consumer</em> rather than the implementer, and constructors return concrete types ("accept interfaces, return structs"). Methods with pointer receivers belong to the pointer type's method set only, so <code>*T</code> may satisfy an interface that <code>T</code> does not.</p>
+
+  <h3>3.11 The typed-nil interface</h3>
+  <p>An interface value is <code>nil</code> only when <em>both</em> words are nil. Storing a nil pointer of a concrete type in an interface produces a non-nil interface whose type word is set and whose data word is nil. The classic bug is a function with return type <code>error</code> that returns a nil <code>*MyError</code> variable: the caller's <code>err != nil</code> is true even though "there is no error". Java has nothing like it, because a null reference is just null regardless of its static type.</p>
+
+  <h3>3.12 Generics</h3>
+  <p>Since Go 1.18, functions and types can have type parameters: <code>func Max[T cmp.Ordered](a, b T) T</code>, <code>type Set[T comparable] struct{...}</code>. A <em>constraint</em> is an interface that may list permitted types (<code>~int64 | ~float64</code>, where <code>~</code> means "any type whose underlying type is") as well as methods. <code>comparable</code> permits <code>==</code>; <code>any</code> permits anything. Type arguments are usually inferred. Unlike Java, Go generics work over value types without boxing (<code>Set[int]</code> stores ints, not <code>Integer</code> objects) and type information is available at run time (no erasure). Since Go 1.27, methods may declare their own type parameters. The design philosophy is conservative: generics are for algorithms and containers that are genuinely type-agnostic, not a replacement for interfaces.</p>
+
+  <h3>3.13 Errors as values</h3>
+  <p><code>error</code> is a predeclared interface with one method, <code>Error() string</code>. Functions that can fail return an <code>error</code> as their last result; callers check it immediately. Errors are ordinary values: you can compare them, store them, wrap them, aggregate them, and test for them. Three kinds of error are conventional: <strong>sentinel errors</strong> (package-level values such as <code>io.EOF</code>, <code>sql.ErrNoRows</code>, compared by identity with <code>errors.Is</code>), <strong>typed errors</strong> (types implementing <code>error</code> that carry structured data, extracted with <code>errors.As</code> or <code>errors.AsType</code>), and <strong>opaque errors</strong> (created with <code>fmt.Errorf</code> or <code>errors.New</code> where the caller only needs to know that something failed). <strong>Wrapping</strong> with <code>fmt.Errorf("doing X: %w", err)</code> adds context while preserving the original for inspection, forming a chain (or a tree, with multiple <code>%w</code> or <code>errors.Join</code>).</p>
+
+  <h3>3.14 panic and recover</h3>
+  <p><code>panic</code> unwinds the goroutine's stack, running deferred functions; if no deferred function calls <code>recover</code>, the program crashes with a stack trace. <code>recover</code> only works inside a deferred function in the panicking goroutine. Panics are for situations that indicate a bug or an impossible state: index out of range, nil map write, failed invariants in initialisation, <code>regexp.MustCompile</code> on a bad literal. They are not for expected failures such as a missing record or a network timeout. Libraries should not let panics cross their API boundary; servers recover at the request boundary to contain the blast radius of a bug. The nearest Java parallel is <code>Error</code> versus <code>Exception</code>: an <code>OutOfMemoryError</code> or <code>AssertionError</code> is not something business code should catch.</p>
+</section>
+
+<section id="internals">
+  <h2>4. Internal Working</h2>
+  <p>Runtime structure names below follow the Go 1.27 source (<code>runtime/malloc.go</code>, <code>mgc.go</code>, <code>mbarrier.go</code>, <code>iface.go</code>, <code>internal/runtime/maps</code>, <code>cmd/compile/internal/escape</code>). They are implementation details. <span class="tag version">Version-sensitive · checked Nov 2026</span></p>
+
+  <h3>4.1 How escape analysis decides</h3>
+  <p>The compiler builds a directed graph whose nodes are allocation sites and variables and whose edges record "the address of X flows into Y", annotated with dereference counts. It then walks from each location to see whether any path reaches a "heap" root: a global, a return value of the function (for pointers), a parameter that is itself marked as leaking, an interface method call on an unknown type, a closure that outlives the frame, or a channel send. Some important rules visible in the output of §7.1:</p>
+  <ul>
+    <li><strong>Returning a value copies it</strong>; returning its address forces it to the heap (<code>moved to heap: p</code>).</li>
+    <li><strong>Taking an address is fine</strong> if the pointer stays local or is passed to functions whose parameters do not leak (<code>&amp;Point{...} does not escape</code>, <code>p does not escape</code>). Escape facts about parameters are computed per function and recorded in export data, so they work across packages.</li>
+    <li><strong>Size matters</strong>: implicitly allocated values (<code>new</code>, <code>&amp;T{}</code>, <code>make</code> with a constant size) up to 64&nbsp;KiB and explicitly declared variables up to 128&nbsp;KiB can live on the stack; larger ones always go to the heap. Since Go 1.25, a non-escaping <code>make([]T, n)</code> with variable <code>n</code> gets a small (32-byte) stack buffer that is used when <code>n</code> is small enough, with a heap fallback otherwise, which is why <code>DynamicBuffer(16)</code> did not allocate and <code>DynamicBuffer(4096)</code> did.</li>
+    <li><strong>Closures</strong>: captured variables that are modified after capture, or that outlive the frame, are moved to the heap with the closure (<code>moved to heap: n</code>, <code>func literal escapes to heap</code>).</li>
+    <li><strong>Interface conversions</strong>: converting a non-pointer value to an interface needs a pointer to a copy of the value; if the interface escapes (as when passed to <code>fmt.Println</code>, whose variadic <code>...any</code> parameter leaks into reflection), the copy is heap-allocated (<code>p escapes to heap</code>). The runtime avoids allocation for zero-sized values, single-byte values and small integers by pointing into static data.</li>
+    <li><strong>Inlining comes first</strong>: escape analysis runs after inlining, so a constructor that returns <code>&amp;T{}</code> can produce a stack allocation once inlined into a caller that does not leak the pointer. That is why small constructors returning pointers are often free in practice, and why <code>//go:noinline</code> changes allocation behaviour in benchmarks.</li>
+  </ul>
+
+  <h3>4.2 The allocation path</h3>
+  <p><code>new(T)</code> or an escaping composite literal becomes a call to <code>runtime.mallocgc(size, type, needzero)</code>:</p>
+  <ol>
+    <li>Pick the path by size and pointer content: tiny (under 16 bytes, no pointers) combines into a 16-byte block; small (up to 32&nbsp;KiB) uses a size class; large goes straight to <code>mheap</code>.</li>
+    <li>For small objects, find the size class and spanClass (size class times "has pointers"); get the P's <code>mcache</code> span for it.</li>
+    <li>Find the next free slot using the span's <code>allocCache</code> bitmap (a count-trailing-zeros instruction); if the span is full, refill from <code>mcentral</code>, which may sweep spans lazily to find free slots, or allocate a new span from <code>mheap</code>.</li>
+    <li>Zero the memory if needed and, for pointerful types, record pointer locations so the GC can scan the object (header bits or a type pointer, depending on size).</li>
+    <li>If a GC cycle is in its mark phase, charge the allocation to the goroutine's <em>assist</em> credit; a goroutine that allocates faster than marking proceeds is made to do marking work itself (§4.4).</li>
+    <li>Sample for the heap profiler roughly every 512&nbsp;KiB of allocation (<code>runtime.MemProfileRate</code>).</li>
+  </ol>
+  <p>Pointer-free ("noscan") objects matter for GC cost: a <code>[]byte</code> or <code>[]float32</code> embedding vector of any size is never scanned, only marked. A <code>[]*Item</code> or a map of strings must be scanned pointer by pointer. Designing large in-memory structures with indices instead of pointers (an arena of structs addressed by <code>int32</code>) is the Go equivalent of off-heap storage in Java.</p>
+
+  <h3>4.3 Tri-colour marking</h3>
+  <p>The collector colours objects conceptually: <strong>white</strong> (not yet seen; garbage if still white at the end), <strong>grey</strong> (reachable, but its pointers not yet scanned), <strong>black</strong> (reachable and fully scanned). Marking starts by greying the roots (goroutine stacks, globals, runtime structures), then repeatedly takes a grey object, greys every white object it points to, and blackens it, until no grey objects remain. In Go, "grey" means "marked in the span's mark bitmap and present in a work queue", and "black" means "marked and already dequeued".</p>
+  <p>The invariant that makes concurrent marking correct is the <em>tri-colour invariant</em>: no black object may point to a white object (strong form), or every white object pointed to by a black one must also be reachable from some grey object (weak form). Your goroutines (the "mutator") violate this freely by writing pointers, which is what the write barrier prevents.</p>
+
+  <h3>4.4 One GC cycle, phase by phase</h3>
+  <ol>
+    <li><strong>Sweep termination (stop-the-world).</strong> All Ps are stopped briefly; any spans not yet swept from the previous cycle are finished. The write barrier is enabled.</li>
+    <li><strong>Concurrent mark.</strong> The world restarts. Background mark workers take 25% of <code>GOMAXPROCS</code> (one full P per four, plus fractional workers when it does not divide evenly). Each goroutine's stack is scanned by briefly pausing that goroutine alone. Allocating goroutines pay <em>mark assists</em> in proportion to how much they allocate, so a goroutine allocating rapidly during marking slows down rather than outrunning the collector. Idle Ps also run mark work.</li>
+    <li><strong>Mark termination (stop-the-world).</strong> The world stops again to confirm no grey work remains, disable the write barrier, and compute statistics and the next heap goal. With the hybrid barrier this pause does not rescan stacks and is usually well under a millisecond.</li>
+    <li><strong>Concurrent sweep.</strong> Spans are swept lazily: by background sweeper goroutines, and on demand by allocation that needs a span. Sweeping resets mark bits and makes unmarked slots available for reuse; completely free spans return to the heap, and the <em>scavenger</em> returns unused pages to the OS in the background (<code>madvise</code>).</li>
+  </ol>
+  <p>Compare with G1: G1 has young and mixed collections that evacuate (copy) live objects into new regions, which compacts the heap and makes young garbage nearly free, at the price of copying and of remembered-set barriers. ZGC marks and relocates concurrently with load barriers and coloured pointers. Go marks concurrently and never relocates, trading fragmentation risk and the absence of a cheap young-generation collection for barrier simplicity, interior pointers, and stable addresses for cgo.</p>
+
+  <h3>4.5 The write barrier and the pacer</h3>
+  <p>While marking is active, every pointer write to the heap goes through a write barrier (stack writes do not). Since Go 1.8 it is a <em>hybrid</em> of two classic barriers: it shades the <em>old</em> pointer being overwritten (Yuasa's deletion barrier, which preserves the snapshot of what was reachable when marking began) and, if the current goroutine's stack is still grey, the <em>new</em> pointer being written (Dijkstra's insertion barrier). The combination lets stacks be scanned once, without stopping the world to rescan them at the end, which is what brought mark termination under 100&nbsp;µs. When marking is off, the barrier is a single predictable branch. The barrier also explains why newly allocated objects during marking are allocated black: they are reachable by construction.</p>
+  <p>The <strong>pacer</strong> decides when to start the next cycle so that marking finishes just as the heap reaches the goal. It estimates the scan work (live heap from the last cycle, plus stacks and globals since the 1.18 redesign) and the allocation rate, and starts early enough that background workers at 25% CPU can complete; if the mutator allocates faster than predicted, assists make up the difference. With <code>GOMEMLIMIT</code>, the goal becomes the lower of the <code>GOGC</code>-derived goal and the limit minus non-heap memory. To prevent a "death spiral" in which a program at its limit spends all CPU on GC, a <strong>GC CPU limiter</strong> caps GC at roughly 50% of CPU over a sliding window; beyond that the runtime lets memory exceed the soft limit rather than stop making progress.</p>
+
+  <h3>4.6 Green Tea: marking by span instead of by object</h3>
+  <p><span class="tag version">Version-sensitive · checked Nov 2026</span> The classic mark phase is a graph traversal: pop an object pointer from a work queue, scan it, push its children. On large heaps this jumps randomly through memory, so the collector spends much of its time waiting on cache misses rather than computing. The Green Tea collector, an experiment in Go 1.25 and the default since Go 1.26, changes the unit of work for small objects from the <em>object</em> to the <em>span</em> (an 8&nbsp;KiB page of same-sized objects). When a pointer to a small object is found, the collector sets a "seen" bit in that object's span and enqueues the span (once) rather than the object. When a span is dequeued later, the collector scans all of its newly marked objects together, by then often several, walking memory sequentially within the page. That improves locality and makes the work amenable to vector instructions. The Go 1.26 release notes estimate a 10–40% reduction in GC overhead for programs that use the collector heavily. You can still build with <code>GOEXPERIMENT=nogreenteagc</code> to compare; it was announced as a temporary opt-out, and it still built with <code>go1.27.0</code> in our tests. Large objects (over 512 bytes in the initial design) are still scanned individually. None of this changes the API, the tri-colour invariant, or the tuning knobs.</p>
+
+  <h3>4.7 Slice growth</h3>
+  <p><code>append</code> calls <code>runtime.growslice</code> when capacity is exhausted. The new capacity is computed in two stages. First the target: double the old capacity while it is below 256 elements; above that, grow by about <code>(oldcap + 3*256) / 4</code>, a formula (Go 1.18+) that transitions smoothly from 2× towards 1.25×. Then the byte size is rounded up to the allocator's size class, which is why the observed capacities in §7.2 run 512, 848, 1280, 1792, 2560 rather than following the formula exactly. The first append to an empty slice started at capacity 4 in our run (32 bytes of <code>int</code>) because of Go 1.25's small stack-allocated backing stores; older versions start at 1. Pre-sizing with <code>make([]T, 0, n)</code> when <code>n</code> is known avoids every intermediate copy, as <code>new ArrayList&lt;&gt;(n)</code> does in Java.</p>
+
+  <h3>4.8 Swiss-table maps</h3>
+  <p>Before Go 1.24, a map was an array of buckets of eight slots, each bucket holding the top 8 bits of each key's hash ("tophash"), with overflow buckets chained when full, a load factor of 6.5, and incremental doubling that evacuated old buckets during subsequent writes. Go 1.24 replaced it with a design based on Google's Abseil "Swiss table":</p>
+<pre class="ascii">
+ map header (directory of tables, extendible hashing)
+   |
+   +-- table 0 (up to 1024 slots)          +-- table 1 ...
+         |
+         +-- group 0: [ctrl: 8 bytes][slot0 k,v][slot1 k,v] ... [slot7 k,v]
+         +-- group 1: [ctrl: 8 bytes][...8 slots...]
+         ...
+
+ hash(key) = H1 (upper 57 bits: which group to start probing)
+           + H2 (lower 7 bits: stored in the slot's control byte)
+
+ control byte: 0b1xxxxxxx = empty or deleted marker, 0b0hhhhhhh = full, h = H2
+</pre>
+  <p>A lookup computes the hash, uses H1 to choose a starting group, and compares H2 against all eight control bytes of the group in parallel (SIMD on amd64, word-level bit tricks elsewhere). Only slots whose control byte matches are compared by full key. If the group has an empty slot and no match, the key is absent; otherwise probing continues to the next group in a quadratic sequence. The maximum load factor is 7/8. Instead of doubling one giant table, Go splits the map into a directory of tables of at most 1024 slots; when one table fills, only it is rehashed into two, bounding the latency of any single insert, a Go-specific adaptation of extendible hashing. The Go blog reports microbenchmark speedups up to around 60% and a modest geometric-mean CPU improvement across full applications. <span class="tag version">Version-sensitive · checked Nov 2026</span> Iteration remains randomised (a random starting table, group and slot offset), deletion leaves tombstones or empties slots but does not shrink, and pointers to elements are still impossible. Java's <code>HashMap</code> uses separate chaining with treeification of long chains; Swiss tables are open addressing with metadata, and are generally more cache-friendly.</p>
+
+  <h3>4.9 Interface values: eface, iface and itab</h3>
+  <p>The runtime has two representations. An empty interface (<code>any</code>) is an <code>eface</code>: a pointer to the dynamic type's <code>_type</code> descriptor and a data pointer. A non-empty interface is an <code>iface</code>: a pointer to an <code>itab</code> and a data pointer.</p>
+<pre class="ascii">
+  var w io.Writer = &amp;buf            (buf is a bytes.Buffer)
+
+  iface                         itab (one per (interface, concrete type) pair, cached)
+  +---------+                   +---------------------------+
+  | tab  ---+------------------&gt;| inter: *interfacetype     |  io.Writer
+  +---------+                   | _type: *_type             |  *bytes.Buffer
+  | data ---+---+               | hash:  copy of type hash  |  (fast type switches)
+  +---------+   |               | fun[0]: (*Buffer).Write   |  method table, sorted by name
+                |               +---------------------------+
+                v
+            bytes.Buffer{...}  (heap, or stack if it does not escape)
+</pre>
+  <p>A method call through an interface loads <code>tab.fun[i]</code> and calls it with <code>data</code> as the receiver: an indirect call, comparable to a Java <code>invokeinterface</code> before inlining. When a conversion from a concrete type to an interface is visible at compile time, the compiler emits a static itab. When it is not (a type assertion from <code>any</code> to <code>io.Writer</code>, for example), the runtime looks up the pair in a global hash table of itabs and builds and caches one on first use by walking both method lists, which are sorted, in linear time. Type switches compare the cached type hash first. Values that are pointer-shaped (pointers, maps, channels, functions, single-pointer structs) are stored directly in the data word; all others are stored indirectly, which is the allocation discussed in §4.1.</p>
+  <p>Devirtualisation: if the compiler can prove the dynamic type (for example, the interface was just assigned from a concrete value in the same function after inlining), it calls the method directly and may inline it. Profile-guided optimisation (<code>default.pgo</code> in the main package, Go 1.21+) goes further: for hot interface call sites it inserts a type check for the most common concrete type and a direct, inlinable call, which is what HotSpot's inline caches do at run time.</p>
+
+  <h3>4.10 How generics are compiled: GC-shape stenciling with dictionaries</h3>
+  <p>There are two classic ways to compile generics. Full monomorphisation (C++ templates, Rust) generates a copy of the code per type argument: fast, but large binaries and slow builds. Boxing with erasure (Java) generates one copy that works on references: compact, but every primitive is boxed and no type information survives. Go chose a hybrid. The compiler generates one instantiation per <em>GC shape</em>, where types share a shape if they have the same underlying memory layout and pointer map: all pointer types share one shape, <code>int64</code> and <code>Money</code> (underlying <code>int64</code>) share another. Each instantiation receives a hidden <em>dictionary</em> argument containing the concrete type descriptors, itabs for method calls on type parameters, and sub-dictionaries for nested generic calls.</p>
+  <p>The consequence you can measure (§7.7): arithmetic and data movement on type parameters is as fast as hand-written code, because the shape is known, but <em>method calls</em> on a type parameter go through the dictionary, an indirect call, so a generic function calling <code>a.Add(x)</code> costs the same as the interface version. Generics remove boxing and type assertions, not dynamic dispatch. PGO and inlining can sometimes recover it.</p>
+
+  <h3>4.11 How wrapping and errors.Is work</h3>
+  <p><code>fmt.Errorf</code> with one <code>%w</code> returns a <code>*fmt.wrapError</code> holding the formatted message and the wrapped error, with an <code>Unwrap() error</code> method; with several <code>%w</code> it returns a <code>*fmt.wrapErrors</code> with <code>Unwrap() []error</code>. <code>errors.Join</code> returns a <code>*joinError</code> with <code>Unwrap() []error</code> whose message is the children's messages joined by newlines. <code>errors.Is(err, target)</code> walks the resulting tree depth-first: at each node it returns true if the node <code>== target</code> (for comparable errors) or if the node has an <code>Is(error) bool</code> method that returns true, then descends through <code>Unwrap</code>. <code>errors.As(err, &amp;target)</code> walks the same tree looking for a node assignable to the target's type (or with an <code>As(any) bool</code> method), and assigns it. <code>errors.AsType[E](err)</code> (Go 1.26) is the generic version: no pointer-to-pointer, no reflection-based assignability check, and the result is typed. None of this captures a stack trace; an error's "stack" is the chain of context messages you added with <code>%w</code>. That is the opposite of Java, where every <code>Throwable</code> captures a full stack trace at construction, a major part of the cost of exceptions.</p>
+
+  <h3>4.12 What panic does</h3>
+  <p><code>panic(v)</code> creates a <code>_panic</code> record on the goroutine and runs the goroutine's deferred calls in last-in, first-out order. Since Go 1.14, most defers are "open-coded": the compiler inlines deferred calls at each function exit and records which are active in a bitmask, making <code>defer</code> nearly free on the normal path; on panic the runtime uses stack maps to find and run them. If a deferred function calls <code>recover()</code>, the panic stops, <code>recover</code> returns <code>v</code>, and the function containing that defer returns normally to its caller (with whatever named results the deferred function set). If no recover happens, the runtime prints the panic value and all goroutine stacks and exits with status 2. Runtime errors (nil dereference, index out of range, division by zero) are panics with values implementing <code>runtime.Error</code>. Some failures are <em>fatal errors</em>, not panics, and cannot be recovered: concurrent map writes, out of memory, deadlock, stack exhaustion. Unwinding with defers is far slower than returning a value (about 40× in the §7.7 benchmark), which is one practical reason panics are not used for control flow.</p>
+</section>
+
+<section id="architecture">
+  <h2>5. Architecture: Memory and Types in Diagrams</h2>
+
+  <figure class="diagram">
+<pre class="mermaid">
+flowchart TB
+  subgraph PER_P["Per P (no locks)"]
+    MC["mcache: one span per size class x scan/noscan"]
+    TINY["tiny allocator (under 16 B, no pointers)"]
+  end
+  subgraph CENTRAL["Shared"]
+    MCEN["mcentral per spanClass (partial and full span lists)"]
+    MHEAP["mheap: page allocator, large objects over 32 KiB"]
+    SCAV["background scavenger returns pages to OS"]
+  end
+  OS["OS: mmap / madvise"]
+  ALLOC["mallocgc(size, type)"] --&gt; TINY
+  ALLOC --&gt; MC
+  ALLOC --&gt;|large| MHEAP
+  MC --&gt;|span full| MCEN
+  MCEN --&gt;|no free span| MHEAP
+  MHEAP --&gt; OS
+  SCAV --&gt; OS
+</pre>
+  <figcaption>Figure 5.2.1 — The allocator hierarchy: per-P caches, central lists, and the page heap.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> the common path is the top box: an allocation finds a free slot in the P's cached span with no lock, much like a JVM thread allocating in its TLAB. Only when a span fills does the P go to the shared <code>mcentral</code> for its size class, and only when that has nothing does the global page heap get involved. Large objects skip the caches. Unlike the JVM there is no eden/survivor/old structure: all small objects of a given size class share spans regardless of age.</p>
+
+  <figure class="diagram">
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --&gt; Off
+  Off --&gt; SweepTermination: heap reaches trigger
+  SweepTermination --&gt; Mark: STW pause, enable write barrier
+  Mark --&gt; MarkTermination: no grey objects left
+  MarkTermination --&gt; Sweep: STW pause, disable write barrier
+  Sweep --&gt; Off: all spans swept
+  note right of Mark
+    concurrent: 25 percent of Ps as workers,
+    plus mutator assists and idle Ps
+  end note
+</pre>
+  <figcaption>Figure 5.2.2 — Phases of a GC cycle.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> only the two transitions labelled STW stop all goroutines, and each is short because no stack rescanning or relocation happens there. All real work, marking and sweeping, overlaps your program. The cost you feel is CPU (25% during marking, plus assists) and the extra memory needed to hold garbage until the cycle completes.</p>
+
+  <figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  R["Roots: stacks, globals"] --&gt; A["A (black)"]
+  A --&gt; B["B (grey)"]
+  B --&gt; C["C (white)"]
+  A -.-&gt;|"mutator writes A.f = C, deletes B.f"| C
+  WB["write barrier shades C grey"] --&gt; C
+</pre>
+  <figcaption>Figure 5.2.3 — Why a write barrier is needed during concurrent marking.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> A is already scanned (black). If the program stores a pointer to white C into A and removes the only other path (from grey B), the collector would never visit C and would free a live object. The write barrier intercepts the pointer write and shades C (and, with the deletion half, the overwritten pointer), restoring the invariant that black objects never point to unvisited white ones.</p>
+
+  <figure class="diagram">
+<pre class="mermaid">
+classDiagram
+  class eface {
+    typ *typedesc
+    data unsafe.Pointer
+  }
+  class iface {
+    tab *itab
+    data unsafe.Pointer
+  }
+  class itab {
+    inter *interfacetype
+    typ *typedesc
+    hash uint32
+    fun method table
+  }
+  class typedesc {
+    size uintptr
+    ptrdata uintptr
+    hash uint32
+    kind uint8
+  }
+  iface --&gt; itab
+  itab --&gt; typedesc
+  eface --&gt; typedesc
+</pre>
+  <figcaption>Figure 5.2.4 — Runtime representation of interface values (typedesc stands for the runtime's <code>_type</code> descriptor).</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> every interface value is two words. The empty interface points straight at a type descriptor; a non-empty interface points at an itab that pairs the interface with the concrete type and carries the method table. The nil-interface pitfall is visible here: an <code>iface</code> with a non-nil <code>tab</code> and a nil <code>data</code> is not equal to <code>nil</code>.</p>
+
+  <figure class="diagram">
+<pre class="mermaid">
+flowchart TD
+  E["err returned by a call"] --&gt; N{"err == nil?"}
+  N -- yes --&gt; OK["continue"]
+  N -- no --&gt; H{"Can this layer handle it?"}
+  H -- "yes, e.g. retry or default" --&gt; HANDLE["handle, maybe log once"]
+  H -- no --&gt; W["wrap with context: fmt.Errorf with %w"]
+  W --&gt; RET["return to caller"]
+  RET --&gt; EDGE{"At the edge (HTTP or gRPC handler)?"}
+  EDGE -- no --&gt; E
+  EDGE -- yes --&gt; MAP["map with errors.Is / errors.As to status, log once with full chain"]
+</pre>
+  <figcaption>Figure 5.2.5 — The life of an error through a layered service.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> each layer either handles an error or wraps and returns it, never both logging and returning (which produces the same failure logged five times). Only the edge translates errors into transport status, in one function, the equivalent of a Spring <code>@ControllerAdvice</code>. The chain of wrapped messages becomes a readable causal trace: <code>withdraw 900 from acc-1 (balance 500): insufficient funds</code>.</p>
+</section>
+
+<section id="math">
+  <h2>6. The Numbers: GC Cost and Memory Arithmetic</h2>
+
+  <h3>6.1 The heap goal</h3>
+  <p>Intuition: the collector lets the heap grow by a fraction <code>GOGC/100</code> of what was live, then collects. Since Go 1.18 the formula includes GC roots:</p>
+  \[ \text{goal} = L + (L + S + G) \cdot \frac{\text{GOGC}}{100} \]
+  <p>where \( L \) is the live heap marked in the last cycle, \( S \) the scannable goroutine stack bytes and \( G \) the global data. With <code>GOMEMLIMIT</code> set to \( M \) and non-heap runtime overhead \( O \), the effective goal is approximately \( \min(\text{goal}, M - O) \). In §7.5, with 64&nbsp;MiB live: <code>GOGC=100</code> gave a goal of 130&nbsp;MiB, <code>GOGC=400</code> 326&nbsp;MiB, <code>GOGC=50</code> 98&nbsp;MiB, all within a couple of MiB of the formula.</p>
+
+  <h3>6.2 GC frequency and cost</h3>
+  <p>If the program allocates at rate \( a \) bytes per second, the heap grows from \( L \) to the goal in time \( T \approx \frac{L \cdot \text{GOGC}/100}{a} \), so cycles happen at a rate</p>
+  \[ f \approx \frac{a}{L \cdot \text{GOGC}/100} \]
+  <p>and each cycle's marking cost is roughly proportional to the scannable live heap \( L_s \) (plus roots). GC CPU is therefore</p>
+  \[ C_{gc} \propto f \cdot L_s \approx \frac{a \cdot L_s}{L \cdot \text{GOGC}/100} \]
+  <p>Three conclusions follow. Halving the allocation rate halves GC CPU. Doubling <code>GOGC</code> halves it too, at the cost of more memory. And for a fixed allocation rate, a larger <em>pointer-free</em> live heap (\( L \) grows, \( L_s \) does not) makes GC <em>cheaper</em>, because cycles become rarer while marking stays cheap: that is why the §7.5 program, whose 64&nbsp;MiB live heap is all <code>[]byte</code>, shows almost no GC CPU despite 30 cycles. The measured cycle counts match the model: 1.6&nbsp;GB allocated over roughly 64&nbsp;MiB of headroom per cycle gives about 25 cycles at <code>GOGC=100</code>; we observed 30 (the first cycles start from the 4&nbsp;MiB minimum heap).</p>
+
+  <h3>6.3 Sizing GOMEMLIMIT</h3>
+  <p>For a container with memory limit \( C \), a common starting point is</p>
+  \[ \text{GOMEMLIMIT} \approx C - \text{non-Go memory} - \text{headroom} \approx 0.8\text{ to }0.9 \cdot C \]
+  <p>where non-Go memory includes cgo allocations, memory-mapped files and thread stacks for cgo calls. For a 2&nbsp;GiB pod with no cgo, 1,750&nbsp;MiB is a reasonable value. <span class="tag opinion">Opinion</span> Setting <code>GOGC=off</code> with a limit, as in the fourth §7.5 run, makes the program use memory up to the limit and collect only there: maximum throughput for batch jobs, but no headroom for spikes, and if the live heap itself approaches the limit, the CPU limiter lets memory exceed it and you risk the OOM killer anyway. For latency-sensitive services keep <code>GOGC</code> finite and use the limit as a ceiling.</p>
+
+  <h3>6.4 Memory layout arithmetic</h3>
+  <p>Header sizes on 64-bit: string 16 bytes, slice 24, interface 16, map/chan/func/pointer 8. Struct fields are aligned to their size, so field order matters:</p>
+  \[ \text{sizeof}\{\text{bool}, \text{int64}, \text{bool}\} = 24 \quad\text{vs}\quad \text{sizeof}\{\text{int64}, \text{bool}, \text{bool}\} = 16 \]
+  <p>An array of one million such structs differs by 8&nbsp;MB. A Java object with the same fields costs a 12-byte header plus fields, padded to 8 bytes, and an array of a million references to such objects adds 4 to 8&nbsp;MB of references and a million separate objects for the GC to trace. A Go <code>[]T</code> of a million structs is a single allocation; if <code>T</code> has no pointers, it is never scanned.</p>
+
+  <h3>6.5 Complexity of the built-in operations</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Operation</th><th>Cost</th><th>Notes</th></tr></thead>
+    <tbody>
+      <tr><td><code>append</code></td><td>amortised O(1)</td><td>O(n) copy on growth; pre-size to avoid</td></tr>
+      <tr><td>Slicing <code>s[i:j]</code></td><td>O(1)</td><td>No copy; shares the array</td></tr>
+      <tr><td><code>copy</code>, <code>slices.Clone</code></td><td>O(n)</td><td><code>memmove</code></td></tr>
+      <tr><td>Map get / set / delete</td><td>expected O(1)</td><td>Bounded per-insert latency with table splitting</td></tr>
+      <tr><td>String concatenation <code>a + b</code></td><td>O(len a + len b)</td><td>Loop of <code>+=</code> is O(n<sup>2</sup>)</td></tr>
+      <tr><td><code>string(b)</code> / <code>[]byte(s)</code></td><td>O(n)</td><td>Copies, except compiler-proven cases</td></tr>
+      <tr><td>Interface method call</td><td>O(1), one indirect call</td><td>~1.5 ns extra in §7.7; blocks inlining unless devirtualised</td></tr>
+      <tr><td>Type assertion to concrete type</td><td>O(1)</td><td>One pointer compare</td></tr>
+      <tr><td>Type assertion to interface</td><td>O(1) amortised</td><td>Itab cache lookup; first time O(methods)</td></tr>
+      <tr><td><code>errors.Is</code> / <code>As</code></td><td>O(nodes in the error tree)</td><td>Chains are usually under 10 deep</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section id="code">
+  <h2>7. Code: Observing Memory, Types and Errors</h2>
+  <p>All programs are in one module (<code>go mod init example.com/g2</code>, <code>go 1.27.0</code>, no third-party dependencies) and were run with <code>go1.27.0</code>; outputs are verbatim. The Java comparison was run with OpenJDK 21.</p>
+
+  <h3>7.1 Escape analysis with -gcflags=-m</h3>
+  <div class="code-tabs">
+<pre data-lang="escape.go" data-file="escape/escape.go"><code class="language-go">// Package escape contains functions whose allocation decisions we inspect
+// with: go build -gcflags=-m ./escape
+package escape
+
+import "fmt"
+
+type Point struct{ X, Y int }
+
+// ByValue returns a copy: p lives in the caller's frame, no heap allocation.
+func ByValue(x, y int) Point {
+	p := Point{x, y}
+	return p
+}
+
+// ByPointer returns the address of a local: p must outlive the frame, so it
+// is moved to the heap ("moved to heap: p").
+func ByPointer(x, y int) *Point {
+	p := Point{x, y}
+	return &amp;p
+}
+
+// LocalPointer takes an address that never leaves the function: stays on stack.
+func LocalPointer(x, y int) int {
+	p := &amp;Point{x, y}
+	return p.X + p.Y
+}
+
+// Sum receives a pointer but does not retain it: "p does not escape".
+func Sum(p *Point) int { return p.X + p.Y }
+
+// FixedBuffer: constant size, does not escape -&gt; stack.
+func FixedBuffer() int {
+	buf := make([]byte, 64)
+	return len(buf)
+}
+
+// DynamicBuffer: size unknown at compile time. The slice does not escape, so
+// since Go 1.25 the compiler reserves a small stack buffer and uses it when n
+// is small enough; larger n still allocates on the heap.
+func DynamicBuffer(n int) int {
+	buf := make([]byte, n)
+	return len(buf)
+}
+
+// Counter: the closure captures n by reference and outlives the call -&gt; heap.
+func Counter() func() int {
+	n := 0
+	return func() int { n++; return n }
+}
+
+// Boxing: passing a value to a ...any parameter converts it to an interface;
+// fmt retains it, so the value escapes.
+func Log(p Point) {
+	fmt.Println(p)
+}</code></pre>
+<pre data-lang="escape_test.go" data-file="escape/escape_test.go"><code class="language-go">package escape
+
+import "testing"
+
+var sink *Point // package-level sink defeats dead-code elimination
+
+func BenchmarkByValue(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		p := ByValue(1, 2)
+		_ = p
+	}
+}
+
+func BenchmarkByPointer(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		sink = ByPointer(1, 2)
+	}
+}
+
+var small, large = 16, 4096 // variables, so the sizes are not compile-time constants
+
+func BenchmarkDynamicBufferSmall(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		DynamicBuffer(small)
+	}
+}
+
+func BenchmarkDynamicBufferLarge(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		DynamicBuffer(large)
+	}
+}
+
+func TestAllocs(t *testing.T) {
+	if n := testing.AllocsPerRun(1000, func() { _ = LocalPointer(1, 2) }); n != 0 {
+		t.Fatalf("LocalPointer allocates %v times", n)
+	}
+	if n := testing.AllocsPerRun(1000, func() { sink = ByPointer(1, 2) }); n != 1 {
+		t.Fatalf("ByPointer allocates %v times", n)
+	}
+}</code></pre>
+  </div>
+<pre data-file="go build -gcflags=-m ./escape"><code class="language-plaintext"># example.com/g2/escape
+escape/escape.go:10:6: can inline ByValue
+escape/escape.go:17:6: can inline ByPointer
+escape/escape.go:23:6: can inline LocalPointer
+escape/escape.go:29:6: can inline Sum
+escape/escape.go:32:6: can inline FixedBuffer
+escape/escape.go:40:6: can inline DynamicBuffer
+escape/escape.go:46:6: can inline Counter
+escape/escape.go:48:9: can inline Counter.func1
+escape/escape.go:53:6: can inline Log
+escape/escape.go:54:13: inlining call to fmt.Println
+escape/escape.go:18:2: moved to heap: p
+escape/escape.go:24:7: &amp;Point{...} does not escape
+escape/escape.go:29:10: p does not escape
+escape/escape.go:33:13: make([]byte, 64) does not escape
+escape/escape.go:41:13: make([]byte, n) does not escape
+escape/escape.go:47:2: moved to heap: n
+escape/escape.go:48:9: func literal escapes to heap
+escape/escape.go:54:13: ... argument does not escape
+escape/escape.go:54:14: p escapes to heap</code></pre>
+<pre data-file="go test -run TestAllocs -bench . ./escape"><code class="language-plaintext">BenchmarkByValue              	1000000000	         1.186 ns/op	       0 B/op	       0 allocs/op
+BenchmarkByPointer            	74807955	        16.20 ns/op	      16 B/op	       1 allocs/op
+BenchmarkDynamicBufferSmall   	659177918	         1.984 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDynamicBufferLarge   	  788941	      1543 ns/op	    4096 B/op	       1 allocs/op
+ok  	example.com/g2/escape	4.944s</code></pre>
+  <p>Read the output line by line against §4.1. <code>ByPointer</code> moves <code>p</code> to the heap and costs one 16-byte allocation and about 15&nbsp;ns per call; <code>ByValue</code> costs about 1&nbsp;ns and zero allocations. <code>LocalPointer</code> takes an address that never leaves, so it allocates nothing, and the <code>TestAllocs</code> test pins that fact so a future refactor cannot silently regress it (a technique worth copying for hot paths). <code>Counter</code>'s captured <code>n</code> moves to the heap with the closure. <code>Log</code> shows that passing a struct to <code>fmt.Println</code> boxes it into an interface that escapes. The two <code>DynamicBuffer</code> benchmarks show the Go 1.25 small-buffer optimisation: 16 bytes fit the stack buffer, 4,096 do not. <code>-gcflags=-m=2</code> prints the full escape path ("flow: ~r0 = &amp;p") when you need to know <em>why</em>.</p>
+  <div class="callout java"><p class="callout-title">Java angle</p><p>HotSpot's escape analysis happens at JIT time, varies with inlining decisions and warm-up, and is invisible unless you use diagnostic flags such as <code>-XX:+PrintEscapeAnalysis</code> on a debug build. The closest everyday equivalent of <code>-gcflags=-m</code> plus <code>ReportAllocs</code> is JMH with <code>-prof gc</code>, which reports <code>gc.alloc.rate.norm</code> bytes per operation.</p></div>
+
+  <h3>7.2 Slices: headers, growth, aliasing, retention</h3>
+<pre data-file="slices/main.go"><code class="language-go">// Command slices demonstrates slice headers, growth, aliasing and retention.
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"slices"
+	"unsafe"
+)
+
+func main() {
+	// 1. A slice is a 3-word header: pointer, length, capacity.
+	var s []int
+	fmt.Println("1. header size:", unsafe.Sizeof(s), "bytes; nil?", s == nil, "len:", len(s))
+
+	// 2. Growth: append doubles small slices, then grows more slowly.
+	caps := []int{}
+	last := -1
+	for i := range 2000 {
+		s = append(s, i)
+		if cap(s) != last {
+			last = cap(s)
+			caps = append(caps, last)
+		}
+	}
+	fmt.Println("2. capacities seen:", caps)
+
+	// 3. Aliasing: two slices sharing one backing array.
+	base := []int{1, 2, 3, 4, 5}
+	a := base[:2]     // len 2, cap 5
+	a = append(a, 99) // fits in capacity: overwrites base[2]!
+	fmt.Println("3. base after append to a:", base)
+
+	// 4. Full slice expression caps capacity so append must copy.
+	base = []int{1, 2, 3, 4, 5}
+	b := base[:2:2] // len 2, cap 2
+	b = append(b, 99)
+	fmt.Println("4. base unchanged:", base, "b:", b)
+
+	// 5. Retention: a tiny subslice keeps a huge array alive.
+	big := make([]byte, 64&lt;&lt;20) // 64 MiB
+	header := big[:16]
+	big = nil
+	runtime.GC()
+	fmt.Printf("5. live heap holding 16-byte subslice: %d MiB\n", heapMiB())
+	header = slices.Clone(header) // copy out; the 64 MiB array becomes garbage
+	runtime.GC()
+	fmt.Printf("   after slices.Clone: %d MiB\n", heapMiB())
+	runtime.KeepAlive(header)
+}
+
+func heapMiB() uint64 {
+	var m runtime.MemStats
+	runtime.ReadMemStats(&amp;m)
+	return m.HeapAlloc &gt;&gt; 20
+}</code></pre>
+<pre data-file="output"><code class="language-plaintext">1. header size: 24 bytes; nil? true len: 0
+2. capacities seen: [4 8 16 32 64 128 256 512 848 1280 1792 2560]
+3. base after append to a: [1 2 99 4 5]
+4. base unchanged: [1 2 3 4 5] b: [1 2 99]
+5. live heap holding 16-byte subslice: 64 MiB
+   after slices.Clone: 0 MiB</code></pre>
+  <p>Part 3 is the aliasing bug in its purest form: <code>a</code> has length 2 but capacity 5, so <code>append(a, 99)</code> writes into <code>base[2]</code>. It appears in real code when a function appends to a slice parameter it does not own; Uber's data-race study lists the concurrent version of it. Part 4's three-index slice is the defence. Part 5 shows retention: 16 bytes kept 64&nbsp;MiB alive until cloned. The same applies to <code>bytes.Cut</code>, <code>strings.Split</code> results and regex submatches taken from large inputs (Exercise 2).</p>
+
+  <h3>7.3 Maps and strings</h3>
+  <div class="code-tabs">
+<pre data-lang="maps" data-file="maps/main.go"><code class="language-go">// Command maps demonstrates Go map semantics on the Swiss-table implementation.
+package main
+
+import (
+	"fmt"
+	"maps"
+	"runtime"
+	"slices"
+	"strings"
+)
+
+type User struct{ Name string }
+
+func heapMiB() uint64 {
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&amp;m)
+	return m.HeapAlloc &gt;&gt; 20
+}
+
+func main() {
+	// 1. Iteration order is deliberately randomised: sort keys when order matters.
+	m := map[string]int{}
+	for _, k := range strings.Split("abcdefghijklmnop", "") {
+		m[k] = len(m)
+	}
+	fmt.Print("1. two iterations: ")
+	for k := range m {
+		fmt.Print(k)
+	}
+	fmt.Print(" ")
+	for k := range m {
+		fmt.Print(k)
+	}
+	fmt.Println("\n   sorted:", slices.Sorted(maps.Keys(m))[:5], "...")
+
+	// 2. Missing keys return the zero value; use comma-ok to distinguish.
+	v, ok := m["zzz"]
+	fmt.Println("2. missing key:", v, ok)
+
+	// 3. Map values are not addressable: m[k].Name = ... does not compile.
+	users := map[int]User{1: {"ann"}}
+	u := users[1]
+	u.Name = "bob"
+	users[1] = u // copy, modify, store back (or use map[int]*User)
+	fmt.Println("3. updated:", users[1].Name)
+
+	// 4. Deleting does not shrink the table; clear() empties it, but only a new
+	//    map releases the memory.
+	before := heapMiB()
+	big := make(map[int][64]byte)
+	for i := range 200_000 {
+		big[i] = [64]byte{}
+	}
+	full := heapMiB()
+	for i := range 200_000 {
+		delete(big, i)
+	}
+	afterDelete := heapMiB()
+	fmt.Println("   len after deletes:", len(big)) // keeps the old map live until here
+	big = make(map[int][64]byte)                   // replace: old table becomes garbage
+	afterReplace := heapMiB()
+	fmt.Printf("4. heap MiB: start %d, filled %d, after deleting all %d, after replacing %d\n",
+		before, full, afterDelete, afterReplace)
+	runtime.KeepAlive(big)
+}</code></pre>
+<pre data-lang="strings" data-file="strs/main.go"><code class="language-go">// Command strs shows that strings are immutable UTF-8 byte sequences.
+package main
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"unicode/utf8"
+	"unsafe"
+)
+
+func main() {
+	s := "Grüße, 世界"
+	fmt.Println("1. header size:", unsafe.Sizeof(s), "| len (bytes):", len(s),
+		"| runes:", utf8.RuneCountInString(s))
+
+	fmt.Print("2. range decodes runes: ")
+	for i, r := range s {
+		if r &gt; 127 {
+			fmt.Printf("[%d:%c] ", i, r)
+		}
+	}
+	fmt.Println()
+	fmt.Printf("3. s[2] is a byte, not a character: %d (0x%x)\n", s[2], s[2])
+
+	// 4. Concatenation in a loop copies every time; Builder grows amortised.
+	concat := testing.AllocsPerRun(100, func() {
+		out := ""
+		for range 100 {
+			out += "x"
+		}
+		_ = out
+	})
+	builder := testing.AllocsPerRun(100, func() {
+		var b strings.Builder
+		b.Grow(100)
+		for range 100 {
+			b.WriteByte('x')
+		}
+		_ = b.String()
+	})
+	fmt.Printf("4. allocs: += loop %.0f, strings.Builder %.0f\n", concat, builder)
+
+	// 5. []byte &lt;-&gt; string conversions copy (the compiler elides some cases,
+	//    e.g. map lookups m[string(b)] and comparisons).
+	b := []byte("hello")
+	conv := testing.AllocsPerRun(100, func() { sinkS = string(b) })
+	fmt.Printf("5. string(b) allocs: %.0f\n", conv)
+}
+
+var sinkS string</code></pre>
+  </div>
+<pre data-file="output (maps)"><code class="language-plaintext">1. two iterations: egjkmaclpndfhiob ndfhiobegjkmaclp
+   sorted: [a b c d e] ...
+2. missing key: 0 false
+3. updated: bob
+   len after deletes: 0
+4. heap MiB: start 0, filled 20, after deleting all 20, after replacing 0</code></pre>
+<pre data-file="output (strings)"><code class="language-plaintext">1. header size: 16 | len (bytes): 15 | runes: 9
+2. range decodes runes: [2:ü] [4:ß] [9:世] [12:界] 
+3. s[2] is a byte, not a character: 195 (0xc3)
+4. allocs: += loop 99, strings.Builder 1
+5. string(b) allocs: 1</code></pre>
+  <p>The map run confirms randomised iteration (two different orders for the same 16-element map) and that deleting every entry leaves the 20&nbsp;MiB table allocated until the map itself becomes garbage. A long-lived cache map that once held a spike of entries therefore keeps that memory; the remedy is to periodically copy live entries into a fresh map, or use a bounded cache. The string run shows bytes versus runes: <code>Grüße, 世界</code> is 15 bytes and 9 runes, and <code>s[2]</code> is the first byte of the two-byte encoding of <code>ü</code>. Concatenating 100 times with <code>+=</code> made 99 allocations (each a fresh copy); <code>strings.Builder</code> with <code>Grow</code> made one.</p>
+
+  <h3>7.4 Weak pointers and cleanups</h3>
+<pre data-file="weakdemo/main.go"><code class="language-go">// Command weakdemo shows weak pointers and cleanups (Go 1.24+), the Go
+// counterparts of java.lang.ref.WeakReference and java.lang.ref.Cleaner.
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"time"
+	"weak"
+)
+
+type Blob struct{ data [1 &lt;&lt; 20]byte }
+
+func main() {
+	b := &amp;Blob{}
+	wp := weak.Make(b)
+	runtime.AddCleanup(b, func(id string) { fmt.Println("cleanup ran for", id) }, "blob-1")
+
+	fmt.Println("strong ref alive, weak.Value() != nil:", wp.Value() != nil)
+	runtime.KeepAlive(b)
+	b = nil // drop the only strong reference
+	runtime.GC()
+	time.Sleep(10 * time.Millisecond) // cleanups run on a separate goroutine
+	fmt.Println("after GC, weak.Value() == nil:", wp.Value() == nil)
+}</code></pre>
+<pre data-file="output"><code class="language-plaintext">strong ref alive, weak.Value() != nil: true
+cleanup ran for blob-1
+after GC, weak.Value() == nil: true</code></pre>
+  <p><code>weak.Pointer[T]</code> is <code>WeakReference&lt;T&gt;</code>: it does not keep the object alive and returns <code>nil</code> after collection; it is the building block for canonicalisation maps and caches that should not prevent collection. <code>runtime.AddCleanup</code> is <code>java.lang.ref.Cleaner</code>: the cleanup function receives a separate argument, not the object, so it cannot resurrect it, and several cleanups can be attached. It replaces <code>runtime.SetFinalizer</code>, which had the same problems as Java's deprecated <code>finalize()</code> (resurrection, cycles never collected, ordering). As in Java, cleanups are a safety net for releasing non-memory resources, never the primary mechanism; use <code>defer f.Close()</code>.</p>
+
+  <h3>7.5 GOGC and GOMEMLIMIT, measured</h3>
+<pre data-file="gcdemo/main.go"><code class="language-go">// Command gcdemo churns garbage over a fixed live heap so that GC settings
+// can be compared. Run with different GOGC / GOMEMLIMIT values.
+package main
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+	"runtime/metrics"
+	"time"
+)
+
+var live [][]byte // ~64 MiB that stays reachable
+
+func main() {
+	for range 64 {
+		live = append(live, make([]byte, 1&lt;&lt;20))
+	}
+	start := time.Now()
+	var sink []byte
+	for i := range 200_000 {
+		sink = make([]byte, 8&lt;&lt;10) // 8 KiB of garbage per iteration (~1.6 GB total)
+		sink[i%len(sink)] = 1
+	}
+	elapsed := time.Since(start)
+
+	samples := []metrics.Sample{
+		{Name: "/gc/cycles/total:gc-cycles"},
+		{Name: "/gc/heap/goal:bytes"},
+		{Name: "/cpu/classes/gc/total:cpu-seconds"},
+		{Name: "/memory/classes/total:bytes"},
+	}
+	metrics.Read(samples)
+	fmt.Printf("GOGC=%-4s GOMEMLIMIT=%-6s cycles=%-4d heapGoal=%4d MiB gcCPU=%.2fs totalMem=%4d MiB wall=%v\n",
+		env("GOGC"), env("GOMEMLIMIT"),
+		samples[0].Value.Uint64(), samples[1].Value.Uint64()&gt;&gt;20,
+		samples[2].Value.Float64(), samples[3].Value.Uint64()&gt;&gt;20,
+		elapsed.Round(time.Millisecond))
+	runtime.KeepAlive(live)
+	runtime.KeepAlive(sink)
+}
+
+func env(k string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return "-"
+}</code></pre>
+<pre data-file="five runs with different settings"><code class="language-plaintext">GOGC=100  GOMEMLIMIT=-      cycles=30   heapGoal= 130 MiB gcCPU=0.01s totalMem= 150 MiB wall=377ms
+GOGC=400  GOMEMLIMIT=-      cycles=8    heapGoal= 326 MiB gcCPU=0.00s totalMem= 340 MiB wall=417ms
+GOGC=50   GOMEMLIMIT=-      cycles=57   heapGoal=  98 MiB gcCPU=0.03s totalMem= 109 MiB wall=361ms
+GOGC=off  GOMEMLIMIT=200MiB cycles=13   heapGoal= 185 MiB gcCPU=0.01s totalMem= 195 MiB wall=419ms
+GOGC=100  GOMEMLIMIT=100MiB cycles=66   heapGoal=  91 MiB gcCPU=0.04s totalMem= 104 MiB wall=372ms</code></pre>
+<pre data-file="GODEBUG=gctrace=1 (first three cycles)"><code class="language-plaintext">gc 1 @0.000s 26%: 0.11+0.58+0.008 ms clock, 0.46+0.34/0.51/0.86+0.034 ms cpu, 4-&gt;4-&gt;4 MB, 4 MB goal, 0 MB stacks, 0 MB globals, 4 P
+gc 2 @0.001s 23%: 0.28+0.23+0.026 ms clock, 1.1+0.054/0.056/0.14+0.10 ms cpu, 9-&gt;9-&gt;9 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 4 P
+gc 3 @0.002s 19%: 0.021+0.068+0.002 ms clock, 0.087+0.042/0.061/0.007+0.011 ms cpu, 18-&gt;18-&gt;18 MB, 18 MB goal, 0 MB stacks, 0 MB globals, 4 P</code></pre>
+  <p>The program keeps 64&nbsp;MiB live and churns 1.6&nbsp;GB of 8&nbsp;KiB garbage. Exactly as §6.1 predicts, <code>GOGC</code> scales the heap goal and inversely the cycle count: 400 gives 8 cycles and a 326&nbsp;MiB goal, 50 gives 57 cycles and 98&nbsp;MiB. <code>GOGC=off</code> with a 200&nbsp;MiB limit lets the heap grow to just under the limit and collects only there (13 cycles). <code>GOGC=100</code> with a 100&nbsp;MiB limit shows the limit overriding <code>GOGC</code>: the goal drops to 91&nbsp;MiB and cycles rise to 66. GC CPU is tiny in every case because the live data is pointer-free <code>[]byte</code>, which the collector marks without scanning; a pointer-rich live heap of the same size would show far higher GC CPU, scaling with the cycle counts. Wall time hardly changes because this program is dominated by zeroing fresh memory, which is itself a lesson: reducing allocation helps even when GC is cheap.</p>
+  <p>Each <code>gctrace</code> line reads: cycle number, time since start, percentage of CPU used by GC since start, wall-clock durations of the three phases (STW sweep termination + concurrent mark + STW mark termination), the same as CPU time (with mark split into assist/background/idle), heap size at start of cycle, at end of mark, and live after mark (<code>4-&gt;4-&gt;4 MB</code>), the goal, stack and global sizes, and the number of Ps. Notice the STW phases measured in tens to hundreds of <em>microseconds</em>.</p>
+
+  <h3>7.6 Interfaces and the typed-nil trap</h3>
+<pre data-file="ifaces/main.go"><code class="language-go">// Command ifaces covers implicit satisfaction, interface values, type
+// assertions and the typed-nil pitfall.
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"unsafe"
+)
+
+// Consumer-side interface: declared where it is used, with only what is needed.
+type Notifier interface {
+	Notify(user, msg string) error
+}
+
+// EmailSender never mentions Notifier: it satisfies it implicitly.
+type EmailSender struct{ From string }
+
+func (e *EmailSender) Notify(user, msg string) error {
+	fmt.Printf("   email from %s to %s: %s\n", e.From, user, msg)
+	return nil
+}
+
+// Compile-time assertion: fails the build if *EmailSender stops satisfying Notifier.
+var _ Notifier = (*EmailSender)(nil)
+
+// Accept interfaces, return structs.
+type Service struct{ n Notifier }
+
+func NewService(n Notifier) *Service { return &amp;Service{n: n} }
+
+// upperWriter wraps any io.Writer: small interfaces compose.
+type upperWriter struct{ w io.Writer }
+
+func (u upperWriter) Write(p []byte) (int, error) {
+	return u.w.Write([]byte(strings.ToUpper(string(p))))
+}
+
+type ValidationError struct{ Field string }
+
+func (v *ValidationError) Error() string { return "invalid " + v.Field }
+
+// validateBad returns a typed nil pointer as an error: the classic bug.
+func validateBad(ok bool) error {
+	var ve *ValidationError
+	if !ok {
+		ve = &amp;ValidationError{Field: "email"}
+	}
+	return ve // interface holds (type=*ValidationError, value=nil): NOT nil
+}
+
+func validateGood(ok bool) error {
+	if !ok {
+		return &amp;ValidationError{Field: "email"}
+	}
+	return nil // untyped nil: a nil interface
+}
+
+func describe(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return "nil"
+	case int:
+		return fmt.Sprintf("int %d", x)
+	case fmt.Stringer:
+		return "Stringer " + x.String()
+	case error:
+		return "error " + x.Error()
+	default:
+		return fmt.Sprintf("other %T", x)
+	}
+}
+
+func main() {
+	fmt.Println("1. implicit satisfaction:")
+	NewService(&amp;EmailSender{From: "noreply@example.com"}).n.Notify("ann", "welcome")
+
+	var r any
+	fmt.Println("2. interface value size:", unsafe.Sizeof(r), "bytes (type word + data word)")
+
+	fmt.Print("3. composed writers: ")
+	var sb strings.Builder
+	fmt.Fprint(upperWriter{&amp;sb}, "hello, io.Writer")
+	fmt.Println(sb.String())
+
+	if w, ok := any(&amp;sb).(io.Writer); ok {
+		fmt.Printf("4. type assertion: %T is an io.Writer: %v\n", w, ok)
+	}
+
+	fmt.Println("5. type switch:", describe(nil), "|", describe(42), "|",
+		describe(errors.New("boom")), "|", describe(3.14))
+
+	errBad := validateBad(true)
+	errGood := validateGood(true)
+	fmt.Printf("6. typed nil: validateBad(true) == nil? %v (dynamic type %T)\n", errBad == nil, errBad)
+	fmt.Printf("   validateGood(true) == nil? %v\n", errGood == nil)
+}</code></pre>
+<pre data-file="output"><code class="language-plaintext">1. implicit satisfaction:
+   email from noreply@example.com to ann: welcome
+2. interface value size: 16 bytes (type word + data word)
+3. composed writers: HELLO, IO.WRITER
+4. type assertion: *strings.Builder is an io.Writer: true
+5. type switch: nil | int 42 | error boom | other float64
+6. typed nil: validateBad(true) == nil? false (dynamic type *main.ValidationError)
+   validateGood(true) == nil? true</code></pre>
+  <p>Line 6 is the bug that bites every Go newcomer once. <code>validateBad</code> returns a nil <code>*ValidationError</code> through an <code>error</code> result: the interface's type word is <code>*main.ValidationError</code>, its data word is nil, and the comparison with <code>nil</code> is false, so the caller treats success as failure. The fix is to return the literal <code>nil</code> on the success path and never declare error variables with a concrete pointer type. <code>go vet</code> does not catch it in general; the <code>nilness</code> analyzer and staticcheck catch some cases. The compile-time assertion <code>var _ Notifier = (*EmailSender)(nil)</code> is the idiomatic way to get the safety Java's <code>implements</code> gives, without coupling the implementation package to the interface.</p>
+
+  <h3>7.7 Dispatch cost: direct, interface, generic; error versus panic</h3>
+<pre data-file="dispatch/dispatch_test.go"><code class="language-go">// Package dispatch compares direct, interface and generic calls, and the cost
+// of returning an error value versus panicking and recovering.
+package dispatch
+
+import (
+	"errors"
+	"testing"
+)
+
+type Adder interface{ Add(int) int }
+
+type plus struct{ n int }
+
+func (p plus) Add(x int) int { return x + p.n }
+
+//go:noinline
+func viaInterface(a Adder, x int) int { return a.Add(x) }
+
+//go:noinline
+func viaDirect(p plus, x int) int { return p.Add(x) }
+
+//go:noinline
+func viaGeneric[T Adder](a T, x int) int { return a.Add(x) }
+
+var sink int
+
+func BenchmarkDirect(b *testing.B) {
+	p := plus{1}
+	for i := 0; b.Loop(); i++ {
+		sink = viaDirect(p, i)
+	}
+}
+
+func BenchmarkInterface(b *testing.B) {
+	var a Adder = plus{1}
+	for i := 0; b.Loop(); i++ {
+		sink = viaInterface(a, i)
+	}
+}
+
+func BenchmarkGeneric(b *testing.B) {
+	p := plus{1}
+	for i := 0; b.Loop(); i++ {
+		sink = viaGeneric(p, i)
+	}
+}
+
+var errOdd = errors.New("odd")
+
+//go:noinline
+func checkErr(i int) error {
+	if i&amp;1 == 1 {
+		return errOdd
+	}
+	return nil
+}
+
+//go:noinline
+func checkPanic(i int) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = errOdd
+		}
+	}()
+	if i&amp;1 == 1 {
+		panic(errOdd)
+	}
+	return nil
+}
+
+func BenchmarkErrorValue(b *testing.B) {
+	for i := 0; b.Loop(); i++ {
+		if checkErr(i) != nil {
+			sink++
+		}
+	}
+}
+
+func BenchmarkPanicRecover(b *testing.B) {
+	for i := 0; b.Loop(); i++ {
+		if checkPanic(i) != nil {
+			sink++
+		}
+	}
+}</code></pre>
+<pre data-file="go test -bench . ./dispatch"><code class="language-plaintext">cpu: Intel(R) Xeon(R) Processor @ 2.10GHz
+BenchmarkDirect         	608932250	         1.912 ns/op
+BenchmarkInterface      	414588758	         3.367 ns/op
+BenchmarkGeneric        	395737364	         3.422 ns/op
+BenchmarkErrorValue     	349488178	         3.308 ns/op
+BenchmarkPanicRecover   	 7799972	       144.1 ns/op</code></pre>
+  <p>With inlining disabled to isolate call costs: a direct call is about 1.9&nbsp;ns, an interface call about 3.4&nbsp;ns, and a generic function calling a method on its type parameter costs the same as the interface version, confirming §4.10's dictionary dispatch. In real code the bigger difference is that direct calls can be inlined and interface calls usually cannot, which also blocks escape analysis through them. Returning an error value costs about the same as a plain call; panicking and recovering costs about 40 times more, and a Java exception with a stack trace is typically more expensive still because of stack walking (which is why the JVM has <code>-XX:+OmitStackTraceInFastThrow</code>). <span class="tag illus">Illustrative</span> absolute numbers vary by CPU; the ratios are what matter.</p>
+
+  <h3>7.8 Generics in practice</h3>
+<pre data-file="generics/main.go"><code class="language-go">// Command generics shows type parameters, constraints, generic types,
+// iterators and (Go 1.27) generic methods.
+package main
+
+import (
+	"cmp"
+	"fmt"
+	"iter"
+	"maps"
+	"slices"
+	"strings"
+)
+
+// Constraint with an approximation element: any type whose underlying type is
+// int64 or float64 (so user-defined types like Money qualify).
+type Number interface {
+	~int64 | ~float64
+}
+
+type Money int64
+
+func Sum[T Number](xs []T) T {
+	var total T
+	for _, x := range xs {
+		total += x
+	}
+	return total
+}
+
+// MaxBy uses the standard cmp.Ordered constraint for the key.
+func MaxBy[T any, K cmp.Ordered](xs []T, key func(T) K) (T, bool) {
+	var best T
+	if len(xs) == 0 {
+		return best, false
+	}
+	best = xs[0]
+	for _, x := range xs[1:] {
+		if key(x) &gt; key(best) {
+			best = x
+		}
+	}
+	return best, true
+}
+
+// Set is a generic type; comparable permits == and use as a map key.
+type Set[T comparable] struct{ m map[T]struct{} }
+
+func NewSet[T comparable](xs ...T) *Set[T] {
+	s := &amp;Set[T]{m: make(map[T]struct{}, len(xs))}
+	for _, x := range xs {
+		s.Add(x)
+	}
+	return s
+}
+
+func (s *Set[T]) Add(x T)          { s.m[x] = struct{}{} }
+func (s *Set[T]) Has(x T) bool     { _, ok := s.m[x]; return ok }
+func (s *Set[T]) All() iter.Seq[T] { return maps.Keys(s.m) }
+func (s *Set[T]) Len() int         { return len(s.m) }
+
+// Map is a generic method with its own type parameter (new in Go 1.27):
+// before 1.27 this had to be a top-level function MapSet[T, U](s, f).
+func (s *Set[T]) Map[U comparable](f func(T) U) *Set[U] {
+	out := NewSet[U]()
+	for x := range s.All() {
+		out.Add(f(x))
+	}
+	return out
+}
+
+// Filter returns a lazy iterator, composing with range-over-func.
+func Filter[T any](seq iter.Seq[T], keep func(T) bool) iter.Seq[T] {
+	return func(yield func(T) bool) {
+		for x := range seq {
+			if keep(x) &amp;&amp; !yield(x) {
+				return
+			}
+		}
+	}
+}
+
+type Order struct {
+	ID    string
+	Total Money
+}
+
+func main() {
+	fmt.Println("1. Sum[Money]:", Sum([]Money{1999, 2500, 501}), "| Sum[float64]:", Sum([]float64{0.5, 0.25}))
+
+	orders := []Order{{"a", 1999}, {"b", 7500}, {"c", 501}}
+	top, _ := MaxBy(orders, func(o Order) Money { return o.Total })
+	fmt.Println("2. MaxBy:", top)
+
+	tags := NewSet("go", "java", "python", "Go")
+	lower := tags.Map(strings.ToLower)
+	fmt.Println("3. Set.Map (generic method):", lower.Len(), "distinct, has go?", lower.Has("go"))
+
+	long := slices.Sorted(Filter(tags.All(), func(s string) bool { return len(s) &gt; 2 }))
+	fmt.Println("4. lazy Filter + slices.Sorted:", long)
+
+	fmt.Println("5. stdlib generics:", slices.Max([]int{3, 9, 4}), slices.Index([]string{"x", "y"}, "y"),
+		slices.Compact([]int{1, 1, 2, 2, 2, 3}))
+}</code></pre>
+<pre data-file="output"><code class="language-plaintext">1. Sum[Money]: 5000 | Sum[float64]: 0.75
+2. MaxBy: {b 7500}
+3. Set.Map (generic method): 3 distinct, has go? true
+4. lazy Filter + slices.Sorted: [java python]
+5. stdlib generics: 9 1 [1 2 3]</code></pre>
+  <p>Points to notice. The <code>Number</code> constraint uses <code>~int64</code> so that the domain type <code>Money</code> qualifies; without the tilde only <code>int64</code> itself would. <code>MaxBy</code> combines an unconstrained element type with an ordered key type, a shape Java expresses as <code>&lt;T, K extends Comparable&lt;? super K&gt;&gt;</code>, but here <code>Set[int]</code> holds real <code>int</code> values with no boxing. <code>Set.Map</code> is a <em>generic method</em>, legal since Go 1.27; before that you wrote a top-level function <code>MapSet[T, U](s, f)</code>. Generic methods still cannot be used to satisfy interface methods, since interface method sets have no type parameters. <code>Filter</code> returns an <code>iter.Seq[T]</code>, a lazy iterator that composes with <code>for range</code> and with <code>slices.Sorted</code>/<code>slices.Collect</code>, which is Go's answer to <code>java.util.stream</code> without a separate stream type.</p>
+
+  <h3>7.9 Errors end to end, compared with exceptions</h3>
+  <div class="code-tabs">
+<pre data-lang="Go" data-file="errs/main.go"><code class="language-go">// Command errs shows Go error handling end to end: sentinels, typed errors,
+// wrapping, errors.Is/As/AsType/Join, mapping to HTTP, and panic recovery.
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+)
+
+// Sentinel errors: comparable identities, part of the package API.
+var (
+	ErrNotFound     = errors.New("not found")
+	ErrInsufficient = errors.New("insufficient funds")
+)
+
+// Typed error: carries structured data the caller can extract.
+type ValidationError struct {
+	Field, Reason string
+}
+
+func (e *ValidationError) Error() string {
+	return fmt.Sprintf("validation failed on %s: %s", e.Field, e.Reason)
+}
+
+// Repository layer: translates driver errors into domain sentinels.
+func findAccount(id string) (int64, error) {
+	switch id {
+	case "acc-1":
+		return 500, nil
+	case "acc-db":
+		return 0, fmt.Errorf("query account %q: %w", id, sql.ErrConnDone)
+	default:
+		return 0, fmt.Errorf("account %q: %w", id, ErrNotFound)
+	}
+}
+
+// Service layer: adds context with %w, never discards the cause.
+func withdraw(ctx context.Context, id string, amount int64) error {
+	if amount &lt;= 0 {
+		return &amp;ValidationError{Field: "amount", Reason: "must be positive"}
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("withdraw: %w", err)
+	}
+	bal, err := findAccount(id)
+	if err != nil {
+		return fmt.Errorf("withdraw %d from %s: %w", amount, id, err)
+	}
+	if bal &lt; amount {
+		return fmt.Errorf("withdraw %d from %s (balance %d): %w", amount, id, bal, ErrInsufficient)
+	}
+	return nil
+}
+
+// validateAll reports every problem at once with errors.Join.
+func validateAll(email, name string) error {
+	var errs []error
+	if !strings.Contains(email, "@") {
+		errs = append(errs, &amp;ValidationError{"email", "missing @"})
+	}
+	if name == "" {
+		errs = append(errs, &amp;ValidationError{"name", "required"})
+	}
+	return errors.Join(errs...) // nil if errs is empty
+}
+
+// statusFor is the single place mapping domain errors to HTTP (the
+// @ControllerAdvice of this service).
+func statusFor(err error) int {
+	if err == nil {
+		return http.StatusOK
+	}
+	if ve, ok := errors.AsType[*ValidationError](err); ok {
+		_ = ve.Field // structured access to the typed error
+		return http.StatusBadRequest
+	}
+	switch {
+	case errors.Is(err, ErrNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, ErrInsufficient):
+		return http.StatusConflict
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return http.StatusGatewayTimeout
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
+// recoverMiddleware converts a panic into a 500 so one bad request cannot
+// crash the process (net/http also recovers, but logs noisily and drops the conn).
+func recoverMiddleware(log *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				if rec == http.ErrAbortHandler { // deliberate abort: re-panic
+					panic(rec)
+				}
+				log.Error("panic recovered", "path", r.URL.Path, "panic", rec)
+				http.Error(w, "internal error", http.StatusInternalServerError)
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func main() {
+	ctx := context.Background()
+	cases := []struct {
+		id  string
+		amt int64
+	}{{"acc-1", 100}, {"acc-1", 900}, {"acc-x", 10}, {"acc-db", 10}, {"acc-1", -5}}
+	for _, c := range cases {
+		err := withdraw(ctx, c.id, c.amt)
+		fmt.Printf("%-7s %4d -&gt; %d  %v\n", c.id, c.amt, statusFor(err), err)
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	err := withdraw(cancelled, "acc-1", 1)
+	fmt.Println("cancelled -&gt;", statusFor(err), err)
+
+	joined := validateAll("nobody", "")
+	var ve *ValidationError
+	fmt.Println("\njoined error:\n" + joined.Error())
+	fmt.Println("errors.As finds first:", errors.As(joined, &amp;ve), ve.Field)
+	fmt.Println("errors.Is through wrapping:", errors.Is(fmt.Errorf("outer: %w", io.EOF), io.EOF))
+	fmt.Println("== fails through wrapping:", fmt.Errorf("outer: %w", io.EOF) == io.EOF)
+
+	log := slog.New(slog.NewTextHandler(os.Stdout, &amp;slog.HandlerOptions{
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.TimeKey {
+				return slog.Attr{}
+			}
+			return a
+		},
+	}))
+	h := recoverMiddleware(log, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m map[string]int
+		m["boom"] = 1 // nil map write: runtime panic
+	}))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/orders", nil))
+	fmt.Println("after panic, status:", rec.Code)
+}</code></pre>
+<pre data-lang="Java" data-file="Exceptions.java"><code class="language-java">// Java 21: the exception-based version of errs/main.go's domain errors.
+import java.util.Map;
+
+public class Exceptions {
+    static class NotFoundException extends RuntimeException {
+        NotFoundException(String msg) { super(msg); }
+    }
+    static class InsufficientFundsException extends Exception { // checked
+        InsufficientFundsException(String msg) { super(msg); }
+    }
+
+    static final Map&lt;String, Long&gt; BALANCES = Map.of("acc-1", 500L);
+
+    static void withdraw(String id, long amount) throws InsufficientFundsException {
+        if (amount &lt;= 0) throw new IllegalArgumentException("amount must be positive");
+        Long bal = BALANCES.get(id);
+        if (bal == null) throw new NotFoundException("account " + id + " not found");
+        if (bal &lt; amount) throw new InsufficientFundsException(
+                "withdraw " + amount + " from " + id + " (balance " + bal + ")");
+    }
+
+    // The @ControllerAdvice equivalent: map exception types to HTTP status.
+    static int statusFor(Throwable t) {
+        return switch (t) {
+            case IllegalArgumentException e -&gt; 400;
+            case NotFoundException e -&gt; 404;
+            case InsufficientFundsException e -&gt; 409;
+            default -&gt; 500;
+        };
+    }
+
+    public static void main(String[] args) {
+        String[][] cases = {{"acc-1", "100"}, {"acc-1", "900"}, {"acc-x", "10"}, {"acc-1", "-5"}};
+        for (String[] c : cases) {
+            try {
+                withdraw(c[0], Long.parseLong(c[1]));
+                System.out.printf("%-6s %4s -&gt; 200%n", c[0], c[1]);
+            } catch (Exception e) {
+                System.out.printf("%-6s %4s -&gt; %d  %s%n", c[0], c[1], statusFor(e), e.getMessage());
+            }
+        }
+    }
+}</code></pre>
+  </div>
+<pre data-file="output (Go)"><code class="language-plaintext">acc-1    100 -&gt; 200  &lt;nil&gt;
+acc-1    900 -&gt; 409  withdraw 900 from acc-1 (balance 500): insufficient funds
+acc-x     10 -&gt; 404  withdraw 10 from acc-x: account "acc-x": not found
+acc-db    10 -&gt; 500  withdraw 10 from acc-db: query account "acc-db": sql: connection is already closed
+acc-1     -5 -&gt; 400  validation failed on amount: must be positive
+cancelled -&gt; 504 withdraw: context canceled
+
+joined error:
+validation failed on email: missing @
+validation failed on name: required
+errors.As finds first: true email
+errors.Is through wrapping: true
+== fails through wrapping: false
+level=ERROR msg="panic recovered" path=/orders panic="assignment to entry in nil map"
+after panic, status: 500</code></pre>
+<pre data-file="output (Java 21)"><code class="language-plaintext">acc-1   100 -&gt; 200
+acc-1   900 -&gt; 409  withdraw 900 from acc-1 (balance 500)
+acc-x    10 -&gt; 404  account acc-x not found
+acc-1    -5 -&gt; 400  amount must be positive</code></pre>
+  <p>The two programs implement the same domain rules. Several differences are worth stating precisely:</p>
+  <ul>
+    <li><strong>Context accumulates by layer.</strong> The Go message <code>withdraw 10 from acc-db: query account "acc-db": sql: connection is already closed</code> reads like a causal chain because each layer wrapped with <code>%w</code> and added its own parameters. In Java the equivalent information lives in the stack trace and in <code>getCause()</code> chains, which are richer for debugging code paths but are rarely as readable in a log line, and the business parameters are often missing unless each layer catches and rethrows.</li>
+    <li><strong>Classification is explicit and in one place.</strong> <code>statusFor</code> uses <code>errors.AsType</code> for typed errors and <code>errors.Is</code> for sentinels, including <code>context.Canceled</code> wrapped deep in the chain. Java's pattern-matching <code>switch</code> over exception types is the <code>@ControllerAdvice</code> equivalent; the Go version can also match <em>wrapped</em> causes, which the Java switch only does if you walk <code>getCause()</code> yourself.</li>
+    <li><strong>Infrastructure errors pass through unclassified.</strong> The <code>sql.ErrConnDone</code> case maps to 500, while the message still names the failing query. The repository layer could translate it into a domain error, but must not discard it: wrapping preserves <code>errors.Is(err, sql.ErrConnDone)</code> for retry logic.</li>
+    <li><strong>Checked versus unchecked.</strong> Java's checked <code>InsufficientFundsException</code> forces callers to acknowledge one failure mode at compile time; Go forces callers to acknowledge <em>that</em> a function can fail (the <code>error</code> result cannot be silently ignored without linters noticing) but not <em>which</em> errors, which are documented instead. Neither approach makes error handling correct; both make it visible.</li>
+    <li><strong>Panics are contained at the edge.</strong> The nil-map write in the handler would otherwise unwind to <code>net/http</code>'s own recovery, which logs and closes the connection; the middleware turns it into a clean 500 and a structured log line. It re-panics <code>http.ErrAbortHandler</code>, which handlers use deliberately to abort a response.</li>
+    <li><strong><code>errors.Join</code></strong> reports every validation failure at once, and <code>errors.As</code> finds the first matching node in the tree, the same shape as Bean Validation's set of <code>ConstraintViolation</code>s.</li>
+  </ul>
+</section>
+
+<section id="applications">
+  <h2>8. Applications: How Teams Apply This</h2>
+
+  <h3>8.1 Allocation budgets on hot paths</h3>
+  <p>High-throughput services (API gateways, ingestion pipelines, observability agents) treat allocations per request as a tracked metric. The workflow: a benchmark with <code>b.ReportAllocs()</code> for each hot function, <code>testing.AllocsPerRun</code> assertions for critical ones, <code>-gcflags=-m</code> to see why something escapes, and continuous heap and allocation profiles (<code>go tool pprof -sample_index=alloc_space</code>) in production to find the top allocators. Typical fixes: pre-size slices and maps, reuse buffers with <code>sync.Pool</code>, avoid <code>fmt.Sprintf</code> in hot loops (use <code>strconv</code>), pass small structs by value, avoid converting values to interfaces in logging calls on hot paths (structured loggers such as <code>slog</code> provide typed attribute constructors for this reason).</p>
+
+  <h3>8.2 Memory-dense in-process caches and indexes</h3>
+  <p>AI services increasingly hold embeddings, feature vectors and ANN indexes in memory. Storing a million 768-dimension embeddings as <code>[][]float32</code> creates a million pointers for the GC to scan; storing them in one flat <code>[]float32</code> of length 768 million with offset arithmetic creates one pointer-free allocation that the GC marks in constant time. The same idea drives cache libraries such as <code>bigcache</code> and <code>freecache</code>, which keep entries in large byte slices and maps of integers, so that a multi-gigabyte cache adds almost nothing to GC mark work. It is the Go counterpart of off-heap caches (Chronicle Map, Ehcache off-heap) in Java.</p>
+
+  <h3>8.3 Container memory management</h3>
+  <p>Teams set <code>GOMEMLIMIT</code> from the container limit (often through the Kubernetes downward API: <code>resources.limits.memory</code> into an environment variable, minus a margin) and keep <code>GOGC</code> at 100 or raise it moderately for services with small live heaps and high allocation rates. Before Go 1.19, the "memory ballast" hack (allocating a large never-touched byte slice to inflate the live heap and so the heap goal) served the same purpose; it is obsolete.</p>
+
+  <h3>8.4 Interface boundaries for testability</h3>
+  <p>Where a Spring application injects a <code>@Repository</code> interface and mocks it with Mockito, a Go service declares a narrow interface in the consuming package (<code>type accountStore interface { Get(ctx, id) (Account, error) }</code>), takes it as a constructor parameter, and passes a hand-written fake in tests. Because satisfaction is implicit, the real implementation in another package needs no change and no import of the consumer. Code generators (<code>mockgen</code>, <code>moq</code>) exist but small interfaces often make them unnecessary.</p>
+
+  <h3>8.5 Error taxonomies at service boundaries</h3>
+  <p>Production Go services define a small set of domain sentinels and typed errors per bounded context (not found, conflict, validation, permission, unavailable), translate infrastructure errors at repository boundaries, and map to HTTP or gRPC status codes (<code>codes.NotFound</code>, <code>codes.FailedPrecondition</code>) in one interceptor. gRPC's <code>status</code> package carries a code plus structured details across the wire; on the client, <code>status.FromError</code> recovers them. This mirrors Spring's <code>ResponseEntityExceptionHandler</code> and Problem Details (RFC 9457) mapping.</p>
+
+  <h3>8.6 Generic infrastructure code</h3>
+  <p>Generics see the most use in infrastructure: typed caches (<code>Cache[K, V]</code>), result and option helpers for concurrency (<code>errgroup</code>-style helpers returning typed results), typed event buses, retry helpers (<code>Retry[T](ctx, fn func() (T, error))</code>), pagination iterators returning <code>iter.Seq2[T, error]</code>, and database row mappers. Business logic rarely needs them.</p>
+</section>
+
+<section id="case-studies">
+  <h2>9. Case Studies</h2>
+
+  <h3>9.1 Discord: GC spikes in a large cache (2020)</h3>
+  <p><span class="tag fact">Verified</span> Discord's post <a href="https://discord.com/blog/why-discord-is-switching-from-go-to-rust">"Why Discord is switching from Go to Rust"</a> (February 2020) describes its Read States service, which held a very large in-memory LRU cache of small, pointer-rich entries. The service showed latency spikes roughly every two minutes, which the team traced to the Go runtime forcing a GC cycle at least every two minutes; each cycle had to scan the whole cache even though little of it had changed. Tuning did not remove the spikes, and they rewrote the service in Rust. The case illustrates §6.2 precisely: a non-generational collector must mark the entire live heap each cycle, so a huge, pointer-dense, long-lived structure is the worst case for Go's design. Today's mitigations would be a pointer-free layout (§8.2), <code>GOMEMLIMIT</code> (which arrived two years later), and the Green Tea collector, though the forced two-minute cycle still exists. The Go version they used was several years older than today's, so the absolute numbers do not transfer. <span class="tag version">Version-sensitive · checked Nov 2026</span></p>
+
+  <h3>9.2 Twitch: the memory ballast (2019)</h3>
+  <p><span class="tag fact">Verified</span> Twitch's engineering post <a href="https://blog.twitch.tv/en/2019/04/10/go-memory-ballast-how-i-learnt-to-stop-worrying-and-love-the-heap/">"Go memory ballast: How I learnt to stop worrying and love the heap"</a> describes an API front-end service with a small live heap and high allocation rate that was running GC many times per second. Allocating a large, never-touched byte slice (the "ballast") raised the live heap, hence the heap goal, cutting GC frequency and CPU dramatically and improving latency. Because the ballast was never written, it consumed virtual but not resident memory. The technique is exactly §6.2's lever (increase <code>L</code> without increasing scan work); <code>GOMEMLIMIT</code> plus a higher <code>GOGC</code> replaced it in Go 1.19 with a supported mechanism.</p>
+
+  <h3>9.3 Uber: semi-automated GC tuning (2021)</h3>
+  <p><span class="tag fact">Verified</span> Uber's post <a href="https://www.uber.com/blog/how-we-saved-70k-cores-across-30-mission-critical-services/">"How We Saved 70K Cores Across 30 Mission-Critical Services"</a> describes GOGCTuner, a library that adjusted <code>GOGC</code> dynamically based on the container's memory limit and the live heap, so that services with ample memory headroom collected far less often. Across 30 services this saved, by their account, about 70,000 cores. Again §6.2: GC CPU is inversely proportional to <code>GOGC</code>, and many services leave memory unused. <code>GOMEMLIMIT</code>, introduced a year later, provides most of this behaviour natively.</p>
+
+  <h3>9.4 The Go team: Swiss tables and Green Tea</h3>
+  <p><span class="tag fact">Verified</span> The Go blog's <a href="https://go.dev/blog/swisstable">"Faster Go maps with Swiss Tables"</a> (2025) explains the design adaptations in §4.8, notably splitting the map into bounded tables to keep insert latency predictable, and reports the benchmark results. <a href="https://go.dev/blog/greenteagc">"The Green Tea Garbage Collector"</a> (2025) explains span-based marking and the motivation: on modern hardware, the classic graph walk is dominated by memory stalls. Both posts are models of how runtime changes are evaluated, with benchmarks on real production workloads at Google in addition to microbenchmarks.</p>
+
+  <h3>9.5 Go 1.13 error wrapping: design through community experience</h3>
+  <p><span class="tag fact">Verified</span> Before Go 1.13, the community converged on <code>github.com/pkg/errors</code> (<code>errors.Wrap</code>, <code>errors.Cause</code>, with stack traces). The Go team's <a href="https://go.googlesource.com/proposal/+/master/design/29934-error-values.md">error values proposal</a> adopted wrapping and inspection (<code>Is</code>/<code>As</code>/<code>Unwrap</code>) into the standard library but deliberately left out automatic stack traces and formatting, explained in the <a href="https://go.dev/blog/go1.13-errors">Go 1.13 errors blog post</a>. The lesson: Go chose cheap, composable error values and pushed stack capture to the edges (panics, logging libraries, error-tracking SDKs) rather than every error creation, the opposite trade-off to Java's <code>Throwable</code>.</p>
+</section>
+
+<section id="tradeoffs-limits">
+  <h2>10. Advantages and Limitations</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Aspect</th><th>Go</th><th>JVM (HotSpot, G1/ZGC)</th></tr></thead>
+    <tbody>
+      <tr><td>Object layout</td><td>Inline values, no headers, contiguous slices of structs</td><td>Headers on every object, arrays of references (value classes in progress)</td></tr>
+      <tr><td>Stack allocation</td><td>Static escape analysis, visible with <code>-m</code>, deterministic</td><td>JIT scalar replacement, dynamic, invisible by default</td></tr>
+      <tr><td>Allocation speed</td><td>Per-P size-class caches; slower than bump pointer</td><td>TLAB bump pointer, extremely fast</td></tr>
+      <tr><td>GC algorithm</td><td>Concurrent mark-sweep, non-moving, non-generational</td><td>Generational, moving (G1 evacuation, ZGC concurrent relocation)</td></tr>
+      <tr><td>Pause times</td><td>Typically well under 1&nbsp;ms</td><td>G1: milliseconds to tens; ZGC: sub-millisecond</td></tr>
+      <tr><td>Short-lived garbage</td><td>Costs allocation plus sweep, and triggers full-heap marks</td><td>Nearly free in the young generation</td></tr>
+      <tr><td>Large pointer-rich heaps</td><td>Every cycle marks everything: costly</td><td>Old generation collected rarely: better</td></tr>
+      <tr><td>Fragmentation</td><td>Possible; size classes mitigate; no compaction</td><td>Compaction eliminates it</td></tr>
+      <tr><td>Tuning surface</td><td>Two knobs: <code>GOGC</code>, <code>GOMEMLIMIT</code></td><td>Dozens of flags, collector choice</td></tr>
+      <tr><td>Startup and footprint</td><td>Milliseconds, tens of MiB</td><td>Seconds of warm-up, hundreds of MiB (CDS, CRaC and native images help)</td></tr>
+      <tr><td>Interfaces</td><td>Implicit, structural, small</td><td>Nominal, explicit <code>implements</code></td></tr>
+      <tr><td>Generics</td><td>Value types without boxing, runtime type info, simpler type system (no variance, no wildcards)</td><td>Erasure, boxing, rich bounded wildcards</td></tr>
+      <tr><td>Errors</td><td>Explicit values, cheap, no stack traces by default, verbose</td><td>Exceptions with stack traces, concise happy path, expensive to throw, checked exceptions controversial</td></tr>
+    </tbody>
+  </table></div>
+  <p>The honest summary: Go's memory model wins on footprint, startup, predictability and simplicity of tuning, and on any workload whose live heap is moderate or pointer-light; the JVM wins on allocation throughput of short-lived objects and on very large, pointer-rich, long-lived heaps. Go's error handling wins on explicitness and runtime cost, and loses on verbosity and the lack of compile-time enforcement of handling. <span class="tag opinion">Opinion</span></p>
+</section>
+
+<section id="tradeoffs">
+  <h2>11. Engineering Trade-offs</h2>
+
+  <h3>11.1 Value or pointer?</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Use a value (<code>T</code>) when</th><th>Use a pointer (<code>*T</code>) when</th></tr></thead>
+    <tbody>
+      <tr><td>The struct is small (a few words) and conceptually immutable (<code>time.Time</code>, a <code>Point</code>, a money amount)</td><td>The method must mutate the receiver</td></tr>
+      <tr><td>You want copies to be independent</td><td>The struct contains a <code>sync.Mutex</code> or other no-copy field</td></tr>
+      <tr><td>You want to avoid heap allocation and GC scanning</td><td>The struct is large (hundreds of bytes) and copied often</td></tr>
+      <tr><td>Map values and slice elements you rebuild rather than mutate</td><td>Identity matters (a connection, a session)</td></tr>
+    </tbody>
+  </table></div>
+  <p>Keep receivers consistent per type: if any method needs a pointer receiver, give all of them pointer receivers, so the method sets are predictable. <span class="tag opinion">Opinion</span></p>
+
+  <h3>11.2 Interface, generic, or concrete?</h3>
+  <figure class="diagram">
+<pre class="mermaid">
+flowchart TD
+  Q["Need to abstract over types?"] --&gt; A{"Does behaviour differ per type?"}
+  A -- "yes, different implementations" --&gt; I["Interface (small, defined by the consumer)"]
+  A -- "no, same code for every type" --&gt; B{"Container or algorithm over element types?"}
+  B -- yes --&gt; G["Generics with the narrowest constraint"]
+  B -- no --&gt; C["Concrete type, no abstraction yet"]
+  I --&gt; P{"Hot path and only one implementation in practice?"}
+  P -- yes --&gt; C2["Consider concrete type or PGO devirtualisation"]
+</pre>
+  <figcaption>Figure 11.1 — Choosing between interfaces, generics and concrete types.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> interfaces are for behaviour that varies (storage backends, notifiers, clocks in tests); generics are for code identical across types (collections, <code>Map</code>/<code>Filter</code>, typed caches, numeric algorithms). The Go team's own rule from "When To Use Generics": if you find yourself writing the exact same code several times with different types, use type parameters; if you are calling methods, an interface parameter is usually simpler. And "don't design with interfaces, discover them": start concrete and extract an interface when a second implementation or a test needs it.</p>
+
+  <h3>11.3 Error design choices</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Technique</th><th>Use when</th><th>Cost</th></tr></thead>
+    <tbody>
+      <tr><td>Opaque <code>fmt.Errorf</code> (no <code>%w</code>)</td><td>Callers only need "it failed"; you want freedom to change the cause</td><td>Callers cannot inspect the cause</td></tr>
+      <tr><td>Wrapping with <code>%w</code></td><td>Default for propagating errors upwards</td><td>The wrapped error becomes part of your API contract</td></tr>
+      <tr><td>Sentinel (<code>var ErrX = errors.New</code>)</td><td>A stable condition callers branch on (not found, closed, EOF)</td><td>Exported forever; carries no data</td></tr>
+      <tr><td>Typed error (<code>*ValidationError</code>)</td><td>Callers need structured details (field, code, retry-after)</td><td>Exported type; typed-nil care needed</td></tr>
+      <tr><td>Typed error with <code>Is</code> method</td><td>Both: stable identity plus details (Exercise 3)</td><td>A little more code</td></tr>
+      <tr><td><code>errors.Join</code></td><td>Several independent failures (validation, closing many resources)</td><td>Multi-line messages in logs</td></tr>
+      <tr><td><code>panic</code></td><td>Programmer error, impossible state, failed startup invariant</td><td>Crashes unless recovered; slow</td></tr>
+    </tbody>
+  </table></div>
+  <p>Wrapping is a design decision, not a reflex: wrapping <code>sql.ErrNoRows</code> with <code>%w</code> in a repository exposes the database to every caller; translating it into <code>ErrNotFound</code> and wrapping <em>that</em> keeps the abstraction. The Go blog's guidance is to wrap when you are willing to commit to callers depending on the underlying error.</p>
+
+  <h3>11.4 Tuning GC: GOGC, GOMEMLIMIT or code?</h3>
+  <p>Order of preference: first set <code>GOMEMLIMIT</code> in containers (safety); then reduce allocation in the top allocation sites from profiles (benefits CPU, GC and latency at once); then raise <code>GOGC</code> if memory is plentiful and GC CPU is still significant; restructure pointer-dense long-lived data last, because it is the most invasive. <span class="tag opinion">Opinion</span></p>
+</section>
+
+<section id="mistakes">
+  <h2>12. Common Mistakes and Production Failures</h2>
+  <ol>
+    <li><strong>Returning a typed nil as <code>error</code>.</strong> The caller sees a non-nil error. Return literal <code>nil</code>; never declare <code>var err *MyErr</code> for a result of type <code>error</code>.</li>
+    <li><strong>Comparing wrapped errors with <code>==</code>.</strong> <code>err == io.EOF</code> fails once anyone wraps; use <code>errors.Is</code>. (Readers in the standard library still return bare <code>io.EOF</code> by contract, which is why the old idiom survives.)</li>
+    <li><strong>Logging and returning.</strong> Every layer logs the same failure; logs fill with duplicates lacking context. Either handle (and log) or wrap and return.</li>
+    <li><strong>Discarding errors.</strong> <code>json.Unmarshal(b, &amp;v)</code> without checking, or <code>defer f.Close()</code> on a written file whose close error (the actual write failure on some filesystems) is lost. Use <code>errcheck</code> or the equivalent linter; check close errors for writers.</li>
+    <li><strong>Panicking in libraries for expected failures.</strong> Turns bad input into a crashed process. Return errors; keep <code>Must</code> helpers for package-initialisation constants.</li>
+    <li><strong>Recovering everything.</strong> A blanket <code>recover</code> in every function hides bugs and leaves state half-updated. Recover at request or goroutine boundaries only, and report.</li>
+    <li><strong>Appending to a slice you do not own.</strong> Silently overwrites the caller's data (§7.2). Clone, or use a three-index slice when handing out sub-slices.</li>
+    <li><strong>Retaining large buffers through small slices or substrings.</strong> Memory grows with no visible leak (Exercise 2).</li>
+    <li><strong>Expecting maps to shrink.</strong> A map that once held a million entries keeps its tables. Rebuild periodically or bound it.</li>
+    <li><strong>Concurrent map access.</strong> A fatal, unrecoverable error under load. Guard with a mutex or use <code>sync.Map</code> where its access pattern fits.</li>
+    <li><strong>Huge interfaces mirroring a struct.</strong> A 20-method <code>UserService</code> interface declared next to its only implementation, Java-style, adds indirection and makes fakes painful. Declare small interfaces where they are consumed.</li>
+    <li><strong>Over-generalising with generics.</strong> Generic repositories, generic services and constraint gymnastics make code harder to read with no gain; dictionary dispatch can make it slower than a concrete version.</li>
+    <li><strong>No <code>GOMEMLIMIT</code> in containers.</strong> With <code>GOGC=100</code>, a service whose live heap is 60% of the container limit will be OOM-killed at its next heap-goal target of 120%.</li>
+    <li><strong>Using <code>sync.Pool</code> for things that are not buffers.</strong> Pools are emptied by GC, so they are useless for connection pooling and dangerous for objects that hold state between uses unless reset.</li>
+    <li><strong>Micro-optimising without profiles.</strong> Converting everything to pointers "to avoid copies" usually increases heap allocation and GC work; measure with benchmarks and pprof.</li>
+  </ol>
+</section>
+
+<section id="production">
+  <h2>13. Production Engineering</h2>
+
+  <h3>13.1 Memory configuration</h3>
+  <ul>
+    <li>Set <code>GOMEMLIMIT</code> to roughly 80–90% of the container memory limit; keep <code>GOGC</code> at 100 unless measurements justify a change; never use <code>GOGC=off</code> without a limit.</li>
+    <li>Remember what <code>GOMEMLIMIT</code> does not cover: cgo allocations (for example, ML inference libraries called via cgo), memory-mapped files, and memory the kernel attributes to the page cache.</li>
+    <li>Use <code>GODEBUG=madvdontneed=1</code> only if your RSS-based monitoring is confused by lazily released pages (Linux default behaviour has changed across versions; check current documentation). <span class="tag version">Version-sensitive · checked Nov 2026</span></li>
+  </ul>
+
+  <h3>13.2 Observability</h3>
+  <ul>
+    <li><strong>Metrics</strong> from <code>runtime/metrics</code>: <code>/gc/heap/live:bytes</code>, <code>/gc/heap/goal:bytes</code>, <code>/gc/cycles/total:gc-cycles</code>, <code>/cpu/classes/gc/total:cpu-seconds</code> (GC CPU share), <code>/sched/pauses/total/gc:seconds</code> (pause histogram), <code>/memory/classes/total:bytes</code>. Alert on GC CPU fraction above 10–20% and on live heap growth.</li>
+    <li><strong>Profiles</strong>: <code>heap</code> (<code>inuse_space</code> for what is live, <code>alloc_space</code> for who allocates), CPU profiles showing <code>runtime.mallocgc</code> and <code>gcBgMarkWorker</code> share. Compare profiles over time with <code>pprof -diff_base</code> to find growth.</li>
+    <li><strong>Traces</strong>: <code>go tool trace</code> shows each GC cycle, assists slowing goroutines, and STW pauses on the timeline.</li>
+    <li><strong>Errors</strong>: log once at the edge with the full wrapped message, a stable error code or kind, and the request's trace ID; export counts by kind. Attach stack traces only for unexpected errors (an error-tracking SDK or <code>slog</code> handler can capture them at the edge).</li>
+  </ul>
+
+  <h3>13.3 Performance workflow</h3>
+  <ul>
+    <li>Benchmark hot functions with <code>b.Loop()</code> (Go 1.24+) and <code>b.ReportAllocs()</code>; compare with <code>benchstat</code> over multiple runs.</li>
+    <li>Pin allocation-free functions with <code>testing.AllocsPerRun</code> tests.</li>
+    <li>Ship a <code>default.pgo</code> CPU profile in the main package for a typical 2–14% CPU improvement from PGO, per the Go documentation, mostly from inlining and devirtualisation. <span class="tag version">Version-sensitive · checked Nov 2026</span></li>
+  </ul>
+
+  <h3>13.4 Security and robustness</h3>
+  <ul>
+    <li>Bound memory from untrusted input: <code>http.MaxBytesReader</code>, limits on JSON array sizes, map sizes and decompression ratios. A small request that triggers a huge allocation is a denial-of-service vector, and the GC cannot save you from live data.</li>
+    <li>Never expose raw wrapped error messages to clients: they can leak SQL, file paths and internal hostnames. Map to a public message and code at the edge; log the detail internally.</li>
+    <li>Avoid <code>unsafe</code> tricks for string/byte conversion unless you have measured the need and can guarantee immutability; violations corrupt memory silently.</li>
+    <li>Treat panics in request handling as bugs: alert on recovered-panic counts.</li>
+  </ul>
+</section>
+
+<section id="exercises">
+  <h2>14. Exercises</h2>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 1 · Warm-up</p>
+    <p>Without running the compiler, predict for each function in <code>escape/escape.go</code> (§7.1) whether its key value is allocated on the stack or the heap, and why. Then predict what changes if <code>Sum</code> stored its argument in a package-level variable, and if <code>FixedBuffer</code> returned <code>buf</code> instead of <code>len(buf)</code>. Verify with <code>go build -gcflags=-m</code>.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>The compiler output in §7.1 is the answer key for the original functions: <code>ByValue</code> stack (value copied out); <code>ByPointer</code> heap (address returned); <code>LocalPointer</code> stack (address never leaves); <code>Sum</code>'s parameter does not escape; <code>FixedBuffer</code> stack (constant size, not returned); <code>DynamicBuffer</code> does not escape, uses a small stack buffer for small <code>n</code> and the heap otherwise; <code>Counter</code>'s <code>n</code> and closure go to the heap; <code>Log</code>'s <code>p</code> escapes through the <code>...any</code> parameter.</p>
+      <p>If <code>Sum</code> did <code>last = p</code> with <code>var last *Point</code> at package level, the compiler would report <code>leaking param: p</code>, and every caller passing <code>&amp;x</code> would see <code>moved to heap: x</code>: escape facts propagate to call sites. If <code>FixedBuffer</code> returned <code>buf</code>, the output would change to <code>make([]byte, 64) escapes to heap</code>, because the slice's backing array must outlive the frame. These two changes are the most common way innocuous refactors add allocations to hot paths, which is why pinning allocation counts in tests is valuable.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 2 · Intermediate</p>
+    <p>A log-processing service reads files of about 1&nbsp;MiB each and keeps each file's first line (a short header) in memory for an index. Its memory grows by about 1&nbsp;MiB per file even though headers are tiny. Reproduce the problem, explain it, fix it, and prove the fix with heap measurements.</p>
+    <details class="solution"><summary>Solution</summary><div>
+<pre data-file="retain/main.go"><code class="language-go">// Command retain: keeping small subslices of large buffers pins the buffers.
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"runtime"
+)
+
+// loadFile simulates reading a 1 MiB file whose first line is a short header.
+func loadFile(i int) []byte {
+	buf := make([]byte, 1&lt;&lt;20)
+	copy(buf, fmt.Sprintf("file-%03d-header\nrest of file...", i))
+	return buf
+}
+
+func headerLeaky(buf []byte) []byte {
+	line, _, _ := bytes.Cut(buf, []byte("\n"))
+	return line // shares buf's 1 MiB backing array
+}
+
+func headerFixed(buf []byte) []byte {
+	line, _, _ := bytes.Cut(buf, []byte("\n"))
+	return bytes.Clone(line) // 15-byte copy; buf can be collected
+}
+
+func liveMiB() uint64 {
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&amp;m)
+	return m.HeapAlloc &gt;&gt; 20
+}
+
+func run(name string, header func([]byte) []byte) {
+	headers := make([][]byte, 0, 100)
+	for i := range 100 {
+		headers = append(headers, header(loadFile(i)))
+	}
+	fmt.Printf("%-6s live heap with 100 headers kept: %3d MiB (first: %s)\n", name, liveMiB(), headers[0])
+	runtime.KeepAlive(headers)
+}
+
+func main() {
+	run("leaky", headerLeaky)
+	run("fixed", headerFixed)
+}</code></pre>
+<pre data-file="output"><code class="language-plaintext">leaky  live heap with 100 headers kept: 100 MiB (first: file-000-header)
+fixed  live heap with 100 headers kept:   0 MiB (first: file-000-header)</code></pre>
+      <p><code>bytes.Cut</code> returns sub-slices of its input, so each 15-byte header's slice header points into a 1&nbsp;MiB backing array, and the GC, which tracks reachability per allocation, not per byte, must keep each entire array alive. <code>bytes.Clone</code> copies the header into a right-sized allocation and lets the buffer die: live heap drops from 100&nbsp;MiB to under 1&nbsp;MiB. The same applies to <code>strings.Split</code>/<code>strings.Cut</code> on large strings (use <code>strings.Clone</code>) and to regular-expression submatches. In a heap profile this shows up as all memory attributed to the line that allocated the big buffer (<code>loadFile</code>), not to the code that retained it; the clue is that <code>inuse_space</code> stays high long after the buffers should be dead. Java had the same bug with <code>String.substring</code> before JDK 7u6, which then changed <code>substring</code> to copy.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 3 · Intermediate</p>
+    <p>Design the errors for a payment package. Callers must be able to: (a) branch on "the card was declined" without caring about details; (b) read the issuer's decline code and whether a retry may succeed; (c) distinguish a decline from a network failure to the gateway, which should be retried differently. Messages must include the order ID. Write the package and tests using <code>errors.Is</code>, <code>errors.As</code> and <code>errors.AsType</code>.</p>
+    <details class="solution"><summary>Solution</summary><div>
+<pre data-file="payment/payment.go"><code class="language-go">// Package payment shows an error design that exposes both a stable sentinel
+// for control flow and a typed error for details.
+package payment
+
+import (
+	"errors"
+	"fmt"
+)
+
+// ErrDeclined is the stable identity callers branch on.
+var ErrDeclined = errors.New("payment declined")
+
+// DeclineError carries the issuer's details. It reports itself as ErrDeclined
+// through an Is method, so callers can use either errors.Is or errors.As.
+type DeclineError struct {
+	Code      string // issuer code, e.g. "51" insufficient funds
+	Retryable bool
+}
+
+func (e *DeclineError) Error() string {
+	return fmt.Sprintf("payment declined (issuer code %s)", e.Code)
+}
+
+func (e *DeclineError) Is(target error) bool { return target == ErrDeclined }
+
+// Gateway is the dependency; Charge wraps its errors with operation context.
+type Gateway interface {
+	Authorize(cardToken string, cents int64) error
+}
+
+func Charge(g Gateway, orderID, token string, cents int64) error {
+	if cents &lt;= 0 {
+		return fmt.Errorf("charge order %s: invalid amount %d", orderID, cents)
+	}
+	if err := g.Authorize(token, cents); err != nil {
+		return fmt.Errorf("charge order %s: %w", orderID, err)
+	}
+	return nil
+}</code></pre>
+<pre data-file="payment/payment_test.go"><code class="language-go">package payment
+
+import (
+	"errors"
+	"net"
+	"testing"
+)
+
+type fakeGateway struct{ err error }
+
+func (f fakeGateway) Authorize(string, int64) error { return f.err }
+
+func TestChargeDeclined(t *testing.T) {
+	err := Charge(fakeGateway{&amp;DeclineError{Code: "51", Retryable: false}}, "o-1", "tok", 1000)
+	if !errors.Is(err, ErrDeclined) {
+		t.Fatalf("expected ErrDeclined in chain, got %v", err)
+	}
+	de, ok := errors.AsType[*DeclineError](err)
+	if !ok || de.Code != "51" || de.Retryable {
+		t.Fatalf("expected *DeclineError code 51, got %#v", de)
+	}
+	if got, want := err.Error(), "charge order o-1: payment declined (issuer code 51)"; got != want {
+		t.Fatalf("message %q, want %q", got, want)
+	}
+}
+
+func TestChargeNetworkErrorIsNotDecline(t *testing.T) {
+	netErr := &amp;net.OpError{Op: "dial", Err: errors.New("connection refused")}
+	err := Charge(fakeGateway{netErr}, "o-2", "tok", 1000)
+	if errors.Is(err, ErrDeclined) {
+		t.Fatal("network failure must not look like a decline")
+	}
+	var oe *net.OpError
+	if !errors.As(err, &amp;oe) || oe.Op != "dial" {
+		t.Fatalf("expected *net.OpError in chain, got %v", err)
+	}
+}</code></pre>
+      <p><code>go test -race ./payment</code> passes. The design combines both styles: <code>ErrDeclined</code> is a stable sentinel for (a); <code>*DeclineError</code> carries details for (b); its <code>Is</code> method makes <code>errors.Is(err, ErrDeclined)</code> true for every decline, so callers who only care about the category never need the type. <code>Charge</code> wraps whatever the gateway returns with the order ID using <code>%w</code>, so (c) works: a <code>*net.OpError</code> remains discoverable with <code>errors.As</code>, and is never mistaken for a decline. In Java you would model this as <code>CardDeclinedException extends PaymentException</code> with fields, caught by type; the Go version achieves the same classification without a hierarchy, and can match causes several wrapping layers deep.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 4 · Advanced</p>
+    <p>Implement a generic, goroutine-safe LRU cache <code>Cache[K comparable, V any]</code> with O(1) <code>Get</code> and <code>Put</code>, without using <code>container/list</code> (which predates generics and stores <code>any</code>, forcing type assertions and boxing). Test eviction order and concurrent use under <code>-race</code>. Then discuss the GC implications of your design for a cache of ten million entries.</p>
+    <details class="solution"><summary>Solution</summary><div>
+<pre data-file="lru/lru.go"><code class="language-go">// Package lru is a generic, goroutine-safe LRU cache built on a generic
+// intrusive doubly linked list (container/list predates generics and uses any).
+package lru
+
+import "sync"
+
+type entry[K comparable, V any] struct {
+	key        K
+	val        V
+	prev, next *entry[K, V]
+}
+
+type Cache[K comparable, V any] struct {
+	mu    sync.Mutex
+	cap   int
+	items map[K]*entry[K, V]
+	head  entry[K, V] // sentinel: head.next is most recent, head.prev least recent
+}
+
+func New[K comparable, V any](capacity int) *Cache[K, V] {
+	c := &amp;Cache[K, V]{cap: capacity, items: make(map[K]*entry[K, V], capacity)}
+	c.head.next, c.head.prev = &amp;c.head, &amp;c.head
+	return c
+}
+
+func (c *Cache[K, V]) unlink(e *entry[K, V]) {
+	e.prev.next, e.next.prev = e.next, e.prev
+}
+
+func (c *Cache[K, V]) pushFront(e *entry[K, V]) {
+	e.prev, e.next = &amp;c.head, c.head.next
+	c.head.next.prev = e
+	c.head.next = e
+}
+
+func (c *Cache[K, V]) Get(k K) (V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.items[k]
+	if !ok {
+		var zero V
+		return zero, false
+	}
+	c.unlink(e)
+	c.pushFront(e)
+	return e.val, true
+}
+
+func (c *Cache[K, V]) Put(k K, v V) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.items[k]; ok {
+		e.val = v
+		c.unlink(e)
+		c.pushFront(e)
+		return
+	}
+	if len(c.items) == c.cap {
+		lru := c.head.prev
+		c.unlink(lru)
+		delete(c.items, lru.key)
+	}
+	e := &amp;entry[K, V]{key: k, val: v}
+	c.items[k] = e
+	c.pushFront(e)
+}
+
+func (c *Cache[K, V]) Len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.items)
+}</code></pre>
+<pre data-file="lru/lru_test.go"><code class="language-go">package lru
+
+import (
+	"fmt"
+	"sync"
+	"testing"
+)
+
+func TestEviction(t *testing.T) {
+	c := New[string, int](2)
+	c.Put("a", 1)
+	c.Put("b", 2)
+	c.Get("a")    // a becomes most recent
+	c.Put("c", 3) // evicts b
+	if _, ok := c.Get("b"); ok {
+		t.Fatal("b should have been evicted")
+	}
+	if v, ok := c.Get("a"); !ok || v != 1 {
+		t.Fatal("a should be present")
+	}
+	if c.Len() != 2 {
+		t.Fatalf("len = %d", c.Len())
+	}
+}
+
+func TestConcurrent(t *testing.T) {
+	c := New[int, string](64)
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			for i := range 1000 {
+				k := (g*31 + i) % 128
+				if _, ok := c.Get(k); !ok {
+					c.Put(k, fmt.Sprint(k))
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if c.Len() &gt; 64 {
+		t.Fatalf("len %d exceeds capacity", c.Len())
+	}
+}</code></pre>
+      <p><code>go test -race ./lru</code> passes. The cache is a map from key to an entry in an intrusive doubly linked list with a sentinel node, so <code>Get</code> moves an entry to the front and <code>Put</code> evicts from the back in O(1), exactly like <code>LinkedHashMap</code> with <code>accessOrder=true</code> and <code>removeEldestEntry</code>. One mutex guards both structures; <code>Get</code> needs the write lock because it reorders the list, so an <code>RWMutex</code> would not help.</p>
+      <p>GC implications at ten million entries: each entry is a separate heap object with three pointers (<code>prev</code>, <code>next</code>, plus whatever <code>K</code> and <code>V</code> contain), and the map holds another pointer per entry. Every GC cycle must trace all of them, which is the Discord scenario (§9.1). Mitigations, in increasing order of effort: set <code>GOMEMLIMIT</code> and a higher <code>GOGC</code> so cycles are rare; store entries in a single <code>[]entry</code> slice and replace pointers with <code>int32</code> indices (the slice becomes one allocation; if <code>K</code> and <code>V</code> are pointer-free, it is never scanned); or move values into a byte arena with a <code>map[uint64]uint32</code> index, as <code>bigcache</code> does. Sharding the cache into N independently locked caches by key hash reduces lock contention, a separate concern.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 5 · Advanced</p>
+    <p>A service runs in a pod with a 1&nbsp;GiB memory limit and no <code>GOMEMLIMIT</code>. Its steady-state live heap is 300&nbsp;MiB, its allocation rate 400&nbsp;MiB/s, and it spends 25% of its CPU in GC. During a daily batch import the live heap briefly rises to 550&nbsp;MiB and the pod is OOM-killed. (a) Explain both symptoms with the formulas in §6. (b) Propose settings, and estimate the GC cycle rate before and after. (c) What code-level changes would you investigate?</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>(a) With <code>GOGC=100</code> and \( L = 300 \) MiB, the heap goal is about 600&nbsp;MiB plus roots; cycles occur every \( 300 / 400 = 0.75 \) s, about 1.3 per second, each marking 300&nbsp;MiB: hence the GC CPU. During the import, \( L = 550 \) MiB gives a goal of about 1,100&nbsp;MiB, above the 1,024&nbsp;MiB container limit; the heap grows toward the goal and the kernel kills the pod. The runtime never tried to stay under the limit because it did not know it.</p>
+      <p>(b) Set <code>GOMEMLIMIT=900MiB</code> (about 88% of the limit, leaving room for stacks, runtime structures and non-heap memory). The import now triggers more frequent cycles as the heap approaches 900&nbsp;MiB instead of an OOM; if the live heap ever exceeds the limit, the CPU limiter caps GC at about 50% and the process degrades instead of dying instantly (and you need more memory, not tuning). With the limit as a safety net, you can raise <code>GOGC</code> to cut steady-state GC CPU: at <code>GOGC=200</code> the steady-state goal is about 900&nbsp;MiB (300 + 600) and cycles fall to about \( 400 / 600 \approx 0.67 \) per second, roughly halving GC CPU to about 12%; during the import the limit takes over. Verify with the <code>/gc/cycles/total</code> and <code>/cpu/classes/gc</code> metrics, as in §7.5.</p>
+      <p>(c) Profile <code>alloc_space</code> to find the top allocators: per-request <code>[]byte</code> to <code>string</code> conversions, <code>fmt.Sprintf</code> in logging, unsized slices and maps, JSON decoding into <code>map[string]any</code>, and values boxed into interfaces. Halving the allocation rate halves GC CPU at any setting. Check whether the 300&nbsp;MiB live heap is pointer-dense (maps of pointers, many small structs); flattening it reduces the cost of each cycle. Finally, check whether the import could stream instead of loading everything at once.</p>
+    </div></details>
+  </div>
+</section>
+
+<section id="interview">
+  <h2>15. Interview Questions</h2>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> How does Go decide whether a variable lives on the stack or the heap? How does that differ from Java?</summary><div>
+    <p>The Go compiler performs static escape analysis after inlining: it builds a graph of how addresses flow between variables and allocation sites and checks whether any address can outlive the function's frame, through returns, stores into heap objects or globals, escaping closures, channel sends, or interface conversions that leak. Values that provably do not escape and have bounded size go on the goroutine stack, which costs nothing to allocate or free; everything else is heap-allocated with <code>mallocgc</code>. You can inspect the decisions with <code>-gcflags=-m</code>. <code>new</code> and <code>&amp;T{}</code> do not imply heap. In Java every object is semantically a heap object; HotSpot's C2 performs escape analysis at JIT time and may scalar-replace non-escaping allocations, but this is dynamic, depends on inlining and warm-up, and is not visible in normal operation. Practically, Go programs also allocate far fewer objects to begin with because structs, arrays and slice elements are inline values rather than references.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> Describe Go's garbage collector and contrast it with G1 and ZGC.</summary><div>
+    <p>Go uses a concurrent, tri-colour, mark-sweep collector that is non-moving and non-generational. A cycle has a short stop-the-world sweep termination, concurrent marking (25% of Ps as background workers plus allocation-proportional assists) protected by a hybrid Yuasa/Dijkstra write barrier, a short stop-the-world mark termination, and lazy concurrent sweeping. The pacer starts cycles so that marking finishes as the heap reaches a goal derived from the last live heap and <code>GOGC</code>, capped by <code>GOMEMLIMIT</code>. Since Go 1.26, the Green Tea algorithm marks small objects span by span for better memory locality. G1 is generational and region-based, evacuating live objects (copying, compacting) with mostly short pauses for young collections; ZGC is concurrent and moving, using coloured pointers and load barriers to relocate objects while the application runs, now generational. Consequences: Go has no compaction and no cheap young-generation collections, so each cycle marks the whole live heap and short-lived garbage costs more than on the JVM; in exchange the design is simple, pauses are tiny, interior pointers and cgo are easy, and there are only two tuning knobs. Go compensates by allocating fewer objects thanks to value semantics and escape analysis.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> What is the difference between GOGC and GOMEMLIMIT, and how do you set them in Kubernetes?</summary><div>
+    <p><code>GOGC</code> is proportional: it lets the heap grow by GOGC percent of the live heap (plus roots) before the next cycle, trading memory for GC CPU. <code>GOMEMLIMIT</code> is absolute: a soft cap on total Go runtime memory; as usage approaches it, the collector runs more often regardless of <code>GOGC</code>. The effective goal is the minimum of both. A GC CPU limiter (about 50%) prevents a death spiral when the live heap itself is near the limit. In Kubernetes: set <code>GOMEMLIMIT</code> to about 80–90% of the container memory limit (via the downward API or a fixed value in the manifest), leaving headroom for non-heap memory and cgo; keep <code>GOGC=100</code> by default; raise <code>GOGC</code> when GC CPU is high and memory is plentiful; use <code>GOGC=off</code> plus a limit only for batch jobs. Before Go 1.19, teams used a memory ballast or Uber's GOGCTuner for the same effect.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> Explain the nil-interface pitfall and how to avoid it.</summary><div>
+    <p>An interface value is a pair (type, data). It equals <code>nil</code> only if both are nil. Assigning a nil pointer of a concrete type, such as a nil <code>*MyError</code>, to an interface sets the type word, so the interface is non-nil even though its data is nil. The classic manifestation is a function declared to return <code>error</code> that returns a variable of type <code>*MyError</code> which happens to be nil: callers see <code>err != nil</code>. Avoid it by returning the literal <code>nil</code> on success paths, never declaring local error variables with concrete pointer types when they flow into an <code>error</code> result, and having constructors return <code>error</code> rather than concrete error pointers. Linters (staticcheck, nilness) catch some cases. In Java a null reference is null regardless of the declared type, so there is no analogue.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> How are Go generics implemented, and what does that imply for performance compared to Java generics?</summary><div>
+    <p>Go uses GC-shape stenciling with dictionaries: the compiler generates one instantiation per GC shape (types with the same underlying layout and pointer map share code; all pointer types share one shape) and passes a hidden dictionary containing type descriptors and method tables. Operations whose behaviour depends only on layout (copying, arithmetic for a known shape, slice indexing) run at full speed; method calls on type parameters go through the dictionary, an indirect call, so they perform like interface calls and are harder to inline. Java uses erasure: one copy of the code working on <code>Object</code> references, which forces boxing of primitives and loses type information at run time; the JIT recovers performance through inlining and escape analysis. Go generics over value types avoid boxing entirely (<code>Set[int]</code> stores ints), and type arguments are available at run time. Go's type system is deliberately simpler: no variance annotations or wildcards, and only since 1.27 methods with their own type parameters.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> Design the error-handling strategy for a Go microservice that exposes HTTP and gRPC and calls a database and two downstream services.</summary><div>
+    <p>Define a small domain error vocabulary in a shared internal package: sentinels such as <code>ErrNotFound</code>, <code>ErrConflict</code>, <code>ErrPermission</code>, <code>ErrUnavailable</code>, and typed errors for cases with data (<code>*ValidationError{Field, Reason}</code>, <code>*RateLimitedError{RetryAfter}</code>), with <code>Is</code> methods linking typed errors to their categories. Repositories translate driver errors (<code>sql.ErrNoRows</code> to <code>ErrNotFound</code>, unique-violation codes to <code>ErrConflict</code>) and wrap them with <code>%w</code> plus parameters; downstream clients translate gRPC status codes and HTTP statuses into the same vocabulary and preserve <code>context.DeadlineExceeded</code>. Services add context with <code>fmt.Errorf("op %s: %w", id, err)</code> and never log-and-return. At the edge, one HTTP middleware and one gRPC interceptor map the vocabulary to status codes (404, 409, 403, 503, 400 with field details; <code>codes.NotFound</code> and so on), log once with the full chain, error kind and trace ID, return a safe public message, and recover panics into 500/<code>codes.Internal</code> while incrementing a panic counter. Retry policies inspect errors with <code>errors.Is</code> (retry unavailable and deadline-exceeded on idempotent calls, never validation). Tests assert categories with <code>errors.Is</code>/<code>AsType</code>, not message strings.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Coding</span> Write a function that closes several resources and returns all failures, not just the first.</summary><div>
+<pre><code class="language-go">// Partial snippet: imports errors and io.
+func closeAll(closers ...io.Closer) error {
+	var errs []error
+	for _, c := range closers {
+		if err := c.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...) // nil when errs is empty
+}</code></pre>
+    <p><code>errors.Join</code> returns <code>nil</code> for no errors, otherwise an error whose message lists each failure and which supports <code>errors.Is</code>/<code>As</code> against every member. It is the Go equivalent of Java's suppressed exceptions in try-with-resources (<code>Throwable.getSuppressed()</code>). In a function with a named result you can combine it with a deferred close: <code>defer func() { err = errors.Join(err, f.Close()) }()</code>.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Coding</span> What does this print, and why? <code>s := make([]int, 3, 10); a := append(s, 1); b := append(s, 2); fmt.Println(a[3], b[3])</code></summary><div>
+    <p>It prints <code>2 2</code>. <code>s</code> has length 3 and capacity 10, so both appends write into index 3 of the <em>same</em> backing array without reallocating: <code>a</code> and <code>b</code> are two headers of length 4 over one array, and the second append overwrote the first's element. If <code>s</code> had been created with <code>make([]int, 3)</code> (capacity 3), each append would have allocated a new array and it would print <code>1 2</code>. The defensive patterns are a full slice expression <code>s[:len(s):len(s)]</code> before appending to a slice you share, or <code>slices.Clone</code>.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> A Go service's p99 latency spikes every few seconds, and the CPU profile shows 30% in runtime.gcBgMarkWorker and mallocgc. Walk through your investigation.</summary><div>
+    <p>First confirm it is GC: check <code>/cpu/classes/gc</code> and GC cycle frequency in metrics, and run with <code>GODEBUG=gctrace=1</code> or capture an execution trace to see cycles aligned with the spikes and how much time goroutines spend in mark assists (assists are usually what hurts request latency, not STW pauses). Then find out why GC is busy: high allocation rate (a heap profile with <code>-sample_index=alloc_space</code> shows the top allocators), a large pointer-dense live heap (<code>inuse_space</code> and the object counts), or a small live heap relative to the allocation rate (frequent cycles). Fixes in order: set <code>GOMEMLIMIT</code> and raise <code>GOGC</code> if memory allows (quick win, immediately fewer cycles); remove the top allocations (pre-sizing, buffer reuse with <code>sync.Pool</code>, avoiding interface boxing and string conversions in hot loops, streaming JSON); flatten pointer-heavy long-lived structures. Validate each change with benchmarks and with the latency histogram, not only GC metrics. Also confirm <code>GOMAXPROCS</code> matches the CPU limit, because CPU throttling magnifies GC's 25% background share into stalls.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> A colleague wants to introduce panic/recover as the error mechanism across the codebase, "like exceptions in Java". How do you respond?</summary><div>
+    <p>Explain the costs concretely: panics are about 40 times slower than returning an error in a simple benchmark and much slower with deep stacks; any goroutine that panics without a recover in that same goroutine crashes the whole process, so every <code>go</code> statement would need protection; <code>recover</code> works only in deferred functions; the standard library and every third-party package use error values, so the code would constantly convert between the two styles; and panics bypass the explicit control flow that makes Go code reviewable. Then address the underlying wish, usually less boilerplate: helper functions for repeated checks, wrapping with good context at each layer, <code>errors.Join</code> for aggregation, and accepting that explicit handling is a deliberate Go trade-off. Reserve panic for programmer errors and impossible states, and recover only at request and goroutine boundaries, as <code>net/http</code> does.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> A service's RSS keeps growing for days but the Go heap profile looks flat. What could it be?</summary><div>
+    <p>Separate Go-heap memory from everything else using <code>/memory/classes/...</code> metrics: if <code>heap/objects</code> is flat but <code>heap/unused</code> or <code>heap/released</code> changes, it may be fragmentation or pages not yet returned to the OS (the scavenger returns them gradually; with <code>GOMEMLIMIT</code> it is more aggressive). If Go's total is flat and RSS grows, the memory is outside the Go heap: cgo allocations (for example a C inference or compression library), memory-mapped files, or leaked goroutine stacks (check <code>/memory/classes/heap/stacks</code> and goroutine count, Chapter 5.1). Also check whether the heap profile is lying by omission: it is sampled and shows live objects at the last GC, so take two profiles hours apart and diff them. A long-lived map that grew during a spike and never shrinks shows as flat but high. For cgo, use the C library's own statistics or jemalloc/tcmalloc profiling.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Behavioral</span> Describe a time you reduced a service's memory or GC cost. How did you measure success?</summary><div>
+    <p>A strong answer names a measurable starting point, the diagnosis, the change and the result. For example: an ingestion service spent 35% CPU in GC; heap profiles showed most allocations came from decoding JSON into <code>map[string]any</code> and converting byte slices to strings for lookups. The change: decode into typed structs, pre-size slices, use <code>m[string(b)]</code> lookups that the compiler does not allocate for, and set <code>GOMEMLIMIT</code> with <code>GOGC=200</code>. The result was GC CPU below 10%, p99 latency down, and the same pods handling more throughput, verified with benchstat on microbenchmarks and a before/after load test and production dashboards. Interviewers are looking for profiling before changing code, a hypothesis tied to how the runtime works, and verification with real metrics, plus awareness of trade-offs such as higher memory use.</p>
+  </div></details>
+</section>
+
+<section id="knowledge-check">
+  <h2>16. Knowledge Check</h2>
+  <ul class="takeaways">
+    <li>Go values are inline and copied; slices, strings, interfaces and maps are small headers that share underlying memory.</li>
+    <li>Escape analysis decides stack versus heap at compile time; read it with <code>-gcflags=-m</code> and pin hot paths with allocation tests.</li>
+    <li>The allocator uses per-P size-class caches (TCMalloc lineage); pointer-free objects are never scanned by the GC.</li>
+    <li>The GC is concurrent, tri-colour, non-moving and non-generational, with a hybrid write barrier and sub-millisecond pauses; since Go 1.26 Green Tea marks by span for locality.</li>
+    <li>GC cost scales with allocation rate times scannable live heap divided by headroom; <code>GOGC</code> sets proportional headroom, <code>GOMEMLIMIT</code> an absolute ceiling. Set the limit in containers.</li>
+    <li>Swiss-table maps (1.24+) are fast, randomised in iteration, never shrink, and must not be written concurrently.</li>
+    <li>Interfaces are implicit, small and consumer-defined; an interface holding a typed nil pointer is not nil.</li>
+    <li>Generics avoid boxing and suit containers and algorithms; method calls on type parameters cost like interface calls.</li>
+    <li>Errors are values: wrap with <code>%w</code>, inspect with <code>errors.Is</code>/<code>As</code>/<code>AsType</code>, join with <code>errors.Join</code>, map to status at the edge; panic only for bugs.</li>
+  </ul>
+
+  <div class="quiz" data-answer="b">
+    <p class="q">Which function forces its <code>Point</code> onto the heap?</p>
+    <ol>
+      <li data-k="a"><code>func f() Point { p := Point{1, 2}; return p }</code></li>
+      <li data-k="b"><code>func f() *Point { p := Point{1, 2}; return &amp;p }</code></li>
+      <li data-k="c"><code>func f() int { p := &amp;Point{1, 2}; return p.X }</code></li>
+      <li data-k="d"><code>func f(p *Point) int { return p.X + p.Y }</code></li>
+    </ol>
+    <div class="explain">Returning the address of a local means it must outlive the frame, so the compiler reports "moved to heap: p". Returning a copy, taking a local-only address, or reading through a non-leaking parameter all stay on the stack.</div>
+  </div>
+
+  <div class="quiz" data-answer="c">
+    <p class="q">With a live heap of 200 MiB, negligible roots, GOGC=100 and no memory limit, what is the approximate heap goal?</p>
+    <ol>
+      <li data-k="a">200 MiB</li>
+      <li data-k="b">300 MiB</li>
+      <li data-k="c">400 MiB</li>
+      <li data-k="d">Unbounded until the container limit</li>
+    </ol>
+    <div class="explain">Goal = L + (L + roots) x GOGC/100 = 200 + 200 = 400 MiB. GOGC=50 would give 300 MiB.</div>
+  </div>
+
+  <div class="quiz" data-answer="a">
+    <p class="q">Why does Go's collector need a write barrier during marking?</p>
+    <ol>
+      <li data-k="a">Goroutines can store a pointer to an unmarked object into an already-scanned object, which would otherwise be missed and freed.</li>
+      <li data-k="b">To move objects during compaction.</li>
+      <li data-k="c">To count references for immediate freeing.</li>
+      <li data-k="d">To stop goroutines from allocating during marking.</li>
+    </ol>
+    <div class="explain">The barrier preserves the tri-colour invariant (no black-to-white pointers) while the mutator runs concurrently. Go does not compact or reference-count; allocation continues during marking with assists.</div>
+  </div>
+
+  <div class="quiz" data-answer="d">
+    <p class="q">A function declared <code>func check() error</code> executes <code>var e *MyErr; return e</code>. What does the caller see?</p>
+    <ol>
+      <li data-k="a"><code>err == nil</code> is true.</li>
+      <li data-k="b">A compile error.</li>
+      <li data-k="c">A runtime panic at the return statement.</li>
+      <li data-k="d"><code>err != nil</code> is true even though the pointer inside is nil.</li>
+    </ol>
+    <div class="explain">The interface's type word is *MyErr and its data word is nil; an interface is nil only when both words are nil.</div>
+  </div>
+
+  <div class="quiz" data-answer="b">
+    <p class="q">Which statement about errors.Is is correct?</p>
+    <ol>
+      <li data-k="a">It compares error messages as strings.</li>
+      <li data-k="b">It walks the Unwrap chain or tree and reports a match by equality or by a custom Is method.</li>
+      <li data-k="c">It only checks the outermost error.</li>
+      <li data-k="d">It requires the target to be a pointer to a variable.</li>
+    </ol>
+    <div class="explain">errors.Is traverses wrapped errors (including multi-error trees from errors.Join and multiple %w). errors.As is the one that takes a pointer target; errors.AsType returns the typed value directly.</div>
+  </div>
+
+  <div class="quiz" data-answer="c">
+    <p class="q">Which workload is the hardest case for Go's GC design?</p>
+    <ol>
+      <li data-k="a">A stateless HTTP API with a 50 MiB live heap.</li>
+      <li data-k="b">A service holding 8 GiB of embeddings in one flat <code>[]float32</code>.</li>
+      <li data-k="c">A 20 GiB in-memory cache of hundreds of millions of small structs linked by pointers.</li>
+      <li data-k="d">A CLI tool that runs for two seconds.</li>
+    </ol>
+    <div class="explain">A non-generational collector marks the whole live heap every cycle; a huge pointer-dense heap makes each cycle expensive. A flat pointer-free slice is marked in constant time regardless of size.</div>
+  </div>
+
+  <div class="quiz" data-answer="a">
+    <p class="q">A generic function <code>func Apply[T Adder](a T, x int) int { return a.Add(x) }</code> is benchmarked against the same code taking an <code>Adder</code> interface. What should you expect?</p>
+    <ol>
+      <li data-k="a">Similar cost, because method calls on type parameters dispatch through a dictionary.</li>
+      <li data-k="b">The generic version is always inlined and much faster.</li>
+      <li data-k="c">The generic version boxes <code>a</code> and is much slower.</li>
+      <li data-k="d">It does not compile: type parameters cannot have methods.</li>
+    </ol>
+    <div class="explain">GC-shape stenciling shares code across types with the same shape and passes a dictionary, so method calls are indirect, like interface calls (3.4 ns vs 3.4 ns in §7.7).</div>
+  </div>
+</section>
+
+<section id="further-reading">
+  <h2>17. Further Reading</h2>
+  <ul class="refs">
+    <li><span class="ref-kind">Book</span> Alan A. A. Donovan and Brian W. Kernighan, <em>The Go Programming Language</em>, Addison-Wesley, 2015 — chapters 4 (composite types), 5.4 (errors), 7 (interfaces).</li>
+    <li><span class="ref-kind">Book</span> Teiva Harsanyi, <em>100 Go Mistakes and How to Avoid Them</em>, Manning, 2022 — chapters on slices, maps, interfaces, errors and optimisation.</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://go.dev/doc/gc-guide">A Guide to the Go Garbage Collector</a> — the authoritative explanation of GOGC, GOMEMLIMIT and the cost model.</li>
+    <li><span class="ref-kind">Talk</span> Rick Hudson, <a href="https://go.dev/blog/ismmkeynote">Getting to Go: The Journey of Go's Garbage Collector</a> (ISMM 2018 keynote).</li>
+    <li><span class="ref-kind">Blog</span> <a href="https://go.dev/blog/greenteagc">The Green Tea Garbage Collector</a> (Go blog) and the <a href="https://go.dev/doc/go1.26">Go 1.26 release notes</a>.</li>
+    <li><span class="ref-kind">Blog</span> <a href="https://go.dev/blog/swisstable">Faster Go maps with Swiss Tables</a> (Go blog, 2025).</li>
+    <li><span class="ref-kind">Blog</span> Russ Cox, <a href="https://research.swtch.com/interfaces">Go Data Structures: Interfaces</a> (2009) — itabs explained by a Go designer.</li>
+    <li><span class="ref-kind">Blog</span> <a href="https://go.dev/blog/intro-generics">An Introduction to Generics</a> and <a href="https://go.dev/blog/when-generics">When To Use Generics</a> (Go blog, 2022).</li>
+    <li><span class="ref-kind">Spec</span> <a href="https://github.com/golang/proposal/blob/master/design/generics-implementation-dictionaries-go1.18.md">Go 1.18 Implementation of Generics via Dictionaries and GC Shape Stenciling</a>.</li>
+    <li><span class="ref-kind">Blog</span> <a href="https://go.dev/blog/errors-are-values">Errors are values</a> (Rob Pike, 2015) and <a href="https://go.dev/blog/go1.13-errors">Working with Errors in Go 1.13</a>.</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://go.dev/doc/pgo">Profile-guided optimization</a> and <a href="https://pkg.go.dev/runtime/metrics">package runtime/metrics</a>.</li>
+    <li><span class="ref-kind">Blog</span> Discord, <a href="https://discord.com/blog/why-discord-is-switching-from-go-to-rust">Why Discord is switching from Go to Rust</a> (2020); Twitch, <a href="https://blog.twitch.tv/en/2019/04/10/go-memory-ballast-how-i-learnt-to-stop-worrying-and-love-the-heap/">Go memory ballast</a> (2019).</li>
+    <li><span class="ref-kind">Repo</span> <a href="https://github.com/golang/go/tree/master/src/runtime">src/runtime</a> — <code>malloc.go</code>, <code>mgc.go</code>, <code>mbarrier.go</code>, <code>iface.go</code>; <a href="https://github.com/golang/go/tree/master/src/internal/runtime/maps">internal/runtime/maps</a>.</li>
+  </ul>
+</section>
+
 </article>
 <script src="../assets/js/toc.js"></script>
 <script src="../assets/js/widgets.js"></script>
