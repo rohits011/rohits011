@@ -150,8 +150,8 @@ window.BOOK_TOC = [
       { id: "p12-02-docker-kubernetes-helm", title: "Docker, Kubernetes & Helm", mins: 100 },
       { id: "p12-03-cicd-gitops-terraform", title: "CI/CD, GitOps, Infrastructure as Code & Terraform", mins: 80 },
       { id: "p12-04-aws-cloud-networking-serverless", title: "AWS Fundamentals, Cloud Networking & Serverless", mins: 80 },
-      { id: "p12-05-observability-otel", planned: true, title: "Observability: Prometheus, Grafana, OpenTelemetry, Tracing & Logging", mins: 80 },
-      { id: "p12-06-sre-incident-response", planned: true, title: "Reliability Engineering, SRE Principles & Incident Response", mins: 60 }
+      { id: "p12-05-observability-otel", title: "Observability: Prometheus, Grafana, OpenTelemetry, Tracing & Logging", mins: 80 },
+      { id: "p12-06-sre-incident-response", title: "Reliability Engineering, SRE Principles & Incident Response", mins: 60 }
     ]
   },
   {

@@ -1217,7 +1217,7 @@ Vendor: LLM provider status page and support contract ID in the vendor sheet.</c
   <p><strong>Contributing factors.</strong></p>
   <ul>
     <li><em>Trigger:</em> an external dependency (LLM provider) slowed down. This is expected to happen; the system should have degraded, not failed.</li>
-    <li><em>Latent condition 1 — a remote call inside a database transaction.</em> <code>doPlace()</code> is <code>@Transactional</code> and called <code>assist-service</code> after saving the order, so each in-flight checkout held a Hikari connection for the duration of the recommendations call. With 10 connections per pod and recommendation calls taking 4–30 s, the pool saturated at roughly 3 checkouts per second per pod (Little's law: \(10 / 4\,\text{s}\) = 2.5/s). This code passed review because the transaction boundary was on the method that "places an order", which made sense functionally.</li>
+    <li><em>Latent condition 1 — a remote call inside a database transaction.</em> <code>doPlace()</code> is <code>@Transactional</code> and called <code>assist-service</code> after saving the order, so each in-flight checkout held a Hikari connection for the duration of the recommendations call. With 10 connections per pod and recommendation calls taking 4–30 s, the pool saturated at about 2.5 checkouts per second per pod (Little's law: \(10 / 4\,\text{s}\) = 2.5/s). This code passed review because the transaction boundary was on the method that "places an order", which made sense functionally.</li>
     <li><em>Latent condition 2 — default timeouts.</em> The <code>RestClient</code> used default (effectively unbounded at the HTTP layer) read timeouts; the only bound was Hikari's 30 s connection timeout for <em>other</em> requests.</li>
     <li><em>Latent condition 3 — retries at two layers.</em> 3 × 3 attempts produced up to 9 provider calls per checkout, turning slowness into rate limiting (429s) and prolonging the provider's problem.</li>
     <li><em>Detection/response factors:</em> the threshold alert's 5-minute <code>for</code> delayed paging; Hikari timeouts in logs pointed responders at the database (a symptom, not the cause); the feature flag existed but was not in any runbook.</li>
@@ -1378,3 +1378,245 @@ flowchart TD
   <h3>13.6 Performance and scalability of the safeguards</h3>
   <p>Resilience mechanisms have their own failure modes: a circuit breaker per tenant per endpoint can consume memory at scale; synchronous fallback calls to a cache can overload the cache when the primary fails (the fallback must be cheaper than the primary); and load-shedding thresholds must be revisited when pod sizes or traffic mix change. Include these mechanisms in load tests and chaos experiments, not just the happy path.</p>
 </section>
+
+<section id="exercises">
+  <h2>14. Exercises</h2>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 1 · Foundation — Budget arithmetic</p>
+    <p>Lumen's catalogue API has a 99.95% availability SLO over a rolling 30 days and serves 40 million requests per 30 days, evenly spread. (a) How many failed requests does the budget allow, and how many minutes of total outage? (b) Yesterday a bad config made 30% of requests fail for 12 minutes. What fraction of the budget did it consume? (c) What burn rate was that, and how long would the full budget have lasted at that rate?</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>(a) Budget fraction \(\epsilon = 0.0005\). Failed requests allowed: \(4 \times 10^7 \times 0.0005 = 20{,}000\). Total-outage time: \(0.0005 \times 43{,}200\) min \(= 21.6\) minutes.</p>
+      <p>(b) Traffic rate: \(4 \times 10^7 / 43{,}200 \approx 926\) requests per minute. In 12 minutes: \(\approx 11{,}111\) requests, 30% failed \(\approx 3{,}333\). Fraction of budget: \(3{,}333 / 20{,}000 \approx 16.7\%\). Cross-check with time: 30% failure for 12 minutes is equivalent to 3.6 minutes of total outage; \(3.6 / 21.6 = 16.7\%\).</p>
+      <p>(c) Burn rate \(b = e/\epsilon = 0.30 / 0.0005 = 600\). At that rate, the 30-day budget lasts \(720\,\text{h} / 600 = 1.2\) h = 72 minutes. The fast-burn alert (1 h window, \(b_t = 14.4\)) would fire after \(60 \times 14.4 / 600 \approx 1.44\) minutes (plus any <code>for</code> and scrape delay).</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 2 · Foundation — Derive alert thresholds</p>
+    <p><code>assist-service</code> has a 99.5% SLO over 28 days. Using the same budget-consumption targets as §6.3 (2% in 1 h, 5% in 6 h, 10% in 3 days), compute the burn rates and error-ratio thresholds. Then compute when each alert would fire for a sudden 4% error ratio and for a sudden 1.2% error ratio.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>\(T = 28 \times 24 = 672\) h, \(\epsilon = 0.005\).</p>
+      <ul>
+        <li>Fast: \(b = 0.02 \times 672 / 1 = 13.44\); threshold \(13.44 \times 0.005 = 6.72\%\); short window 5 min.</li>
+        <li>Medium: \(b = 0.05 \times 672 / 6 = 5.6\); threshold \(2.8\%\); short window 30 min.</li>
+        <li>Slow (ticket): \(b = 0.10 \times 672 / 72 \approx 0.933\); threshold \(\approx 0.467\%\); short window 6 h.</li>
+      </ul>
+      <p><strong>4% error ratio</strong>: \(b_a = 0.04/0.005 = 8\). Fast: \(8 &lt; 13.44\), never fires. Medium: \(t = 6\,\text{h} \times 5.6/8 = 4.2\) h. Slow: \(72 \times 0.933 / 8 = 8.4\) h. So it pages after <strong>4.2 hours</strong>, having consumed 5% of the budget. If 4% errors for 4 hours feels too slow to page for this service, that is a signal the SLO (99.5%) may be too loose, or that you want an additional, tighter window pair.</p>
+      <p><strong>1.2% error ratio</strong>: \(b_a = 2.4\). Fast and medium never fire. Slow: \(72 \times 0.933/2.4 = 28\) h, as a ticket. At that rate the full budget would last \(672 / 2.4 = 280\) h ≈ 11.7 days, so a ticket within ~1 day is appropriate.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 3 · Intermediate — Composite availability and capacity</p>
+    <p>A proposal makes checkout call a new synchronous fraud-scoring service (vendor SLA 99.9%) in addition to the gateway (99.95%), orders (99.95%) and Postgres (99.95%). (a) What is the best achievable checkout availability? Can the 99.9% SLO still be met? (b) Propose two designs that keep fraud scoring without breaking the SLO, with their risks. (c) The fraud service allows 300 requests per second per account; peak checkout is 800/s. What do you do?</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>(a) \(0.9995^3 \times 0.999 \approx 0.9985 \times 0.999 \approx 0.9975\) — 99.75%, below 99.9% before a single line of Lumen code fails. The SLO cannot be met reliably with a hard synchronous dependency at 99.9%.</p>
+      <p>(b) <em>Design 1 — fail open with limits:</em> call the fraud service with a tight timeout and a circuit breaker; on failure, accept orders below a value threshold and hold larger ones for asynchronous review. Risk: fraud during vendor outages; mitigated by the value cap and post-hoc review. <em>Design 2 — asynchronous scoring:</em> accept the order (status PENDING_REVIEW), publish an event, score asynchronously, and cancel or hold fulfilment if flagged; the user-facing path no longer depends on the vendor. Risk: some fraudulent orders are accepted and later cancelled, and UX must explain pending status. Either keeps the vendor off the critical availability path; the choice is a product/risk decision (fail open vs closed, §11).</p>
+      <p>(c) The vendor limit is a capacity constraint: 800/s against 300/s means 62.5% of peak calls would be throttled. Options: negotiate a higher limit (lead time — plan before peak); score only orders that need it (new customers, high value, risky signals), which may reduce volume below 300/s; cache scores per customer/device for a short time; use a client-side rate limiter at 280/s so overflow goes deliberately to the fail-open path instead of producing 429-driven retries. Also add the vendor's 429 ratio to the dashboard and a ticket alert.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 4 · Intermediate — Retry storm</p>
+    <p>During a provider slowdown, the LLM provider receives 9× normal traffic from Lumen. Configuration: gateway retries idempotent GETs twice; <code>orders-service</code> uses Spring Retry with <code>maxAttempts=3</code> around the assist call; <code>assist-service</code> uses tenacity with 3 attempts and fixed 100 ms waits. Explain the 9×, predict the worst case if the gateway also retried checkout, and rewrite the configuration.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>Checkout is a POST, so the gateway does not retry it; orders makes up to 3 attempts to assist; each assist attempt makes up to 3 attempts to the LLM: \(3 \times 3 = 9\) LLM calls per checkout when everything fails or times out. If the gateway also retried checkout twice (3 attempts): \(3^3 = 27\times\). Fixed 100 ms waits synchronise retries across pods into bursts.</p>
+      <p>Rewrite: (1) remove the orders-level retry entirely and use the bulkhead + circuit breaker + fallback in §7.4; (2) in assist, at most 2 attempts with full jitter (<code>wait_random_exponential</code>), only on transient errors, honour <code>Retry-After</code>, an overall deadline below the caller's timeout, and a retry budget of 10% (§7.5); (3) the gateway retries only idempotent GETs, with jitter and its own budget, and never checkout. New worst case on the LLM: \(1 \times \min(2, 1 + \text{budget})\) — bounded at about 1.1× in a sustained outage. Verify with the chaos experiment in §7.7 by watching LLM request rate during injected latency.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 5 · Advanced — Write the postmortem</p>
+    <p>Timeline (UTC): 09:00 a certificate for <code>pricing.lumen.internal</code> was rotated by an automated job; the new certificate chain omitted an intermediate CA. 09:02 Java clients in <code>orders-service</code> (which do not fetch missing intermediates) begin failing TLS handshakes to pricing; Go and Python clients are unaffected. Orders fall back to cached prices for products in cache (85%), but uncached products fail checkout with 500. 09:20 slow-burn ticket created (nobody looking). 10:45 a customer support lead reports checkout failures for "some products". 10:58 on-call finds <code>PKIX path building failed</code> in logs. 11:10 certificate re-issued with full chain; recovery 11:12. Write the summary, impact estimate (checkout traffic 400/s, uncached products are 15% of checkouts), contributing factors and action items.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p><strong>Summary.</strong> For 2 hours 10 minutes, about 15% of checkout attempts failed because an automated certificate rotation produced a certificate chain missing an intermediate CA. Java services cannot build the trust path without it, while Go and Python clients in our stack tolerated it, so only <code>orders-service</code> calls to pricing failed. Cached prices masked most of the impact, which also delayed detection until a support escalation. Re-issuing the certificate with the full chain resolved the incident.</p>
+      <p><strong>Impact.</strong> Duration 09:02–11:12 = 130 minutes = 7,800 s. Requests: \(400 \times 7{,}800 = 3.12\) million; failures \(\approx 15\% = 468{,}000\). Against a 99.9% SLO with ~1 billion monthly requests at 400/s average (\(400 \times 2.592 \times 10^6 \approx 1.04 \times 10^9\), budget ≈ 1.04 million), this consumed about <strong>45% of the 30-day budget</strong>. Severity: SEV2 (significant degradation of a critical journey).</p>
+      <p><strong>Detection.</strong> A 15% error ratio is a burn rate of 150: under the §7.1 rules the fast-burn page would have fired after about \(60 \times 14.4 / 150 \approx 6\) minutes. It did not, because (as found during review) the checkout SLO was computed over all routes, and the 15% failure on checkout was diluted by catalogue traffic to ~1.4% overall — just below the 1.44% fast threshold — so only the slow-burn ticket fired. Time to detect: 103 minutes, via a customer.</p>
+      <p><strong>Contributing factors.</strong> Trigger: automated certificate rotation. Latent: the rotation job had no validation that the served chain verifies with each client runtime's trust behaviour; Java's PKIX validation does not fetch missing intermediates (AIA fetching is off by default), whereas other runtimes in our fleet completed the chain — so testing with <code>curl</code> or a Go client passed. The SLI aggregated journeys with very different traffic, hiding a severe per-journey failure. The slow-burn ticket had no owner looking at the queue during business hours. Mitigation via cached prices was valuable but hid the problem from most dashboards.</p>
+      <p><strong>Action items.</strong> (1) Prevent: rotation pipeline verifies the full chain (e.g., <code>openssl verify</code> against the root bundle only) and runs a JVM-based TLS smoke test before promoting the new certificate; roll certificates progressively (one replica first). (2) Detect: per-journey SLIs — checkout separate from catalogue; synthetic checkout probes for uncached products; alert on TLS handshake failures in client metrics. (3) Detect: certificate monitoring (expiry and chain validity) from a Java-based prober. (4) Process: ticket-severity SLO alerts routed to a channel with an explicit daily triage owner. (5) Mitigate: runbook entry for <code>PKIX path building failed</code>. No action item targets the person who set up the rotation job; the job did exactly what it was designed to do.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 6 · Advanced — SLOs and policy for an LLM-backed feature</p>
+    <p>Product wants an SLO for Lumen's AI recommendations. Users see recommendations on the order confirmation page; if missing, the page still works. The LLM provider publishes 99.5% availability. Recommendations are generated for about 30% of orders. Define SLIs and SLOs (with exact PromQL using metrics from Chapter 12.5), the alerting approach, and an error budget policy suited to a degradable feature with an external dependency.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p><strong>SLIs.</strong> (1) <em>Feature availability</em> — proportion of orders that requested recommendations and received a non-empty set:</p>
+<pre><code class="language-plaintext">1 - (
+  sum(rate(orders_assist_fallback_total[5m]))
+  /
+  sum(rate(orders_place_seconds_count{error="none"}[5m]))   # assumes every order requests recs; otherwise use a dedicated counter
+)</code></pre>
+      <p>Better: add a counter <code>orders.assist.requests</code> so the denominator is exactly the eligible orders. (2) <em>Latency</em> — proportion of <code>assist-service</code> responses under 1.5 s (the caller's timeout), from <code>gen_ai_client_operation_duration_seconds_bucket{le="1"}</code> (use a boundary that exists). (3) <em>Quality</em> — proportion of sampled recommendations rated acceptable by an offline evaluator or click-through above a floor, computed daily (a window-based SLI).</p>
+      <p><strong>SLOs.</strong> Feature availability 99% over 28 days (below the provider's 99.5% after accounting for our own failures, timeouts and breaker openings); latency 95% under 1.5 s; quality 90% acceptable per day. These are deliberately lower than checkout's SLOs — the feature is degradable, and checkout's SLO already protects users from its failures.</p>
+      <p><strong>Alerting.</strong> No pages for the feature SLO outside business hours by default: a fast-burn alert (1 h/5 min at 14.4× for 99% → 14.4% failure ratio) routes to the AI team's channel and pages only during business hours; slow burn creates tickets. Checkout's own SLO pages if recommendations ever hurt checkout. Provider status and 429 ratio are dashboard signals, not pages.</p>
+      <p><strong>Error budget policy.</strong> Budget exhausted → freeze prompt/model changes and new AI features until recovered; prioritise caching, fallback model and timeouts. Budget burned by provider outages → not a freeze trigger by itself, but if provider-attributed burn exceeds 50% in two consecutive windows, the team must deliver a mitigation (second provider, smaller self-hosted fallback model, or cached generic recommendations). Quality budget exhausted → model/prompt changes roll back to the last version that met the quality SLO, and new versions require a canary with evaluation sampling.</p>
+    </div></details>
+  </div>
+</section>
+
+<section id="interview">
+  <h2>15. Interview Questions</h2>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> Explain SLI, SLO, SLA and error budget, and how they relate.</summary><div>
+    <p>An SLI is a measured indicator of service quality as users experience it, best expressed as good events over valid events — for example, the proportion of checkout requests that succeed, or that complete in under 300 ms. An SLO is a target for an SLI over a window — 99.9% over a rolling 30 days. An SLA is a contract with customers that attaches consequences, such as service credits, to a (usually looser) level; it is a business document. The error budget is one minus the SLO: the amount of unreliability you are allowed, such as 0.1% of requests or about 43 minutes of total outage in 30 days.</p>
+    <p>The relationships matter more than the definitions: the SLO is set tighter than the SLA so that you react long before contractual consequences; the budget converts the SLO into a resource to spend on change; and an error budget policy defines what happens as the budget is consumed — normal velocity, caution, freeze. That is what turns reliability from an argument into a decision rule shared by product and engineering.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> Why not aim for 100% availability?</summary><div>
+    <p>Because it is impossible, increasingly expensive, and invisible to users. Every dependency — network, cloud provider, DNS, the user's phone and Wi-Fi — has its own failure rate, and your availability cannot exceed the product of your hard dependencies'. Each additional nine requires roughly an order of magnitude more engineering: redundancy across zones and regions, automated detection and failover in seconds, extremely careful change management. Above some point, users cannot tell the difference because their own last-mile reliability dominates.</p>
+    <p>And a 100% target has a hidden cost: it implies zero risk tolerance, which means slow releases, no experiments, and blame for every failure. Choosing, say, 99.9% explicitly creates a budget that lets the team ship and learn, and directs reliability investment to where users actually feel it.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> Walk me through multi-window, multi-burn-rate alerting with numbers.</summary><div>
+    <p>Burn rate is the error ratio divided by the budget fraction; at burn rate 1 you exhaust the budget exactly at the end of the period. Instead of alerting on raw error thresholds, you decide how much budget consumption deserves a response and solve for the burn rate: with a 30-day period (720 h), consuming 2% of budget in 1 hour is a burn rate of \(0.02 \times 720 / 1 = 14.4\); 5% in 6 hours is 6; 10% in 3 days is 1. For a 99.9% SLO those are error-ratio thresholds of 1.44%, 0.6% and 0.1%. The first two page, the third creates a ticket.</p>
+    <p>Each alert pairs the long window with a short window one twelfth as long (5 minutes, 30 minutes, 6 hours), both required to exceed the threshold. The long window gives significance; the short window makes the alert reset quickly after recovery instead of firing for up to an hour. Detection time is the long window times the threshold burn over the actual burn: a total outage (burn 1000) pages in about 52 seconds; 5% errors page in about 17 minutes; 1% errors page via the 6-hour pair after 3.6 hours; 0.05% never alerts because the SLO is being met. Compared to static thresholds, this gives high precision (few pages for harmless blips), good recall, and detection speed proportional to severity. The caveat is low traffic, where single failures swing ratios — fix with synthetic traffic, minimum event counts, or aggregation.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> How would you make an optional dependency truly optional in a Spring Boot service?</summary><div>
+    <p>First, structurally: never hold scarce resources while calling it — no open transaction, lock or DB connection across the call — and call it after the essential work has committed (or asynchronously). Second, bound its cost: explicit connect and read timeouts based on its latency distribution and below my own caller's deadline; a bulkhead (semaphore or dedicated pool) so it can only use a fixed share of threads; a circuit breaker that opens on failure or slow-call rate over a minimum number of calls; and a fallback that returns a useful degraded response. Third, no retries at my layer if the dependency already retries internally.</p>
+    <p>Fourth, keep it out of my health: an open breaker on an optional dependency must not fail readiness, or Kubernetes will remove every pod at once. Fifth, add a kill switch (feature flag) and document it in the runbook. Finally, prove it: a chaos experiment that injects latency and errors into the dependency while measuring my own SLI, run regularly, with metrics on fallback rate and breaker state on the dashboard.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Coding</span> Implement retry with exponential backoff, full jitter and a retry budget. What are the edge cases?</summary><div>
+    <p>The Go <code>Do</code> function in §7.5 is a complete answer: before each retry, spend a token from a budget that earns a fraction of a token per success; compute <code>backoff = min(maxDelay, base &lt;&lt; (attempt-1))</code>; sleep a uniformly random duration in <code>[0, backoff]</code>; abort if the context's deadline expires during the sleep; and only retry errors classified as retryable.</p>
+    <p>Edge cases to discuss: retry only idempotent operations or use idempotency keys; classify errors (timeouts, connection resets, 429, 502–504 are retryable; 400, 401, 404, 409 are not); honour <code>Retry-After</code> and give up if it exceeds the remaining deadline; never retry past the caller's deadline; avoid integer overflow in the shift for large attempt numbers (cap attempts); do not retry at multiple layers; surface retry counts as metrics; and make the budget per dependency, not global, so a failing dependency cannot starve retries to a healthy one. Also make sure the first attempt does not spend budget, or a cold service would refuse its own retries.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> You are paged at 03:00: checkout error ratio is 20%. Walk me through your first 15 minutes.</summary><div>
+    <p>Minute 0–2: acknowledge the page so it does not escalate, open the SLO dashboard from the alert link, confirm the impact is real (gateway SLI, not just one pod's metric) and its scope (all regions? one AZ? one route?). Minute 2–4: declare an incident at the appropriate severity — 20% checkout failure is SEV1 under Lumen's scheme — which creates the channel and document; post a first message with what I know and when the next update is. If I am alone, I page a secondary or the IC rotation so someone can coordinate and communicate while I investigate.</p>
+    <p>Minute 4–10: look for change: deploys, config pushes, feature flags, certificate or infrastructure changes in the last hours (the changes panel, Argo CD history). If something correlates, roll it back immediately without waiting for proof. If not, follow the runbook: which layer is producing the errors (gateway shedding, orders 5xx, timeouts to a dependency), a trace exemplar of a failing request, and dependency health (database, provider status pages). Minute 10–15: apply the cheapest safe mitigation available — rollback, disable a feature flag, shift traffic away from a bad zone, scale up — and watch the SLI. Throughout: keep the timeline in the channel, avoid making unannounced changes, and keep updates flowing on schedule. Diagnosis of the underlying bug can wait until users are no longer failing.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Behavioral</span> Tell me about an incident you were involved in and what changed afterwards.</summary><div>
+    <p>A strong answer follows a structure: context (system, your role), impact in user terms and numbers, how it was detected, what you did — especially decisions under uncertainty, like choosing to roll back before understanding the bug — and what the postmortem changed in the <em>system</em>. Avoid hero narratives and blame; interviewers look for ownership, calm prioritisation of mitigation, clear communication and learning.</p>
+    <p>Example shape, using the §8.2 incident: "I was the on-call engineer for orders. An LLM provider slowdown caused checkout failures because our recommendations call ran inside a database transaction and exhausted the connection pool. I initially chased the database because the logs were full of connection timeouts; once our engineering manager took the IC role, I followed a trace exemplar, saw the 30-second recommendations span inside <code>place-order</code>, and we disabled the feature flag — recovery in three minutes. In the postmortem we moved the call out of the transaction, added timeouts, a bulkhead and a circuit breaker, removed a duplicate retry layer, replaced threshold pages with burn-rate alerts, and added a weekly chaos test. The same provider had a longer slowdown two months later and checkout was unaffected." Then reflect: what you would do differently (declare earlier, hand off IC sooner).</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> What makes a postmortem blameless, and why does it matter for reliability?</summary><div>
+    <p>A blameless postmortem assumes that everyone acted reasonably given the information, tools, time pressure and incentives they had, and focuses on how the system — technology, processes, organisation — allowed the outcome. It asks "what made this action possible and seem right at the time?" instead of "who made the mistake?", lists contributing factors rather than a single root cause, and produces action items that change the system (guardrails, automation, alerting, design) rather than exhortations to be careful.</p>
+    <p>It matters because the people closest to an incident hold the information needed to prevent the next one, and they will only share it fully if doing so is safe. Blame produces hidden near-misses, defensive narratives and superficial fixes ("retrain the engineer"); the same latent conditions remain and the incident recurs with a different person. Blameless does not mean accountability-free: teams are accountable for completing action items and for improving the system; individuals are not punished for reasonable actions in a system that allowed failure.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> The error budget is exhausted, but the product team has a launch next week. What do you do?</summary><div>
+    <p>Go back to the error budget policy that was agreed in advance — that is its purpose. If it says feature freeze until the budget recovers, the default answer is that the launch waits or is reduced in scope, and the team spends the time on the reliability issues that burned the budget. I would bring data: what consumed the budget (one incident, a chronic issue, a dependency), how fast the rolling window will recover, and what specific reliability work would reduce risk for the launch.</p>
+    <p>Then look for options within the policy: launch behind a feature flag to a small percentage with a canary and automatic rollback, which may limit risk enough for the policy owner to grant an exception; or launch on the agreed date only if the top reliability action items land first. If the burn was caused by an external dependency, the policy's exception path applies. Escalate disagreements to the named policy owner rather than negotiating ad hoc. If this keeps happening, revisit the SLO itself: perhaps it is too strict for what users need, or the service is under-invested — both are legitimate outcomes of the conversation.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> What lessons from the CrowdStrike and Cloudflare 2025 incidents would you apply to a Spring Boot platform?</summary><div>
+    <p>Both incidents were caused by <em>data or configuration</em> — a content file and a generated feature file — pushed broadly and quickly to software that failed hard on unexpected input. For a Spring Boot platform: treat every behaviour-changing input as a release — application config in Git and Spring Cloud Config, feature-flag rule sets, rules files, ML models, prompt templates — with versioning, staged rollout (one pod, one zone, then everything), health checks between stages and fast rollback. Validate configuration at the consumer at run time, not only at build time: bind with <code>@ConfigurationProperties</code> plus <code>@Validated</code> constraints so a bad file fails at startup or reload on one canary instead of crashing a fleet; enforce size and count limits gracefully — keep the last known-good version and alert, rather than crashing.</p>
+    <p>Also design for shared fate and recovery: ensure a bad config cannot prevent the rollback mechanism itself from working; keep kill switches and break-glass paths independent; and make "which config version is live where" visible on dashboards, because intermittent, version-dependent failures (Cloudflare's alternating good and bad files) are otherwise extremely confusing during an incident.</p>
+  </div></details>
+</section>
+
+<section id="knowledge-check">
+  <h2>16. Knowledge Check</h2>
+  <ul class="takeaways">
+    <li>SLIs measure user experience as good/valid events; SLOs set targets below 100%; the error budget (1 − SLO) is spent on change and governed by a pre-agreed policy.</li>
+    <li>Burn rate = error ratio / budget. Thresholds come from budget consumption: 14.4 (1 h/5 min) and 6 (6 h/30 min) page, 1 (3 d/6 h) tickets, for a 30-day window.</li>
+    <li>Your availability cannot exceed the product of your hard dependencies; make optional dependencies truly optional with timeouts, bulkheads, circuit breakers and fallbacks.</li>
+    <li>Retry at one layer, with jittered exponential backoff and a budget; retries at every layer multiply load and can create metastable failures.</li>
+    <li>Toil is manual, repetitive, automatable work that scales with the service; measure it and engineer it away.</li>
+    <li>Progressive delivery with automated SLI analysis bounds blast radius — for code, config, content and models alike.</li>
+    <li>Incidents: declare early, separate IC, operations and comms, mitigate before diagnosing, communicate on a cadence.</li>
+    <li>Blameless postmortems list contributing factors and produce tracked system changes; public postmortems show change + latent weakness + shared fate as the recurring pattern.</li>
+  </ul>
+
+  <div class="quiz" data-answer="b">
+    <p class="q">A service has a 99.9% SLO over 30 days. Its error ratio over the last hour is 2.88%. What is the burn rate, and what share of the monthly budget did that hour consume?</p>
+    <ol>
+      <li data-k="a">Burn rate 2.88; 0.4% of budget</li>
+      <li data-k="b">Burn rate 28.8; 4% of budget</li>
+      <li data-k="c">Burn rate 288; 40% of budget</li>
+      <li data-k="d">Burn rate 14.4; 2% of budget</li>
+    </ol>
+    <div class="explain">\(b = 0.0288 / 0.001 = 28.8\). Budget consumed \(= b \cdot w / T = 28.8 \times 1 / 720 = 4\%\). It exceeds the 14.4 fast-burn threshold and would page.</div>
+  </div>
+
+  <div class="quiz" data-answer="c">
+    <p class="q">Why does each burn-rate alert combine a long window with a short window?</p>
+    <ol>
+      <li data-k="a">To reduce the cost of PromQL evaluation</li>
+      <li data-k="b">To detect problems faster than the long window alone</li>
+      <li data-k="c">The long window establishes that significant budget was consumed; the short window confirms it is still happening, so the alert resets soon after recovery</li>
+      <li data-k="d">To satisfy Alertmanager's grouping requirements</li>
+    </ol>
+    <div class="explain">Detection speed is governed by the long window's threshold; the short window's role is to stop the alert firing for up to an hour after the problem is fixed.</div>
+  </div>
+
+  <div class="quiz" data-answer="a">
+    <p class="q">Checkout depends synchronously on four services, each at 99.95%, plus one at 99.5%. What is the best possible availability, assuming independent failures?</p>
+    <ol>
+      <li data-k="a">About 99.3%</li>
+      <li data-k="b">99.5%</li>
+      <li data-k="c">99.95%</li>
+      <li data-k="d">About 99.8%</li>
+    </ol>
+    <div class="explain">\(0.9995^4 \times 0.995 \approx 0.998 \times 0.995 \approx 0.993\). Serial dependencies multiply, and the weakest dominates.</div>
+  </div>
+
+  <div class="quiz" data-answer="d">
+    <p class="q">Which of these is toil by the SRE definition?</p>
+    <ol>
+      <li data-k="a">Designing the SLO for a new service</li>
+      <li data-k="b">Writing a postmortem</li>
+      <li data-k="c">Building an automated certificate rotation pipeline</li>
+      <li data-k="d">Manually restarting a pod every night when a memory leak triggers an alert</li>
+    </ol>
+    <div class="explain">Toil is manual, repetitive, automatable, tactical, without enduring value and grows with the service. The others produce lasting value.</div>
+  </div>
+
+  <div class="quiz" data-answer="b">
+    <p class="q">During an incident, the first change correlated with the start of errors is a deploy 10 minutes earlier. The cause is not yet understood. What should the incident commander do?</p>
+    <ol>
+      <li data-k="a">Wait until the bug is found so the rollback can be justified in the postmortem</li>
+      <li data-k="b">Roll back now; mitigation comes before diagnosis</li>
+      <li data-k="c">Restart all pods to clear any bad state</li>
+      <li data-k="d">Ask the developer who wrote the change to fix it forward</li>
+    </ol>
+    <div class="explain">Rolling back a correlated change is cheap and usually safe; diagnosis can continue afterwards. Restarting everything risks cold-start storms; fixing forward under pressure is slower and riskier.</div>
+  </div>
+
+  <div class="quiz" data-answer="c">
+    <p class="q">Which lesson is common to the Cloudflare 2019, CrowdStrike 2024 and Cloudflare 2025 incidents?</p>
+    <ol>
+      <li data-k="a">Backups must be tested by restoring them</li>
+      <li data-k="b">BGP withdrawals can make DNS unreachable</li>
+      <li data-k="c">Configuration or content pushed quickly to the whole fleet is a release and needs staged rollout and defensive validation</li>
+      <li data-k="d">Status pages should not depend on S3</li>
+    </ol>
+    <div class="explain">All three involved rules, content or generated files distributed globally and consumed by software that failed on them. (a) is GitLab, (b) Meta, (d) the 2017 S3 event.</div>
+  </div>
+</section>
+
+<section id="further-reading">
+  <h2>17. Further Reading</h2>
+  <ul class="refs">
+    <li><span class="ref-kind">Book</span> Betsy Beyer, Chris Jones, Jennifer Petoff and Niall Richard Murphy (eds.), <em>Site Reliability Engineering</em>, O'Reilly, 2016 — <a href="https://sre.google/sre-book/table-of-contents/">free online</a>; especially chapters on embracing risk, SLOs, toil, monitoring, managing incidents and postmortem culture.</li>
+    <li><span class="ref-kind">Book</span> Betsy Beyer et al. (eds.), <em>The Site Reliability Workbook</em>, O'Reilly, 2018 — <a href="https://sre.google/workbook/alerting-on-slos/">Chapter 5, Alerting on SLOs</a> (the source of the multi-window, multi-burn-rate method).</li>
+    <li><span class="ref-kind">Book</span> Alex Hidalgo, <em>Implementing Service Level Objectives</em>, O'Reilly, 2020.</li>
+    <li><span class="ref-kind">Book</span> Casey Rosenthal and Nora Jones, <em>Chaos Engineering: System Resiliency in Practice</em>, O'Reilly, 2020.</li>
+    <li><span class="ref-kind">Book</span> Michael T. Nygard, <em>Release It!</em>, 2nd ed., Pragmatic Bookshelf, 2018 — stability patterns: timeouts, circuit breakers, bulkheads.</li>
+    <li><span class="ref-kind">Book</span> Nicole Forsgren, Jez Humble and Gene Kim, <em>Accelerate</em>, IT Revolution, 2018.</li>
+    <li><span class="ref-kind">Book</span> Sidney Dekker, <em>The Field Guide to Understanding 'Human Error'</em>, 3rd ed., CRC Press, 2014.</li>
+    <li><span class="ref-kind">Paper</span> <a href="https://how.complexsystems.fail/">Richard I. Cook, "How Complex Systems Fail" (1998)</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://sigops.org/s/conferences/hotos/2021/papers/hotos21-s11-bronson.pdf">Bronson, Charapko, Aghayev and Zhu, "Metastable Failures in Distributed Systems", HotOS 2021</a></li>
+    <li><span class="ref-kind">Blog</span> <a href="https://www.etsy.com/codeascraft/blameless-postmortems">John Allspaw, "Blameless PostMortems and a Just Culture" (Etsy, 2012)</a></li>
+    <li><span class="ref-kind">Blog</span> <a href="https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/">Marc Brooker, "Exponential Backoff and Jitter" (AWS Architecture Blog)</a></li>
+    <li><span class="ref-kind">Docs</span> <a href="https://response.pagerduty.com/">PagerDuty Incident Response documentation</a></li>
+    <li><span class="ref-kind">Docs</span> <a href="https://principlesofchaos.org/">Principles of Chaos Engineering</a></li>
+    <li><span class="ref-kind">Docs</span> <a href="https://resilience4j.readme.io/docs/circuitbreaker">Resilience4j CircuitBreaker documentation</a> and <a href="https://docs.spring.io/spring-framework/reference/core/resilience.html">Spring Framework resilience features</a></li>
+    <li><span class="ref-kind">Docs</span> <a href="https://argo-rollouts.readthedocs.io/en/stable/features/analysis/">Argo Rollouts analysis and progressive delivery</a>, <a href="https://chaos-mesh.org/docs/">Chaos Mesh documentation</a>, <a href="https://sloth.dev/">Sloth</a></li>
+    <li><span class="ref-kind">Spec</span> <a href="https://github.com/OpenSLO/OpenSLO">OpenSLO specification</a></li>
+    <li><span class="ref-kind">Blog</span> Public postmortems: <a href="https://about.gitlab.com/blog/2017/02/10/postmortem-of-database-outage-of-january-31/">GitLab 2017</a>, <a href="https://aws.amazon.com/message/41926/">AWS S3 2017</a>, <a href="https://aws.amazon.com/message/12721/">AWS December 2021</a>, <a href="https://engineering.fb.com/2021/10/05/networking-traffic/outage-details/">Meta 2021</a>, <a href="https://blog.cloudflare.com/details-of-the-cloudflare-outage-on-july-2-2019/">Cloudflare 2019</a>, <a href="https://www.crowdstrike.com/wp-content/uploads/2024/08/Channel-File-291-Incident-Root-Cause-Analysis-08.06.2024.pdf">CrowdStrike 2024</a>, <a href="https://blog.cloudflare.com/18-november-2025-outage/">Cloudflare 2025</a>.</li>
+    <li><span class="ref-kind">Repo</span> <a href="https://github.com/danluu/post-mortems">Dan Luu's collection of public postmortems</a></li>
+  </ul>
+</section>
+
+</article>
+<script src="../assets/js/toc.js"></script>
+<script src="../assets/js/widgets.js"></script>
+<script src="../assets/js/book.js"></script>
+</body>
+</html>
