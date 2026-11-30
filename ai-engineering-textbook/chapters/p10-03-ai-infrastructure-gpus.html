@@ -4,20 +4,1465 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AI Infrastructure: Kubernetes, GPUs, Inference Optimization, Distributed Training &amp; Cost — AI-Era Software Engineering</title>
-<meta name="description" content="Planned chapter: not yet written.">
+<meta name="description" content="Kubernetes for AI workloads (device plugins, Dynamic Resource Allocation, node pools, taints, Kueue, Volcano, Karpenter), GPU infrastructure (memory, NVLink, InfiniBand, MIG, time-slicing, utilisation), LLM inference optimisation (continuous batching, KV cache and PagedAttention, quantisation, speculative decoding, TensorRT-LLM), distributed training (data, tensor and pipeline parallelism, ZeRO and FSDP, NCCL), LLM deployment with vLLM and SGLang on Kubernetes, and cost optimisation including an API-versus-self-hosting break-even analysis.">
 <link rel="stylesheet" href="../assets/css/book.css">
 <script src="../assets/js/theme-init.js"></script>
 </head>
-<body data-chapter="p10-03-ai-infrastructure-gpus" data-root=".." data-status="planned">
+<body data-chapter="p10-03-ai-infrastructure-gpus" data-root="..">
 <article class="chapter" id="content">
+
 <header class="chapter-head">
-  <p class="eyebrow">Part 10 — MLOps and AI Infrastructure</p>
+  <p class="eyebrow">Part 10 · Chapter 3</p>
   <h1>AI Infrastructure: Kubernetes, GPUs, Inference Optimization, Distributed Training &amp; Cost</h1>
-  <p class="lede">This chapter is planned but not yet written.</p>
+  <p class="lede">GPUs are the most expensive, scarcest and least forgiving resource most backend engineers will ever schedule. A single eight-GPU node costs more per hour than a rack of ordinary servers, a misconfigured LLM server can waste most of it, and a distributed training job dies if one of hundreds of GPUs misbehaves. This chapter explains the hardware, how Kubernetes schedules it, why LLM inference is a memory problem rather than a compute problem, how training is split across many GPUs, how to deploy and autoscale LLM servers, and how to decide with numbers whether to self-host or call an API.</p>
+  <ul class="chapter-meta">
+    <li><strong>Prerequisites:</strong> Chapter 12.2 (Docker, Kubernetes, Helm), Chapter 7.4 (GPU training basics), Chapter 8.1 and 8.3 (LLM architecture and quantisation), Chapters 10.1–10.2.</li>
+    <li><strong>You will be able to:</strong> describe GPU memory hierarchy, precisions and interconnects; request GPUs in Kubernetes with device plugins and with Dynamic Resource Allocation; isolate GPU node pools with taints and autoscale them with Karpenter; queue and gang-schedule batch jobs with Kueue; choose between MIG, time-slicing and MPS; compute weights, KV-cache and training memory for a given model; explain continuous batching, PagedAttention, prefix caching, quantisation and speculative decoding; choose among data, tensor, pipeline and sharded data parallelism; deploy vLLM on Kubernetes with multi-LoRA and queue-depth autoscaling; run FSDP training with torchrun on Kubernetes; and produce a defensible API-versus-self-host cost analysis.</li>
+  </ul>
 </header>
-<section id="planned">
-  <div class="callout note"><p class="callout-title">Coming later</p><p>The chapter will follow the same 17-section structure as the rest of the book. Until then, use the <a href="references.html">Reference Library</a> for this topic, and see the <a href="roadmap.html">12-month roadmap</a> for where it fits in the study plan.</p></div>
+
+<section id="introduction">
+  <h2>1. Introduction: The Resource That Changes Every Rule</h2>
+  <p>Everything you know about capacity planning for JVM services rests on a few assumptions: CPU and memory are cheap and fungible; a pod can request half a core; autoscaling on CPU utilisation works; a node failure is a minor event; and the cost of an idle replica is small. GPUs break each assumption. An H100 or H200 costs several dollars per hour, and a node holds eight of them. GPUs are not fractionally shareable by default. A GPU at "100% utilisation" in <code>nvidia-smi</code> may be doing a tenth of the work it could. A training job across 512 GPUs fails if one GPU's memory develops errors. And the cheapest way to make an LLM server faster is often to change how memory is managed, not to buy more compute.</p>
+  <p>This chapter builds the mental model in layers: the GPU itself (compute, memory, precision, interconnects), how Kubernetes exposes and schedules it, how inference servers squeeze throughput out of memory-bound workloads, how training splits a model and its data across many GPUs, how to deploy LLMs as production services, and how to reason about cost. Each layer has a backend analogue, and the analogies are useful right up to the point where they break, which this chapter points out explicitly.</p>
+
+  <div class="bridge">
+    <h4>Bridging from Java &amp; Spring Boot</h4>
+    <dl>
+      <dt>What you already know</dt><dd>Sizing JVM heaps and container memory limits; thread pools and connection pools as concurrency limits; HPA on CPU or custom metrics; Kubernetes requests and limits, node selectors, taints and tolerations; Cluster Autoscaler; PodDisruptionBudgets; batch jobs with Spring Batch or Kubernetes Jobs; cost dashboards per namespace.</dd>
+      <dt>Why that is not enough</dt><dd>GPU memory is a hard wall with no swap and no garbage collector to save you: an LLM server pre-allocates most of it for a KV cache whose size determines throughput. Concurrency is not a thread pool: throughput comes from batching many requests through the same weights. CPU-based autoscaling is meaningless for a GPU server, and new GPU nodes take minutes to provision and pull multi-gigabyte images. Batch training needs all-or-nothing (gang) scheduling and quota fairness that the default scheduler lacks. And every idle GPU hour is real money.</dd>
+      <dt>The modern approach</dt><dd>Dedicated, tainted GPU node pools provisioned just in time by Karpenter or managed node groups; GPUs exposed through the NVIDIA GPU Operator, with Dynamic Resource Allocation (GA since Kubernetes 1.34) for fine-grained device selection and sharing; Kueue for quotas, queues and gang admission of training jobs; inference engines (vLLM, SGLang, TensorRT-LLM) using continuous batching, paged KV caches, prefix caching and quantisation; autoscaling on queue depth or KV-cache usage; FSDP or ZeRO for training; and a cost model that compares utilisation-adjusted GPU cost with API prices.</dd>
+      <dt>Where Python and Go fit</dt><dd>The ML stack (PyTorch, vLLM, SGLang, DeepSpeed, Ray) is Python over C++/CUDA. The infrastructure layer is Go: Kubernetes, the device plugin and DRA driver APIs, Kueue, Karpenter, KEDA and the KServe controller. Java services consume LLMs through OpenAI-compatible HTTP APIs (Spring AI, LangChain4j or a plain <code>RestClient</code>) and can run smaller models in-process with ONNX Runtime or DJL.</dd>
+      <dt>In production</dt><dd>A platform team runs a Kubernetes 1.37 cluster with CPU and GPU node pools, the GPU Operator and DCGM exporter for metrics, Kueue queues per team, Karpenter NodePools for on-demand and spot GPUs, vLLM deployments behind an inference gateway, KEDA scaling on <code>num_requests_waiting</code>, and a FinOps dashboard of cost per million tokens per model.</dd>
+      <dt>Use it when / avoid it when</dt><dd>Self-host GPU infrastructure when volume is high and steady, data cannot leave your environment, you need custom or fine-tuned open-weight models, or latency control matters. Avoid it when volume is low or spiky, a frontier model's quality is needed, or you lack the people to operate it: API pricing already includes the provider's utilisation advantage, and an underused GPU fleet is the most expensive mistake in this chapter.</dd>
+    </dl>
+  </div>
+
+  <div class="callout insight"><p class="callout-title">The central idea</p><p>Most AI infrastructure problems reduce to <em>keeping expensive accelerators busy with useful work</em>. Inference: memory (weights plus KV cache) and batching determine throughput. Training: communication and failures determine efficiency. Scheduling: fragmentation and idle reservations determine cost. Measure utilisation honestly, and optimise the bottleneck, which is rarely raw FLOPs.</p></div>
 </section>
+
+<section id="history">
+  <h2>2. History</h2>
+
+  <h3>2.1 GPUs become general-purpose (2006–2017)</h3>
+  <p>NVIDIA released <strong>CUDA</strong> in 2007, making GPUs programmable for general computation. In 2012, AlexNet won the ImageNet competition training on two consumer GPUs, and deep learning moved to GPUs permanently. cuDNN (2014) provided optimised neural network primitives, and NCCL (NVIDIA Collective Communications Library, 2015–2016) provided multi-GPU collectives. The Volta V100 (2017) introduced <strong>Tensor Cores</strong>, specialised units for matrix multiply-accumulate in reduced precision, and NVLink 2.0 for fast GPU-to-GPU links. The A100 (2020) added BF16 and TF32 support and <strong>Multi-Instance GPU (MIG)</strong>; the H100 (2022) added FP8 and the Transformer Engine; the H200 (2024) raised memory to 141 GB of HBM3e; the Blackwell B200 (2024–2025) added FP4 and roughly doubled memory bandwidth again. In late 2026, H200 and B200 are the mainstream data-centre GPUs <span class="tag version">Version-sensitive · checked Nov 2026</span>.</p>
+
+  <h3>2.2 GPUs in Kubernetes (2017–2026)</h3>
+  <p>Kubernetes introduced the <strong>device plugin</strong> framework as alpha in 1.8 (2017) and beta in 1.10 (2018), letting vendors advertise extended resources such as <code>nvidia.com/gpu</code> as integer counts. NVIDIA's <strong>GPU Operator</strong> (2019 onwards) automated driver, container toolkit, device plugin, DCGM exporter and MIG manager installation. The integer-count model could not express GPU attributes, sharing or topology, so the community designed <strong>Dynamic Resource Allocation (DRA)</strong>: alpha in 1.26 (2022), redesigned around structured parameters in 1.30–1.31, beta in 1.32, and <strong>generally available in Kubernetes 1.34</strong> (August 2025), with the <code>resource.k8s.io</code> APIs enabled by default. NVIDIA's DRA driver for GPUs moved into the Kubernetes SIGs organisation <span class="tag version">Version-sensitive · checked Nov 2026</span>. For batch scheduling, Volcano (originating from kube-batch, CNCF since 2020) and <strong>Kueue</strong> (a Kubernetes SIG project announced in 2022) added queues, quotas and gang scheduling; AWS open-sourced <strong>Karpenter</strong> in 2021 as a faster, more flexible node autoscaler, reaching v1 in 2024. OpenAI's 2021 post on scaling Kubernetes to 7,500 nodes for research workloads showed both the possibility and the custom work required.</p>
+
+  <h3>2.3 Distributed training (2017–2026)</h3>
+  <p>Data parallelism with all-reduce was popularised by Baidu's ring all-reduce (2017) and Horovod (Uber, 2017). As models outgrew single GPUs, NVIDIA's <strong>Megatron-LM</strong> (2019) introduced efficient tensor parallelism for transformers; GPipe (Google, 2018) and PipeDream (Microsoft, 2019) introduced pipeline parallelism; Microsoft's <strong>ZeRO</strong> (DeepSpeed, 2019–2020) sharded optimizer states, gradients and parameters across data-parallel workers. PyTorch added <strong>Fully Sharded Data Parallel (FSDP)</strong> in 2021–2022 and a redesigned per-parameter FSDP2 (<code>fully_shard</code>) in 2024. Training runs for frontier models now span tens of thousands of GPUs, where failure handling and checkpointing are as important as parallelism strategy.</p>
+
+  <h3>2.4 LLM inference engines (2022–2026)</h3>
+  <p>The <strong>Orca</strong> paper (OSDI 2022) introduced iteration-level scheduling, now called <strong>continuous batching</strong>. FlashAttention (2022) made attention memory-efficient. <strong>vLLM</strong> (UC Berkeley, 2023; the PagedAttention paper appeared at SOSP 2023) managed the KV cache in fixed-size blocks like virtual memory pages, dramatically increasing batch sizes. Speculative decoding was published concurrently by Google (Leviathan et al.) and DeepMind (Chen et al.) in 2022–2023. NVIDIA released <strong>TensorRT-LLM</strong> in 2023; Hugging Face's Text Generation Inference was widely used from 2023; <strong>SGLang</strong> (LMSYS, 2023–2024) introduced RadixAttention for automatic prefix reuse. From 2025, the focus moved to cluster-level serving: disaggregated prefill and decode, KV-cache-aware routing, and Kubernetes-native stacks such as <strong>llm-d</strong> (launched 2025 by Red Hat, Google, IBM and others; donated to the CNCF as a sandbox project in 2026) and KServe's <code>LLMInferenceService</code>, plus NVIDIA Dynamo <span class="tag version">Version-sensitive · checked Nov 2026</span>.</p>
+</section>
+
+<section id="fundamentals">
+  <h2>3. Fundamentals</h2>
+
+  <h3>3.1 What a GPU is good at</h3>
+  <p>A data-centre GPU contains on the order of a hundred or more <strong>streaming multiprocessors (SMs)</strong>, each running many threads in lockstep groups (warps of 32), with <strong>Tensor Cores</strong> that perform small matrix multiply-accumulate operations per clock. It excels at doing the same arithmetic on large arrays: matrix multiplications that dominate neural networks. Two numbers characterise it: peak <strong>compute</strong> (FLOP/s at a given precision) and <strong>memory bandwidth</strong> (bytes/s from high-bandwidth memory, HBM). Their ratio is the <strong>arithmetic intensity</strong> (FLOPs per byte) needed to be compute-bound: if your kernel does fewer FLOPs per byte loaded than that ratio, the GPU waits on memory. This is the <em>roofline model</em>, and it explains most of LLM inference.</p>
+
+  <h3>3.2 The memory hierarchy</h3>
+<pre class="ascii">
+  registers (per thread)          ~ tens of KB per SM, ~1 cycle
+  shared memory / L1 (per SM)     ~ 200 KB per SM, a few cycles      &lt;- FlashAttention tiles live here
+  L2 cache (whole GPU)            ~ 50 MB class, shared
+  HBM (device memory)             80 GB (H100), 141 GB (H200), ~180-192 GB (B200)
+                                  3.35 TB/s (H100), 4.8 TB/s (H200), ~8 TB/s (B200)
+  ---------------------------------------------------------------- GPU boundary
+  NVLink / NVSwitch (same node)   ~900 GB/s (H100/H200), ~1.8 TB/s (B200) total per GPU
+  PCIe Gen5 x16 (to CPU, NIC)     ~64 GB/s per direction
+  InfiniBand / RoCE (other nodes) 400-800 Gb/s per NIC, typically one NIC per GPU
+  host RAM, NVMe, object storage  checkpoints, datasets, model downloads
+</pre>
+  <p>The figures are approximate vendor-level numbers <span class="tag version">Version-sensitive · checked Nov 2026</span>. The lesson is the ratios: each step outward is roughly an order of magnitude slower. Kernels that keep data in shared memory (FlashAttention) beat those that round-trip to HBM; parallelism strategies that keep heavy communication inside an NVLink domain beat those that cross the network.</p>
+
+  <h3>3.3 Numeric precision</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Format</th><th>Bits</th><th>Typical use</th><th>Notes</th></tr></thead>
+    <tbody>
+      <tr><td>FP32</td><td>32</td><td>Master weights and optimizer states in mixed-precision training</td><td>Slow on Tensor Cores relative to lower precisions</td></tr>
+      <tr><td>TF32</td><td>19 used</td><td>Default matmul mode for FP32 on Ampere and later</td><td>FP32 range, reduced mantissa</td></tr>
+      <tr><td>BF16</td><td>16</td><td>Training and inference default</td><td>FP32's exponent range, so no loss scaling needed</td></tr>
+      <tr><td>FP16</td><td>16</td><td>Inference; training with loss scaling</td><td>Narrower range than BF16</td></tr>
+      <tr><td>FP8 (E4M3, E5M2)</td><td>8</td><td>Inference weights/activations, KV cache, some training</td><td>Needs scaling factors; Hopper and later</td></tr>
+      <tr><td>INT8 / INT4</td><td>8 / 4</td><td>Weight-only quantisation (AWQ, GPTQ), KV cache</td><td>INT4 weights cut memory 4x vs BF16</td></tr>
+      <tr><td>FP4 (NVFP4, MXFP4)</td><td>4</td><td>Blackwell inference</td><td>Block-scaled micro-formats</td></tr>
+    </tbody>
+  </table></div>
+  <p>Lower precision halves memory and roughly doubles Tensor Core throughput per step, at some cost in accuracy that must be measured per model and task.</p>
+
+  <h3>3.4 Interconnects and topology</h3>
+  <p>Inside a node, GPUs connect through <strong>NVLink</strong> via <strong>NVSwitch</strong> chips, giving every GPU full bandwidth to every other (an all-to-all domain of 8 GPUs in HGX systems, or 72 in rack-scale GB200/GB300 NVL72 systems). Between nodes, each GPU typically has its own <strong>InfiniBand</strong> or <strong>RoCE</strong> (RDMA over Converged Ethernet) NIC, and <strong>GPUDirect RDMA</strong> lets NICs read and write GPU memory without staging through the CPU. Training clusters use non-blocking fat-tree or rail-optimised topologies so that collectives between GPUs of the same index across nodes ("rails") cross few switches. <strong>Topology awareness</strong> matters for scheduling: two pods of a tensor-parallel job placed on different nodes, or a job spread across distant racks, can run several times slower.</p>
+
+  <h3>3.5 Sharing a GPU: MIG, time-slicing, MPS and vGPU</h3>
+  <ul>
+    <li><strong>Multi-Instance GPU (MIG)</strong>: hardware partitioning (A100, H100, H200, B200) into up to seven instances, each with dedicated SMs, memory slice and memory bandwidth, and fault isolation. Profiles have names like <code>1g.10gb</code> or <code>3g.40gb</code> (H100 80 GB). Strong isolation and predictable performance; fixed partition sizes; reconfiguration requires draining the GPU.</li>
+    <li><strong>Time-slicing</strong>: the device plugin advertises one GPU as N replicas; processes share it by context switching. No memory isolation (one process can exhaust memory for all) and no performance isolation; useful for development, notebooks and light inference.</li>
+    <li><strong>MPS (Multi-Process Service)</strong>: lets kernels from multiple processes run concurrently on one GPU with configurable SM percentage limits; better utilisation than time-slicing for many small inference processes, weaker fault isolation than MIG.</li>
+    <li><strong>vGPU</strong>: hypervisor-level virtualisation for VMs, licensed separately.</li>
+    <li><strong>DRA-based sharing</strong>: with DRA, several containers or pods can reference the same ResourceClaim to share a device explicitly, and drivers can expose MIG partitions dynamically.</li>
+  </ul>
+
+  <h3>3.6 What "GPU utilisation" really means</h3>
+  <p><code>nvidia-smi</code>'s "GPU-Util" is the fraction of time at least one kernel was running, not how much of the GPU it used. A tiny kernel occupying one SM reads as 100%. Better metrics from DCGM: <strong>SM activity</strong> (<code>DCGM_FI_PROF_SM_ACTIVE</code>), <strong>SM occupancy</strong>, <strong>Tensor Core activity</strong> (<code>DCGM_FI_PROF_PIPE_TENSOR_ACTIVE</code>), <strong>DRAM bandwidth utilisation</strong> (<code>DCGM_FI_PROF_DRAM_ACTIVE</code>), framebuffer memory used, and NVLink/PCIe throughput. For training, the gold standard is <strong>MFU (model FLOPs utilisation)</strong>: achieved model FLOPs per second divided by peak; well-tuned large-scale training typically reports MFU in the range of roughly 35–55% <span class="tag opinion">Opinion</span>. For inference, track tokens per second per GPU and cost per million tokens at your latency SLO.</p>
+
+  <h3>3.7 Kubernetes: device plugins</h3>
+  <p>A device plugin is a gRPC server (usually a DaemonSet) that registers with the kubelet and advertises a resource name and a list of device ids. Pods request devices as an <strong>extended resource</strong> in <code>limits</code> (<code>nvidia.com/gpu: 2</code>); the scheduler treats them as integer counts; at container creation the kubelet calls the plugin's <code>Allocate</code>, which returns environment variables, mounts or CDI device names so the container runtime exposes exactly those GPUs. Limitations: integer counts only, no attributes (you select GPU models with node labels and node selectors), no sharing semantics beyond what the plugin fakes (time-slicing replicas), and no way to describe relationships such as "a GPU and the NIC on the same PCIe switch".</p>
+
+  <h3>3.8 Kubernetes: Dynamic Resource Allocation</h3>
+  <p>DRA models devices the way PersistentVolumes model storage:</p>
+  <ul>
+    <li><strong>ResourceSlice</strong>: published by a DRA driver per node (or per pool), listing devices with typed <em>attributes</em> (product name, architecture, driver version, PCIe root, MIG profile) and <em>capacities</em> (memory).</li>
+    <li><strong>DeviceClass</strong>: a cluster-scoped category (e.g. <code>gpu.nvidia.com</code>) with selectors and configuration, created by the admin or driver; analogous to a StorageClass.</li>
+    <li><strong>ResourceClaim</strong>: a request for devices: which class, how many, and <strong>CEL selectors</strong> on attributes and capacities ("at least 80 GiB of memory", "architecture is Hopper or Blackwell"). It can also express constraints across devices ("all on the same PCIe root"), and admin access for monitoring tools.</li>
+    <li><strong>ResourceClaimTemplate</strong>: generates a claim per pod (like a volumeClaimTemplate), so each replica gets its own devices; a directly referenced ResourceClaim can be shared by several pods.</li>
+  </ul>
+  <p>The scheduler allocates devices from ResourceSlices to satisfy claims as part of normal scheduling (no driver round-trip at scheduling time, thanks to structured parameters), writes the allocation to the claim's status, and the kubelet asks the node's driver to prepare the devices. DRA is GA since 1.34; features such as prioritised alternatives in requests, partitionable devices, device taints, and extended-resource compatibility (so <code>nvidia.com/gpu</code> requests can be satisfied by a DRA driver) have progressed through alpha and beta in releases since, so check the feature state for your version <span class="tag version">Version-sensitive · checked Nov 2026</span>.</p>
+
+  <h3>3.9 Node pools, taints, tolerations and placement</h3>
+  <p>GPU nodes should run only GPU workloads: give them a <strong>taint</strong> (<code>nvidia.com/gpu=present:NoSchedule</code>) so ordinary pods stay off, and give GPU pods the matching <strong>toleration</strong>. Use separate node pools (managed node groups, GKE node pools, Karpenter NodePools) per GPU type and capacity type (on-demand, spot, reserved), labelled so workloads can select them. Use <strong>topology spread</strong> or anti-affinity for inference replicas across zones, and the opposite (packing into one placement group or rack) for training jobs that communicate heavily. Remember that DaemonSets (log shippers, DCGM exporter) need tolerations to run on tainted GPU nodes.</p>
+
+  <h3>3.10 Batch scheduling: Kueue and Volcano</h3>
+  <p>The default scheduler places pods one at a time, first come first served. Training jobs need more:</p>
+  <ul>
+    <li><strong>Gang (all-or-nothing) scheduling</strong>: a 16-pod job is useless with 15 pods running; partially scheduled jobs hold GPUs idle and can deadlock each other.</li>
+    <li><strong>Quotas and fair sharing</strong>: team A should get its share of GPUs; unused quota should be borrowable and reclaimable.</li>
+    <li><strong>Queueing and priorities</strong>: jobs should wait in a queue rather than fail, and high-priority work should be able to preempt.</li>
+  </ul>
+  <p><strong>Kueue</strong> works <em>above</em> the scheduler: it admits whole workloads (Jobs, JobSets, Kubeflow training jobs, RayJobs, plain pods groups) by unsuspending them only when their full resource request fits in a <strong>ClusterQueue</strong>'s quota for some <strong>ResourceFlavor</strong> (e.g. "h200-on-demand", "h200-spot"). Namespaces submit through <strong>LocalQueues</strong>; ClusterQueues in a <strong>cohort</strong> lend and borrow unused quota; preemption reclaims it. Kueue also supports topology-aware scheduling (placing a workload within one rack or block) and provisioning requests to the cluster autoscaler. <strong>Volcano</strong> is an alternative batch <em>scheduler</em> (replacing the default scheduler for its pods) with gang scheduling, queues, fair share and job lifecycle policies, popular in HPC-style and Spark/Flink-on-Kubernetes deployments.</p>
+
+  <h3>3.11 Node autoscaling: Cluster Autoscaler and Karpenter</h3>
+  <p>The Cluster Autoscaler scales predefined node groups up when pods are unschedulable and down when nodes are underused. <strong>Karpenter</strong> instead provisions nodes directly from pending pods' requirements: a <strong>NodePool</strong> declares constraints (instance families, capacity types, zones, architectures), taints, limits (total GPUs) and a <strong>disruption</strong> policy (consolidation of underused nodes, expiry); a NodeClass describes the cloud-specific details (AMI, subnets). For GPUs, Karpenter's strengths are choosing the cheapest instance that fits, mixing spot and on-demand, and consolidating idle nodes; its risk is churn, so protect long-running training and warm inference pods with <code>karpenter.sh/do-not-disrupt</code> annotations and disruption budgets. GPU node start-up (instance boot, driver readiness, pulling a 10–20 GB image, loading weights) can take several minutes: plan headroom, use image pre-pulling or lazy-loading snapshotters, and keep weights on fast local or shared storage.</p>
+
+  <h3>3.12 LLM inference: prefill and decode</h3>
+  <p>Generating a response has two phases:</p>
+  <ul>
+    <li><strong>Prefill</strong>: the whole prompt is processed in one forward pass, in parallel across tokens. It is <strong>compute-bound</strong> (large matrix multiplications) and determines <strong>time to first token (TTFT)</strong>.</li>
+    <li><strong>Decode</strong>: tokens are generated one at a time; each step processes one new token per sequence but must read all model weights and the sequence's KV cache from HBM. For small batches it is <strong>memory-bandwidth-bound</strong>, and it determines <strong>inter-token latency (ITL)</strong> or time per output token (TPOT).</li>
+  </ul>
+  <p>Because decode reads the same weights for every sequence in a batch, batching many sequences amortises weight reads and raises throughput nearly linearly until compute or KV-cache memory runs out. Throughput (tokens per second per GPU) and latency (TTFT, ITL) trade off through batch size, which is why serving configuration starts from latency SLOs.</p>
+
+  <h3>3.13 The KV cache</h3>
+  <p>During attention, each token's key and value vectors for every layer are reused by all later tokens. Caching them (the <strong>KV cache</strong>) avoids recomputation, but its size grows linearly with sequence length and batch size and quickly rivals the weights (Section 6.2 computes it). KV-cache capacity is therefore what limits concurrency. Techniques that shrink it: grouped-query and multi-query attention (fewer KV heads, an architectural choice), KV-cache quantisation (FP8), sliding-window or hybrid attention layers, multi-head latent attention, and prefix sharing.</p>
+
+  <h3>3.14 Continuous batching</h3>
+  <p>Static batching waits for a batch to fill and runs all sequences until the longest finishes, wasting slots on finished sequences and delaying new arrivals. <strong>Continuous batching</strong> schedules at the granularity of a decode iteration: after every step, finished sequences leave and waiting requests join (their prefill is run, often chunked and mixed with decode steps). GPU slots stay full, and latency for new requests drops. All modern engines do this.</p>
+
+  <h3>3.15 PagedAttention and prefix caching</h3>
+  <p>Allocating each sequence a contiguous KV region sized for its maximum length wastes memory through fragmentation and over-reservation. <strong>PagedAttention</strong> splits the KV cache into fixed-size blocks (for example 16 tokens) and gives each sequence a <em>block table</em> mapping logical blocks to physical blocks, exactly like virtual memory page tables. Memory is allocated on demand, waste is limited to the last partial block, and blocks can be <strong>shared</strong> across sequences: parallel samples share their prompt, and with <strong>automatic prefix caching</strong> requests that start with the same tokens (a long system prompt, a shared document, earlier turns of a conversation) reuse cached blocks identified by a hash of their content, skipping that part of the prefill. SGLang's RadixAttention organises cached prefixes in a radix tree for the same effect. Prefix caching makes <em>prompt layout</em> a performance concern: put stable content first.</p>
+
+  <h3>3.16 Quantisation for inference</h3>
+  <ul>
+    <li><strong>Weight-only quantisation</strong> (INT4/INT8 with AWQ, GPTQ, or similar): weights stored in low precision and dequantised on the fly; reduces memory and speeds up memory-bound decode; activations stay in 16-bit.</li>
+    <li><strong>Weight and activation quantisation</strong> (FP8 W8A8, INT8 SmoothQuant): uses low-precision Tensor Core math, speeding up compute-bound prefill too.</li>
+    <li><strong>KV-cache quantisation</strong> (FP8): halves KV memory, doubling concurrency for long contexts.</li>
+    <li><strong>FP4</strong> (Blackwell): further halving with block-scaled formats.</li>
+  </ul>
+  <p>Always evaluate quality on your own tasks after quantising; degradation varies by model, method and task (Chapter 8.3).</p>
+
+  <h3>3.17 Speculative decoding</h3>
+  <p>Decode is memory-bound, so the GPU has spare compute while it reads weights. Speculative decoding exploits this: a cheap <strong>draft</strong> (a small model, extra prediction heads such as Medusa or EAGLE, or n-gram lookup from the prompt) proposes \( k \) tokens; the large <strong>target</strong> model verifies all \( k \) in one forward pass; tokens are accepted up to the first disagreement using a rejection-sampling rule that provably preserves the target model's output distribution. With a good acceptance rate, several tokens are produced per target pass, reducing latency by perhaps 2–3x at low batch sizes <span class="tag opinion">Opinion</span>. At high batch sizes the GPU is no longer idle and gains shrink or reverse.</p>
+
+  <h3>3.18 Inference engines</h3>
+  <ul>
+    <li><strong>vLLM</strong>: the most widely used open-source engine; PagedAttention, continuous batching, chunked prefill, prefix caching, many quantisation formats, tensor/pipeline/expert parallelism, speculative decoding, multi-LoRA, an OpenAI-compatible server and Prometheus metrics.</li>
+    <li><strong>SGLang</strong>: RadixAttention prefix caching, a fast scheduler, strong structured-output and multi-turn performance, and a frontend language for LLM programs.</li>
+    <li><strong>TensorRT-LLM</strong>: NVIDIA's library that compiles models into optimised engines with fused kernels, in-flight batching, FP8/FP4 and paged KV caches; typically the highest performance on NVIDIA hardware at the cost of a build step and less flexibility; served through Triton or NVIDIA Dynamo.</li>
+    <li><strong>Text Generation Inference (TGI)</strong>, <strong>llama.cpp</strong> (CPU and edge), <strong>Ollama</strong> (developer machines).</li>
+  </ul>
+  <p>Cluster-level layers sit above engines: <strong>KV-cache-aware routing</strong> (send a request to the replica that already holds its prefix), <strong>disaggregated prefill/decode</strong> (separate pools for compute-bound prefill and memory-bound decode, transferring KV caches between them), and the Kubernetes Gateway API Inference Extension for model-aware load balancing, as used by llm-d and KServe.</p>
+
+  <h3>3.19 Multi-LoRA serving</h3>
+  <p>LoRA fine-tuning (Chapter 8.3) produces small adapter matrices (megabytes to a few hundred megabytes) on top of a shared base model. Engines like vLLM can load many adapters at once and apply the right one per request inside the same batch (using specialised kernels such as Punica/S-LoRA-style batched LoRA). One GPU deployment can thus serve dozens of tenant- or task-specific models at nearly the cost of one, with the adapter selected by the <code>model</code> field of the API request.</p>
+
+  <h3>3.20 Distributed training: the parallelism strategies</h3>
+  <ul>
+    <li><strong>Data parallelism (DDP)</strong>: every GPU holds a full model replica and processes a different slice of the batch; gradients are averaged with all-reduce after the backward pass. Simple and efficient while the model, gradients and optimizer states fit on one GPU.</li>
+    <li><strong>Sharded data parallelism (ZeRO, FSDP)</strong>: like DDP, but optimizer states (ZeRO-1), gradients (ZeRO-2) and parameters (ZeRO-3 / FSDP full sharding) are partitioned across data-parallel ranks. Each layer's parameters are all-gathered just before use and freed after; gradients are reduce-scattered. Memory per GPU falls roughly with the number of GPUs, at the cost of more communication.</li>
+    <li><strong>Tensor parallelism (TP)</strong>: individual weight matrices are split across GPUs (Megatron splits the MLP's first matrix by columns and the second by rows so only one all-reduce per block is needed). Requires very fast interconnect: keep TP within an NVLink domain.</li>
+    <li><strong>Pipeline parallelism (PP)</strong>: consecutive layers are placed on different GPUs; micro-batches flow through stages. Communication is small (activations at stage boundaries) and works across nodes, but creates a pipeline <strong>bubble</strong> of idle time, reduced by more micro-batches and schedules such as 1F1B and interleaved stages.</li>
+    <li><strong>Sequence/context parallelism</strong>: split long sequences across GPUs for attention and activation memory (ring attention and related methods).</li>
+    <li><strong>Expert parallelism</strong>: for mixture-of-experts models, place different experts on different GPUs and route tokens with all-to-all communication.</li>
+  </ul>
+  <p>Large runs combine them ("3D" or "4D" parallelism): TP inside a node, PP across nodes, and data parallelism (often sharded) across groups of nodes. Supporting techniques: <strong>mixed precision</strong> (BF16 compute with FP32 master weights), <strong>activation checkpointing</strong> (recompute activations in the backward pass to save memory), gradient accumulation, and frequent, asynchronous, sharded <strong>checkpointing</strong> for failure recovery.</p>
+
+  <h3>3.21 NCCL and collective operations</h3>
+  <p>NCCL implements collectives over NVLink, PCIe, InfiniBand and RoCE: <strong>all-reduce</strong> (everyone ends with the sum), <strong>all-gather</strong> (everyone ends with all pieces), <strong>reduce-scatter</strong> (everyone ends with one summed piece), <strong>broadcast</strong> and <strong>all-to-all</strong>. Ring and tree algorithms are chosen by topology and message size. Practical knowledge: <code>NCCL_DEBUG=INFO</code> shows which transports were chosen (if you see sockets instead of IB or NVLink, performance will be terrible); <code>NCCL_IB_HCA</code> and related variables steer NIC selection; timeouts and hangs usually indicate a failed or slow rank, so set collective timeouts and watchdogs and treat the job as failed.</p>
+
+  <h3>3.22 Cost fundamentals</h3>
+  <p>GPU cost per useful output is <em>price per GPU-hour divided by useful work per GPU-hour</em>. Levers: price (on-demand, reserved or committed-use discounts, spot/preemptible at large discounts with interruption risk, neoclouds, owning hardware), utilisation (scheduling and packing, batching, autoscaling to zero for dev, MIG for small models), efficiency (quantisation, better engines, caching, smaller or distilled models, shorter prompts), and avoiding waste (idle reserved nodes, oversized instances, failed training runs without checkpoints). For LLM features, the alternative is per-token API pricing, which already embeds a provider's utilisation advantage; Section 6.7 builds the comparison.</p>
+</section>
+
+<section id="internals">
+  <h2>4. Internal Working</h2>
+
+  <h3>4.1 From a GPU request to a running container (device plugin path)</h3>
+  <ol>
+    <li>The NVIDIA device plugin DaemonSet starts on a GPU node, enumerates GPUs via NVML, and registers <code>nvidia.com/gpu</code> with the kubelet over a Unix socket. Its <code>ListAndWatch</code> stream reports device ids and health; the kubelet updates the node's capacity and allocatable counts.</li>
+    <li>A pod requests <code>nvidia.com/gpu: 1</code>. The scheduler filters nodes with enough allocatable GPUs (and matching tolerations and selectors) and binds the pod.</li>
+    <li>The kubelet's device manager picks device ids (with topology hints from the topology manager if configured) and calls the plugin's <code>Allocate</code>, receiving container edits: environment variables such as <code>NVIDIA_VISIBLE_DEVICES</code> or CDI device names.</li>
+    <li>The container runtime (containerd with the NVIDIA Container Toolkit, using CDI specifications) injects device nodes (<code>/dev/nvidia0</code>, <code>/dev/nvidiactl</code>, <code>/dev/nvidia-uvm</code>) and driver libraries into the container.</li>
+    <li>Inside, CUDA sees only the allocated GPU. If the GPU later becomes unhealthy (XID errors detected by the plugin), it is marked unhealthy and not allocated to new pods, but running pods are not automatically evicted; node problem detection and remediation do that.</li>
+  </ol>
+
+  <h3>4.2 The DRA path</h3>
+  <ol>
+    <li>The DRA driver's kubelet plugin publishes <code>ResourceSlice</code> objects describing each device with attributes and capacities.</li>
+    <li>A pod references a <code>ResourceClaimTemplate</code>; the control plane creates a <code>ResourceClaim</code> for the pod.</li>
+    <li>The scheduler's DRA plugin evaluates the claim's CEL selectors against ResourceSlices on candidate nodes, finds a satisfying set of devices (considering constraints and existing allocations), and records the allocation in the claim's status while binding the pod. Because allocation happens inside scheduling, the decision accounts for devices and other resources together.</li>
+    <li>The kubelet calls the driver's <code>NodePrepareResources</code>, which configures the device (e.g. creates a MIG partition or sets sharing mode) and returns CDI device ids that the runtime injects.</li>
+    <li>When the pod ends, <code>NodeUnprepareResources</code> cleans up and the claim is deallocated (or retained, for shared claims, until no pod uses it).</li>
+  </ol>
+
+  <h3>4.3 Kueue admission</h3>
+  <ol>
+    <li>A Job is created with the label <code>kueue.x-k8s.io/queue-name: team-a</code>. Kueue's webhook sets it to <code>suspend: true</code> and creates a <code>Workload</code> object summarising its pod sets and total requests.</li>
+    <li>The Workload enters the LocalQueue's ClusterQueue, ordered by priority and creation time (strict FIFO or best-effort FIFO).</li>
+    <li>Kueue tries to fit the whole Workload into the ClusterQueue's quota, flavor by flavor (e.g. first <code>h200-reserved</code>, then <code>h200-spot</code>), borrowing unused quota from its cohort if allowed. If it fits, the Workload is <em>admitted</em>: Kueue injects node selectors and tolerations for the chosen flavor and unsuspends the Job.</li>
+    <li>The Job controller creates pods; the scheduler places them (and, with topology-aware scheduling, Kueue has already chosen a topology domain). If nodes are missing, Karpenter or the cluster autoscaler provisions them; Kueue can also wait for a provisioning request to succeed before admitting.</li>
+    <li>If a higher-priority Workload needs quota that is lent out, Kueue preempts borrowers, which are suspended (pods deleted) and requeued. Training code must therefore checkpoint and resume.</li>
+  </ol>
+
+  <h3>4.4 Inside a vLLM engine step</h3>
+  <p>The engine runs a loop. Each iteration, the <strong>scheduler</strong> decides which requests run: it continues running decode sequences, admits waiting requests if KV blocks are available (allocating blocks for their prompts, reusing cached prefix blocks found by hash), and splits long prompts into chunks (chunked prefill) so that a 30,000-token prompt does not stall everyone's decode for hundreds of milliseconds. A token budget per step bounds the work. If KV blocks run out mid-generation, the scheduler <strong>preempts</strong> the lowest-priority sequences (freeing their blocks and recomputing later), which shows up as a spike in latency and a preemption counter. The <strong>model runner</strong> builds a batch with each sequence's block table, executes the forward pass with paged attention kernels (often captured as CUDA graphs for small batches to remove launch overhead), samples next tokens, appends them, and allocates new blocks as sequences cross block boundaries. Detokenised output streams back through the API server. In recent versions the engine core runs in a separate process from the API server, and scheduling and input preparation overlap with GPU execution <span class="tag version">Version-sensitive · checked Nov 2026</span>.</p>
+<pre class="ascii">
+ block tables (logical -&gt; physical)      physical KV blocks in HBM (16 tokens each)
+ sequence A: [A0, A1, A2, A3]             +----+----+----+----+----+----+----+----+----+
+ sequence B: [P0, P1, B2, B3]             | A0 | B2 | P0 | A3 | B3 | P1 | A2 | C2 | A1 |
+ sequence C: [P0, P1, C2]                 +----+----+----+----+----+----+----+----+----+
+ P0, P1 hold a shared system prompt: one physical copy, reference count 2 (B and C)
+</pre>
+  <p>The diagram shows non-contiguous allocation and shared blocks with reference counts: B and C started with the same system prompt, so C's prefill skipped the first 32 tokens and points at B's blocks. When B finishes, its private blocks return to the free list immediately; shared prefix blocks remain cached (evictable by LRU) for future requests with the same prefix.</p>
+
+  <h3>4.5 Ring all-reduce step by step</h3>
+  <p>With \( N \) GPUs each holding a gradient buffer of \( S \) bytes, ring all-reduce splits the buffer into \( N \) chunks. In the <strong>reduce-scatter</strong> phase (\( N-1 \) steps), each GPU sends one chunk to its right neighbour and adds the chunk received from its left neighbour; after \( N-1 \) steps each GPU holds the full sum of one chunk. In the <strong>all-gather</strong> phase (\( N-1 \) more steps), the summed chunks circulate until everyone has all of them. Each GPU sends \( 2(N-1)/N \cdot S \) bytes in total, nearly independent of \( N \), which is why the ring is bandwidth-optimal; latency grows with \( N \), which is why NCCL switches to tree algorithms for small messages and large rings.</p>
+
+  <h3>4.6 FSDP's forward and backward</h3>
+  <p>With full sharding over \( N \) ranks, each rank stores \( 1/N \) of every parameter (flat-sharded per parameter in FSDP2, represented as a <code>DTensor</code>). Forward pass, per wrapped unit (typically a transformer block): <strong>all-gather</strong> the unit's parameters, compute, then free the gathered copy (keeping only the shard). Backward pass: all-gather the parameters again, compute gradients, then <strong>reduce-scatter</strong> gradients so each rank keeps the summed gradient for its shard; free the full gradients. The optimizer steps only on local shards. FSDP <em>prefetches</em> the next unit's all-gather while the current one computes, overlapping communication with computation. Communication volume is about 1.5x that of DDP (an extra all-gather), traded for a memory footprint that shrinks with \( N \).</p>
+
+  <h3>4.7 What happens when a GPU fails mid-training</h3>
+  <p>A GPU XID error, an ECC failure, a NIC flap or a hung kernel stalls a collective; other ranks block until NCCL's timeout fires; the job fails. Robust setups: a watchdog detects stalls quickly; <code>torchrun</code> elastic agents restart all workers (from the last checkpoint) with a restart budget; the failed node is cordoned and replaced (node health checks, DCGM diagnostics); the job resumes. Recovery cost is time since the last checkpoint plus restart time, multiplied by the number of GPUs, which is why large runs checkpoint frequently and asynchronously (writing shards to local NVMe then uploading in the background). The Llama 3 report (Section 9) gives a sense of the failure rates involved.</p>
+</section>
+
+<section id="architecture">
+  <h2>5. Architecture</h2>
+
+  <h3>5.1 A Kubernetes cluster for AI workloads</h3>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart TB
+  subgraph CP["Control plane (Kubernetes 1.37)"]
+    API["kube-apiserver"]
+    SCH["kube-scheduler with DRA plugin"]
+    KQ["Kueue: queues, quotas, gang admission"]
+    KP["Karpenter: NodePools for GPU types"]
+    KD["KEDA: queue-depth autoscaling"]
+  end
+  subgraph CPU["CPU node pool"]
+    SVC["Spring Boot services, gateways, Prometheus"]
+  end
+  subgraph INF["GPU inference pool: H200, tainted"]
+    V1["vLLM replica 1 (TP=2)"]
+    V2["vLLM replica 2 (TP=2)"]
+    OP1["GPU Operator: driver, toolkit, DRA driver, DCGM exporter"]
+  end
+  subgraph TRN["GPU training pool: B200, tainted, one placement group"]
+    T1["torchrun worker 0..N (FSDP)"]
+    OP2["GPU Operator, NCCL over InfiniBand"]
+  end
+  API --> SCH
+  KQ -->|"unsuspend admitted Jobs"| API
+  SCH -->|"pending pods"| KP
+  KP -->|"provision nodes"| INF
+  KP -->|"provision nodes"| TRN
+  KD -->|"scale replicas"| API
+  SVC -->|"OpenAI-compatible HTTP"| V1
+  SVC --> V2
+</pre>
+<figcaption>Figure 10.11 — Separate node pools for general services, latency-sensitive inference and throughput-oriented training, with admission, scheduling and provisioning layered on the control plane.</figcaption>
+</figure>
+  <p><strong>Reading the diagram:</strong> the three pools have different economics and scheduling needs. The CPU pool is ordinary. The inference pool is tainted, spread across zones for availability, scaled by KEDA on queue depth, and provisioned by Karpenter with on-demand or reserved capacity because cold starts are slow. The training pool is tainted, packed into one placement group or rack for interconnect locality, admitted job-by-job by Kueue so that a job starts only when all its GPUs are available, and can use spot capacity if jobs checkpoint. The GPU Operator on every GPU node installs the driver stack, the DRA driver (or device plugin), and the DCGM exporter whose metrics feed both alerting and cost dashboards.</p>
+
+  <h3>5.2 Allocating a GPU with DRA</h3>
+<figure class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  participant DRV as NVIDIA DRA driver
+  participant API as API server
+  participant SCH as kube-scheduler
+  participant KL as kubelet
+  participant RT as containerd
+  DRV->>API: publish ResourceSlice with GPUs, attributes, memory
+  API->>API: create ResourceClaim from pod template
+  SCH->>API: read claim selectors and ResourceSlices
+  SCH->>SCH: evaluate CEL selectors, pick node and devices
+  SCH->>API: write allocation to claim status, bind pod
+  KL->>DRV: NodePrepareResources for the claim
+  DRV-->>KL: CDI device ids, sharing or MIG config applied
+  KL->>RT: create container with CDI devices
+  Note over KL,DRV: on pod deletion NodeUnprepareResources releases the devices
+</pre>
+<figcaption>Figure 10.12 — The Dynamic Resource Allocation flow from published devices to a running container.</figcaption>
+</figure>
+  <p><strong>Reading the diagram:</strong> the driver advertises what exists; the claim says what is needed; the scheduler matches them using structured, typed attributes, so it can reason about devices the way it reasons about CPU and memory, without calling the driver during scheduling. Only after binding does the node-local part of the driver configure the hardware. Compared with the device plugin model, the selection logic moved from node labels and naming conventions into the claim itself, which is what makes requests like "any GPU with at least 80 GiB, preferring B200" expressible.</p>
+
+  <h3>5.3 Serving LLMs on Kubernetes</h3>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  APP["Java services (Spring AI or RestClient)"] --> GW["Inference gateway: auth, rate limits, model routing"]
+  GW -->|"prefix and load aware routing"| R1["vLLM replica A"]
+  GW --> R2["vLLM replica B"]
+  GW --> R3["vLLM replica C"]
+  OBJ[("Object store or PVC: base weights and LoRA adapters")] --> R1
+  OBJ --> R2
+  OBJ --> R3
+  R1 --> PROM[("Prometheus: queue depth, KV usage, TTFT, ITL")]
+  R2 --> PROM
+  R3 --> PROM
+  PROM --> KEDA["KEDA ScaledObject"]
+  KEDA -->|"replicas"| DEP["vLLM Deployment"]
+  DCGM["DCGM exporter"] --> PROM
+</pre>
+<figcaption>Figure 10.13 — An LLM serving stack: gateway, engine replicas, shared weights, and queue-depth autoscaling.</figcaption>
+</figure>
+  <p><strong>Reading the diagram:</strong> clients never talk to engine pods directly. The gateway authenticates, enforces per-tenant token rate limits, maps the requested model or LoRA adapter to a pool, and routes with awareness of each replica's queue and cached prefixes (plain round-robin destroys prefix-cache hit rates and balances poorly because request costs vary by orders of magnitude). Each replica loads weights from a shared, fast source at start-up. Autoscaling is driven by engine metrics (waiting requests, KV-cache usage), not CPU. DCGM metrics sit alongside for utilisation and cost reporting.</p>
+
+  <h3>5.4 Combining parallelism for training</h3>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart TB
+  subgraph DP0["Data-parallel replica 0 (FSDP shard group)"]
+    subgraph N0["Node 0: pipeline stage 0, layers 1 to 40"]
+      G0["GPU 0..7: tensor parallel group over NVLink"]
+    end
+    subgraph N1["Node 1: pipeline stage 1, layers 41 to 80"]
+      G1["GPU 0..7: tensor parallel group over NVLink"]
+    end
+    N0 -->|"activations over InfiniBand"| N1
+  end
+  subgraph DP1["Data-parallel replica 1"]
+    N2["Node 2: stage 0"] --> N3["Node 3: stage 1"]
+  end
+  DP0 <-->|"gradient reduce-scatter and all-gather per stage"| DP1
+</pre>
+<figcaption>Figure 10.14 — 3D parallelism: tensor parallel inside a node, pipeline parallel across nodes, data parallel across replicas.</figcaption>
+</figure>
+  <p><strong>Reading the diagram:</strong> communication intensity decides placement. Tensor parallelism exchanges activations inside every layer, so it stays within the NVLink domain. Pipeline parallelism sends only boundary activations once per micro-batch, so it tolerates the network between nodes. Data parallelism synchronises gradients once per step and can be overlapped with backward computation, so it spans the most distant ranks. A scheduler that splits a tensor-parallel group across nodes, or places pipeline stages in different racks, silently multiplies step time, which is why training pods need topology-aware placement.</p>
+</section>
+
+<section id="math">
+  <h2>6. Math: Memory, Throughput, Training Compute and Cost</h2>
+
+  <h3>6.1 Weight memory</h3>
+  <p>Intuition: every parameter must sit in GPU memory in some number format. Memory for weights is</p>
+  \[ M_{\text{weights}} = N_{\text{params}} \times b \]
+  <p>where \( b \) is bytes per parameter (2 for BF16, 1 for FP8/INT8, about 0.5 plus scale overhead for INT4). A 70-billion-parameter model needs 140 GB in BF16, 70 GB in FP8, and roughly 35–40 GB in INT4. An 8B model needs 16 GB in BF16. Add a few gigabytes for activations, CUDA graphs and the framework.</p>
+
+  <h3>6.2 KV-cache memory</h3>
+  <p>Each token stores a key and a value vector for each layer and each KV head:</p>
+  \[ M_{\text{KV per token}} = 2 \times L \times n_{\text{kv}} \times d_{\text{head}} \times b_{\text{kv}} \]
+  <p>For a 70B-class model with \( L = 80 \) layers, \( n_{\text{kv}} = 8 \) KV heads (grouped-query attention) and \( d_{\text{head}} = 128 \), in BF16: \( 2 \times 80 \times 8 \times 128 \times 2 = 327{,}680 \) bytes, i.e. 320 KiB per token. For an 8B-class model (\( L = 32 \), \( n_{\text{kv}} = 8 \), \( d_{\text{head}} = 128 \)): 128 KiB per token. Had the 70B model used full multi-head attention with 64 KV heads, it would need 2.5 MiB per token, eight times more, which is why GQA is universal in modern LLMs.</p>
+  <p><strong>Worked capacity example</strong> <span class="tag illus">Illustrative</span>: serve the 70B model with FP8 weights on two H200s (2 × 141 GB = 282 GB) with tensor parallelism 2 and <code>gpu-memory-utilization 0.90</code>: usable ≈ 254 GB; weights 70 GB; reserve ≈ 10 GB for activations and graphs; KV budget ≈ 174 GB. With BF16 KV that holds \( 174 \times 10^9 / 327{,}680 \approx 531{,}000 \) tokens; with FP8 KV, about 1.06 million. If an average active sequence holds 4,000 tokens (prompt plus generated), the replica supports roughly 130 concurrent sequences with BF16 KV or 265 with FP8 KV. With BF16 weights (140 GB) the KV budget would fall to about 104 GB and concurrency to about 80: quantising weights here buys more concurrency than it saves in memory.</p>
+
+  <h3>6.3 Why decode is memory-bound, and the batch size where it stops being so</h3>
+  <p>In one decode step with batch size \( B \), each weight (2 bytes in BF16) is read once and used in about \( 2B \) floating-point operations (a multiply and an add per sequence). Arithmetic intensity is therefore about \( B \) FLOPs per byte. An H100 or H200 offers roughly 990 dense BF16 TFLOP/s; with 4.8 TB/s (H200), the roofline ridge is \( 990 / 4.8 \approx 206 \) FLOPs per byte. Below a batch of roughly 200 sequences, decode is bandwidth-bound, so time per step is approximately bytes read divided by bandwidth <span class="tag version">Version-sensitive · checked Nov 2026</span>.</p>
+  <p><strong>Worked</strong>: 70B BF16 weights split over 2 GPUs (TP=2): each GPU reads 70 GB per step, taking \( 70 / 4800 \approx 14.6 \) ms. A single stream therefore cannot exceed about 68 tokens per second. With 64 sequences averaging 2,000 tokens of context, each step also reads their KV caches: \( 64 \times 2000 \times 327{,}680 \approx 41.9 \) GB, 21 GB per GPU, another 4.4 ms. Step time ≈ 19 ms, so aggregate throughput ≈ \( 64 / 0.019 \approx 3{,}370 \) tokens per second, while each user sees about 53 tokens per second. Batching multiplied throughput fifty-fold for a 20% latency cost: that is the economics of LLM serving. (Real numbers are lower due to communication and kernel overheads; treat these as upper bounds.)</p>
+
+  <h3>6.4 Training memory</h3>
+  <p>Mixed-precision training with Adam keeps, per parameter: BF16 weights (2 bytes), BF16 gradients (2), FP32 master weights (4), and two FP32 Adam moments (4 + 4): 16 bytes per parameter before activations.</p>
+  \[ M_{\text{train}} \approx 16\,N + M_{\text{activations}} \]
+  <p>A 7B model needs about 112 GB of model state, more than one H100. Fully sharded over 8 GPUs (ZeRO-3 / FSDP), that is 14 GB per GPU plus activations; a 70B model's 1.12 TB of state over 64 GPUs is 17.5 GB per GPU. Activations depend on batch size, sequence length and checkpointing; activation checkpointing trades roughly one extra forward pass (about 33% more compute) for a large reduction.</p>
+
+  <h3>6.5 Training compute and time</h3>
+  <p>A widely used approximation for dense transformers is about 6 FLOPs per parameter per training token (2 forward, 4 backward):</p>
+  \[ C \approx 6\,N\,D \]
+  <p><strong>Worked</strong> <span class="tag illus">Illustrative</span>: a 7B model trained on 2 trillion tokens needs \( 6 \times 7\times10^{9} \times 2\times10^{12} = 8.4\times10^{22} \) FLOPs. At 40% MFU on H100s (989 dense BF16 TFLOP/s peak, so 396 TFLOP/s achieved), that is \( 8.4\times10^{22} / 3.96\times10^{14} \approx 2.1\times10^{8} \) GPU-seconds ≈ 59,000 GPU-hours: about 9.6 days on 256 GPUs, or roughly $150,000 at $2.50 per GPU-hour, before failures, restarts, evaluation and the experiments that preceded the final run. Fine-tuning is far cheaper: \( D \) is millions, not trillions, of tokens.</p>
+
+  <h3>6.6 Communication costs</h3>
+  <p>Ring all-reduce sends \( 2\frac{N-1}{N} S \) bytes per GPU. For data-parallel training of a 7B model, BF16 gradients are \( S = 14 \) GB. Within one 8-GPU node over NVLink (about 450 GB/s per direction on H100-class systems): \( 2 \times \tfrac{7}{8} \times 14 / 450 \approx 54 \) ms. Across 128 GPUs limited by 400 Gb/s (50 GB/s) NICs: \( 2 \times \tfrac{127}{128} \times 14 / 50 \approx 0.56 \) s per step, which must be overlapped with backward computation (DDP buckets gradients and starts all-reduce while later layers still compute) or the step slows dramatically.</p>
+  <p>Pipeline parallelism's bubble fraction with \( p \) stages and \( m \) micro-batches per step (GPipe or 1F1B schedules) is</p>
+  \[ \text{bubble} = \frac{p - 1}{m + p - 1} \]
+  <p>With \( p = 8 \) and \( m = 32 \): \( 7/39 \approx 18\% \) idle time; with \( m = 128 \): 5%. More micro-batches shrink the bubble but increase activation memory, which interleaved schedules mitigate.</p>
+
+  <h3>6.7 API versus self-hosting: a break-even calculation</h3>
+  <p><span class="tag illus">Illustrative</span> All self-hosting numbers below are assumptions chosen to show the method; substitute your own measured throughput and negotiated prices. API list prices are those given for reference <span class="tag version">Version-sensitive · checked Nov 2026</span>.</p>
+  <p><strong>Workload unit.</strong> Define one unit \( W \) as 1 million output tokens plus 4 million input tokens (a 4:1 input-to-output ratio typical of RAG and chat with context). API cost per unit, at prices per million tokens (input/output):</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Model</th><th>Price (in / out)</th><th>Cost per \( W \)</th></tr></thead>
+    <tbody>
+      <tr><td>claude-opus-5-5</td><td>$4 / $20</td><td>\( 4 \times 4 + 20 = \$36 \)</td></tr>
+      <tr><td>claude-sonnet-5-5</td><td>$2 / $10</td><td>\( 4 \times 2 + 10 = \$18 \)</td></tr>
+      <tr><td>claude-haiku-5-5</td><td>$0.10 / $0.50</td><td>\( 4 \times 0.10 + 0.50 = \$0.90 \)</td></tr>
+    </tbody>
+  </table></div>
+  <p><strong>Self-hosting assumptions.</strong></p>
+  <ul>
+    <li>Option S (small): an 8B-class open model on 1 × H100 at $2.50 per GPU-hour = $1,825 per month (730 hours). Measured sustained capacity at the latency SLO: 1,500 output tokens/s with the accompanying 6,000 input tokens/s. Average utilisation of that capacity over the month: 60% (traffic has peaks and troughs). Monthly capacity: \( 1500 \times 0.6 \times 2{,}628{,}000\ \text{s} \approx 2.37 \times 10^{9} \) output tokens ≈ 2,365 \( W \). Marginal cost ≈ \( 1825 / 2365 \approx \$0.77 \) per \( W \).</li>
+    <li>Option L (large): a 70B-class model in FP8 on 2 × H200 at $4.00 per GPU-hour = $5,840 per month per replica; sustained 1,000 output tokens/s at SLO, 60% utilisation: ≈ 1,577 \( W \) per month per replica; marginal ≈ \$3.70 per \( W \).</li>
+    <li>Fixed costs: 0.25 of an engineer for operations, upgrades, evaluation and on-call at a loaded $240,000 per year = $5,000 per month; and at least 2 replicas for availability regardless of load.</li>
+  </ul>
+  <p><strong>Break-even, Option L versus the mid-tier API.</strong> For volume \( V \) units per month (within two replicas' capacity of 3,154 \( W \)): self-hosted cost \( = 5{,}000 + 2 \times 5{,}840 = \$16{,}680 \); API cost \( = 18V \). Break-even at \( V^{*} = 16{,}680 / 18 \approx 927\ W \) per month, i.e. about 0.93 billion output tokens plus 3.7 billion input tokens per month (roughly 31 million output tokens per day). At 3,000 \( W \), self-hosting costs \$16,680 against \$54,000 for the API. Against the premium tier (\$36 per \( W \)) break-even is about 463 \( W \).</p>
+  <p><strong>Break-even, Option S versus the small API model.</strong> Minimum self-hosted cost \( = 5{,}000 + 2 \times 1{,}825 = \$8{,}650 \) for up to 4,730 \( W \), where the API would cost \( 0.90 \times 4{,}730 = \$4{,}257 \). Beyond that, each extra unit costs \$0.77 self-hosted versus \$0.90 via API, a margin of \$0.13, so break-even is near \( 5{,}000 / 0.13 \approx 38{,}000\ W \) per month (38 billion output tokens), requiring around 16 GPUs at the assumed utilisation. In practice, a well-priced small API model is very hard to beat on cost alone.</p>
+  <p><strong>What the numbers do not include</strong> <span class="tag opinion">Opinion</span>: (1) <em>quality parity</em>: the comparison only makes sense if the self-hosted model meets your evaluation bar for the task, which must be measured, not assumed; (2) API-side discounts such as prompt caching and batch processing, which can lower effective API prices substantially for repetitive prefixes or offline jobs; (3) self-hosting benefits that are not cost: data residency, custom fine-tunes, latency control, independence from provider changes; (4) utilisation risk: at 30% utilisation instead of 60%, self-hosted marginal costs double; (5) engineering opportunity cost. The method generalises: <em>break-even volume = fixed self-hosting cost / (API price per unit − self-hosted marginal cost per unit)</em>, with the marginal cost computed at a realistic utilisation.</p>
+</section>
+
+<section id="code">
+  <h2>7. Code and Configuration</h2>
+  <p>All manifests target Kubernetes 1.37 with the NVIDIA GPU Operator; API versions and flags of fast-moving projects (Kueue, Karpenter, vLLM, the NVIDIA DRA driver) should be checked against the versions you deploy <span class="tag version">Version-sensitive · checked Nov 2026</span>.</p>
+
+  <h3>7.1 A capacity and cost calculator</h3>
+<pre data-file="capacity.py"><code class="language-python">"""Back-of-envelope sizing for LLM serving and training, plus API vs self-host break-even."""
+from dataclasses import dataclass
+
+GB = 1e9
+SECONDS_PER_MONTH = 730 * 3600
+
+
+@dataclass
+class Model:
+    params_b: float      # billions of parameters
+    layers: int
+    kv_heads: int
+    head_dim: int
+
+    def weight_bytes(self, bytes_per_param: float) -&gt; float:
+        return self.params_b * 1e9 * bytes_per_param
+
+    def kv_bytes_per_token(self, kv_bytes: float = 2) -&gt; float:
+        return 2 * self.layers * self.kv_heads * self.head_dim * kv_bytes
+
+
+def serving_capacity(m: Model, gpus: int, gpu_mem_gb: float, weight_bpp: float,
+                     kv_bytes: float, avg_seq_tokens: int, util: float = 0.90,
+                     overhead_gb: float = 10) -&gt; dict:
+    usable = gpus * gpu_mem_gb * GB * util
+    kv_budget = usable - m.weight_bytes(weight_bpp) - overhead_gb * GB
+    if kv_budget &lt;= 0:
+        return {"fits": False}
+    tokens = kv_budget / m.kv_bytes_per_token(kv_bytes)
+    return {"fits": True, "kv_budget_gb": round(kv_budget / GB, 1),
+            "kv_tokens": int(tokens), "concurrent_seqs": int(tokens // avg_seq_tokens)}
+
+
+def decode_step_ms(m: Model, tp: int, bw_tb_s: float, weight_bpp: float,
+                   batch: int, avg_ctx: int, kv_bytes: float = 2) -&gt; dict:
+    per_gpu_bytes = (m.weight_bytes(weight_bpp)
+                     + batch * avg_ctx * m.kv_bytes_per_token(kv_bytes)) / tp
+    step_s = per_gpu_bytes / (bw_tb_s * 1e12)
+    return {"step_ms": round(step_s * 1e3, 1),
+            "per_stream_tok_s": round(1 / step_s, 1),
+            "aggregate_tok_s": round(batch / step_s)}
+
+
+def training(params_b: float, tokens_t: float, peak_tflops: float, mfu: float,
+             gpus: int, usd_per_gpu_hour: float) -&gt; dict:
+    flops = 6 * params_b * 1e9 * tokens_t * 1e12
+    gpu_hours = flops / (peak_tflops * 1e12 * mfu) / 3600
+    return {"state_gb_unsharded": 16 * params_b, "gpu_hours": round(gpu_hours),
+            "days": round(gpu_hours / gpus / 24, 1), "usd": round(gpu_hours * usd_per_gpu_hour)}
+
+
+def break_even(api_usd_per_unit: float, fixed_usd: float, replica_usd: float,
+               replica_units: float, min_replicas: int = 2) -&gt; float:
+    """Smallest monthly volume (units) where self-hosting is no more expensive than the API."""
+    v = 1.0
+    while v &lt; 1e7:
+        replicas = max(min_replicas, -(-v // replica_units))
+        if fixed_usd + replicas * replica_usd &lt;= api_usd_per_unit * v:
+            return v
+        v *= 1.01
+    return float("inf")
+
+
+if __name__ == "__main__":
+    llama70 = Model(70, layers=80, kv_heads=8, head_dim=128)
+    print("KV per token (KiB):", llama70.kv_bytes_per_token() / 1024)                 # 320.0
+    print(serving_capacity(llama70, 2, 141, weight_bpp=1, kv_bytes=2, avg_seq_tokens=4000))
+    print(serving_capacity(llama70, 2, 141, weight_bpp=1, kv_bytes=1, avg_seq_tokens=4000))
+    print(decode_step_ms(llama70, tp=2, bw_tb_s=4.8, weight_bpp=2, batch=64, avg_ctx=2000))
+    print(training(7, 2, peak_tflops=989, mfu=0.40, gpus=256, usd_per_gpu_hour=2.5))
+
+    unit = lambda p_in, p_out: 4 * p_in + p_out            # 4M input + 1M output tokens
+    replica_units = 1000 * 0.6 * SECONDS_PER_MONTH / 1e6     # option L capacity in units
+    for name, price in {"opus": unit(4, 20), "sonnet": unit(2, 10), "haiku": unit(0.10, 0.50)}.items():
+        be = break_even(price, fixed_usd=5000, replica_usd=2 * 4.0 * 730, replica_units=replica_units)
+        print(f"{name:7s} ${price:6.2f}/unit  break-even vs self-hosted 70B: {be:,.0f} units/month")
+</code></pre>
+  <p>The script reproduces Section 6 and makes the assumptions explicit parameters. Its most useful output in a design review is sensitivity: rerun with utilisation 0.3 instead of 0.6, or with a measured throughput instead of an assumed one, and watch how far the break-even point moves. For the Haiku-class price the loop reports no break-even below its search limit, because the per-unit self-hosted cost for a 70B model exceeds the API price at any volume.</p>
+
+  <h3>7.2 Requesting GPUs with the device plugin</h3>
+<pre data-file="gpu-pod.yaml"><code class="language-yaml">apiVersion: v1
+kind: Pod
+metadata:
+  name: cuda-check
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    nvidia.com/gpu.product: NVIDIA-H200        # label set by GPU feature discovery
+  tolerations:
+    - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+  containers:
+    - name: check
+      image: nvcr.io/nvidia/cuda:12.8.0-base-ubuntu24.04
+      command: ["nvidia-smi", "-L"]
+      resources:
+        limits:
+          nvidia.com/gpu: 1                     # integer only; requests default to limits
+</code></pre>
+
+  <h3>7.3 Requesting GPUs with Dynamic Resource Allocation</h3>
+<pre data-file="dra.yaml"><code class="language-yaml"># DeviceClass is normally installed by the NVIDIA DRA driver; shown for completeness.
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: gpu.nvidia.com
+spec:
+  selectors:
+    - cel:
+        expression: device.driver == "gpu.nvidia.com"
+---
+# One claim per pod: a GPU with at least 120 GiB that is an H200 or B200.
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: big-gpu
+  namespace: llm
+spec:
+  spec:
+    devices:
+      requests:
+        - name: gpu
+          exactly:
+            deviceClassName: gpu.nvidia.com
+            count: 1
+            selectors:
+              - cel:
+                  expression: &gt;-
+                    device.capacity["gpu.nvidia.com"].memory.compareTo(quantity("120Gi")) &gt;= 0
+                    &amp;&amp; device.attributes["gpu.nvidia.com"].productName.matches("H200|B200")
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: embedder
+  namespace: llm
+spec:
+  tolerations:
+    - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+  resourceClaims:
+    - name: gpu
+      resourceClaimTemplateName: big-gpu
+  containers:
+    - name: server
+      image: registry.example.com/embedder:1.4.0
+      resources:
+        claims:
+          - name: gpu                           # this container gets the claimed device
+    - name: sidecar-profiler
+      image: registry.example.com/profiler:0.9
+      resources:
+        claims:
+          - name: gpu                           # same claim: explicit sharing within the pod
+</code></pre>
+  <p>Compared with Section 7.2, the device choice moved from a node label to a typed predicate on the device itself, and sharing between containers is explicit. Attribute and capacity names are defined by the driver; list them with <code>kubectl get resourceslices -o yaml</code> on your cluster before writing selectors. A standalone <code>ResourceClaim</code> (instead of a template) can be referenced by several pods to share one device across them, with the driver configuring time-slicing or MPS as specified in the claim's <code>config</code>.</p>
+
+  <h3>7.4 Sharing GPUs: time-slicing and MIG with the GPU Operator</h3>
+<pre data-file="sharing.yaml"><code class="language-yaml"># Time-slicing: advertise each GPU as 4 schedulable replicas (no memory isolation!).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: time-slicing-config
+  namespace: gpu-operator
+data:
+  dev-pool: |-
+    version: v1
+    sharing:
+      timeSlicing:
+        renameByDefault: true        # advertise nvidia.com/gpu.shared to make sharing visible
+        resources:
+          - name: nvidia.com/gpu
+            replicas: 4
+# Apply:  kubectl patch clusterpolicies.nvidia.com/cluster-policy --type merge \
+#   -p '{"spec":{"devicePlugin":{"config":{"name":"time-slicing-config"}}}}'
+#         kubectl label node gpu-dev-1 nvidia.com/device-plugin.config=dev-pool
+---
+# MIG (mixed strategy): partition a node's GPUs, then request a profile by name.
+#   kubectl label node gpu-inf-7 nvidia.com/mig.config=all-1g.18gb --overwrite
+apiVersion: v1
+kind: Pod
+metadata:
+  name: small-model
+spec:
+  tolerations:
+    - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+  containers:
+    - name: server
+      image: registry.example.com/small-model:2.0
+      resources:
+        limits:
+          nvidia.com/mig-1g.18gb: 1     # one hardware-isolated slice (profile names vary by GPU)
+</code></pre>
+  <p>Use time-slicing for development pools and notebooks, where isolation does not matter and density does; use MIG for production multi-tenancy of small models, where one tenant must not be able to exhaust another's memory. Profile names depend on the GPU model (e.g. <code>1g.10gb</code> on H100 80 GB); list valid ones with <code>nvidia-smi mig -lgip</code>.</p>
+
+  <h3>7.5 GPU node pools with Karpenter (AWS)</h3>
+<pre data-file="karpenter-gpu.yaml"><code class="language-yaml">apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: gpu-inference
+spec:
+  template:
+    metadata:
+      labels: {workload: llm-inference}
+    spec:
+      nodeClassRef: {group: karpenter.k8s.aws, kind: EC2NodeClass, name: gpu}
+      requirements:
+        - {key: karpenter.k8s.aws/instance-family, operator: In, values: ["p5e", "p5en"]}   # H200
+        - {key: karpenter.sh/capacity-type, operator: In, values: ["on-demand", "reserved"]}
+        - {key: topology.kubernetes.io/zone, operator: In, values: ["us-east-1a", "us-east-1b"]}
+      taints:
+        - {key: nvidia.com/gpu, value: "present", effect: NoSchedule}
+      expireAfter: 720h
+  limits:
+    nvidia.com/gpu: "32"                 # hard ceiling on spend
+  disruption:
+    consolidationPolicy: WhenEmpty       # never evict running inference pods to repack
+    consolidateAfter: 30m
+    budgets: [{nodes: "1"}]
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: gpu-training-spot
+spec:
+  template:
+    metadata:
+      labels: {workload: training}
+    spec:
+      nodeClassRef: {group: karpenter.k8s.aws, kind: EC2NodeClass, name: gpu}
+      requirements:
+        - {key: karpenter.k8s.aws/instance-family, operator: In, values: ["p5", "p5e"]}
+        - {key: karpenter.sh/capacity-type, operator: In, values: ["spot"]}
+      taints:
+        - {key: nvidia.com/gpu, value: "present", effect: NoSchedule}
+        - {key: workload, value: "training", effect: NoSchedule}
+  limits:
+    nvidia.com/gpu: "128"
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 5m
+---
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: gpu
+spec:
+  amiSelectorTerms: [{alias: bottlerocket@latest}]   # selects the NVIDIA variant for GPU instances
+  role: KarpenterNodeRole-ml
+  subnetSelectorTerms: [{tags: {karpenter.sh/discovery: ml-cluster}}]
+  securityGroupSelectorTerms: [{tags: {karpenter.sh/discovery: ml-cluster}}]
+  blockDeviceMappings:
+    - deviceName: /dev/xvdb
+      ebs: {volumeSize: 500Gi, volumeType: gp3, throughput: 1000}   # room for large images and weights
+</code></pre>
+  <p>Inference uses on-demand or reserved capacity and only consolidates empty nodes, because evicting a warm LLM replica costs minutes of capacity. Training uses spot with a second taint so that only jobs that explicitly tolerate interruption land there. The <code>limits</code> stanza is your spend circuit breaker. Instance families and AMI aliases change with new hardware generations (B200 instances use a different family) <span class="tag version">Version-sensitive · checked Nov 2026</span>.</p>
+
+  <h3>7.6 Queues, quotas and a gang-admitted training job with Kueue</h3>
+<pre data-file="kueue.yaml"><code class="language-yaml">apiVersion: kueue.x-k8s.io/v1beta1
+kind: ResourceFlavor
+metadata: {name: h200-spot}
+spec:
+  nodeLabels: {workload: training}
+  tolerations:
+    - {key: workload, operator: Equal, value: training, effect: NoSchedule}
+    - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ClusterQueue
+metadata: {name: research}
+spec:
+  cohort: ml-org                       # may borrow unused quota from other queues in the cohort
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  preemption:
+    reclaimWithinCohort: Any
+    withinClusterQueue: LowerPriority
+  resourceGroups:
+    - coveredResources: ["cpu", "memory", "nvidia.com/gpu"]
+      flavors:
+        - name: h200-spot
+          resources:
+            - {name: cpu, nominalQuota: 768}
+            - {name: memory, nominalQuota: 6Ti}
+            - {name: nvidia.com/gpu, nominalQuota: 64, borrowingLimit: 32}
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: LocalQueue
+metadata: {name: team-nlp, namespace: nlp}
+spec: {clusterQueue: research}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: ft-llama, namespace: nlp}
+spec:
+  clusterIP: None                       # headless: stable DNS per indexed pod
+  selector: {job-name: ft-llama}
+  ports: [{port: 29500, name: rendezvous}]
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ft-llama
+  namespace: nlp
+  labels: {kueue.x-k8s.io/queue-name: team-nlp}
+spec:
+  suspend: true                         # Kueue unsuspends when all 16 GPUs fit
+  completionMode: Indexed
+  completions: 2
+  parallelism: 2
+  backoffLimit: 3
+  template:
+    spec:
+      subdomain: ft-llama
+      restartPolicy: Never
+      containers:
+        - name: trainer
+          image: registry.example.com/trainer:torch2.10-cu128
+          command: ["bash", "-c"]
+          args:
+            - &gt;
+              torchrun --nnodes=2 --nproc-per-node=8
+              --node-rank=${JOB_COMPLETION_INDEX}
+              --rdzv-backend=static
+              --master-addr=ft-llama-0.ft-llama.nlp.svc.cluster.local --master-port=29500
+              train_fsdp.py --ckpt-dir=/ckpt/ft-llama --steps=20000
+          env:
+            - {name: NCCL_DEBUG, value: WARN}
+            - {name: TORCH_NCCL_ASYNC_ERROR_HANDLING, value: "1"}
+          resources:
+            limits: {nvidia.com/gpu: 8, cpu: "96", memory: 1500Gi}
+          volumeMounts:
+            - {name: dshm, mountPath: /dev/shm}
+            - {name: ckpt, mountPath: /ckpt}
+      volumes:
+        - {name: dshm, emptyDir: {medium: Memory, sizeLimit: 64Gi}}
+        - {name: ckpt, persistentVolumeClaim: {claimName: shared-checkpoints}}
+</code></pre>
+  <p>The Job is created suspended; Kueue admits it only when 16 GPUs (two pods of eight) fit in the <code>research</code> queue's quota, injecting the flavor's node labels and tolerations; Karpenter then provisions spot nodes for the pending pods. Indexed completion gives each pod a stable hostname (<code>ft-llama-0</code>, <code>ft-llama-1</code>) for static rendezvous. The large <code>/dev/shm</code> is required by NCCL and data loaders. For production training, JobSet or the Kubeflow Trainer operator add per-replica-group failure policies and restarts; Kueue manages them the same way.</p>
+
+  <h3>7.7 FSDP2 training with checkpoint and resume (PyTorch 2.10)</h3>
+<pre data-file="train_fsdp.py"><code class="language-python">"""Minimal but complete FSDP2 training loop: sharding, mixed precision, DCP checkpoints, resume.
+Run: torchrun --nproc-per-node=8 train_fsdp.py --ckpt-dir=/tmp/ckpt --steps=200"""
+import argparse
+import os
+import time
+
+import torch
+import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
+import torch.nn as nn
+from torch.distributed.checkpoint.state_dict import get_state_dict, set_state_dict
+from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+
+VOCAB, DIM, LAYERS, HEADS, SEQ, BATCH = 32_000, 2048, 16, 16, 1024, 8
+
+
+class Block(nn.Module):
+    def __init__(self) -&gt; None:
+        super().__init__()
+        self.ln1, self.ln2 = nn.LayerNorm(DIM), nn.LayerNorm(DIM)
+        self.attn = nn.MultiheadAttention(DIM, HEADS, batch_first=True)
+        self.mlp = nn.Sequential(nn.Linear(DIM, 4 * DIM), nn.GELU(), nn.Linear(4 * DIM, DIM))
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor) -&gt; torch.Tensor:
+        h = self.ln1(x)
+        x = x + self.attn(h, h, h, attn_mask=mask, need_weights=False)[0]
+        return x + self.mlp(self.ln2(x))
+
+
+class TinyLM(nn.Module):
+    def __init__(self) -&gt; None:
+        super().__init__()
+        self.emb = nn.Embedding(VOCAB, DIM)
+        self.blocks = nn.ModuleList(Block() for _ in range(LAYERS))
+        self.head = nn.Linear(DIM, VOCAB, bias=False)
+
+    def forward(self, tokens: torch.Tensor) -&gt; torch.Tensor:
+        mask = torch.triu(torch.full((tokens.size(1),) * 2, float("-inf"), device=tokens.device), 1)
+        x = self.emb(tokens)
+        for blk in self.blocks:
+            x = blk(x, mask)
+        return self.head(x)
+
+
+def main() -&gt; None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ckpt-dir", required=True)
+    ap.add_argument("--steps", type=int, default=200)
+    ap.add_argument("--ckpt-every", type=int, default=50)
+    args = ap.parse_args()
+
+    dist.init_process_group("nccl")
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    rank, world = dist.get_rank(), dist.get_world_size()
+    torch.manual_seed(0)
+
+    model = TinyLM().cuda()
+    mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+    for blk in model.blocks:              # shard each block: unit of all-gather and free
+        fully_shard(blk, mp_policy=mp)
+    fully_shard(model, mp_policy=mp)      # root: embedding and head
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-4, betas=(0.9, 0.95), weight_decay=0.1)
+
+    # ---- resume from the latest checkpoint if present ----
+    start = 0
+    latest = os.path.join(args.ckpt_dir, "latest")
+    if os.path.exists(latest):
+        msd, osd = get_state_dict(model, opt)
+        state = {"model": msd, "optim": osd, "step": torch.tensor(0)}
+        dcp.load(state, checkpoint_id=os.path.realpath(latest))
+        set_state_dict(model, opt, model_state_dict=state["model"], optim_state_dict=state["optim"])
+        start = int(state["step"]) + 1
+        if rank == 0:
+            print(f"resumed at step {start}")
+
+    gen = torch.Generator(device="cuda").manual_seed(1234 + rank)   # stand-in for a sharded dataset
+    for step in range(start, args.steps):
+        t0 = time.perf_counter()
+        tokens = torch.randint(0, VOCAB, (BATCH, SEQ + 1), device="cuda", generator=gen)
+        logits = model(tokens[:, :-1])
+        loss = nn.functional.cross_entropy(logits.float().reshape(-1, VOCAB), tokens[:, 1:].reshape(-1))
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+
+        if rank == 0 and step % 10 == 0:
+            torch.cuda.synchronize()
+            dt = time.perf_counter() - t0
+            tok_s = BATCH * SEQ * world / dt
+            print(f"step {step} loss {loss.item():.3f} {tok_s:,.0f} tok/s "
+                  f"mem {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB")
+
+        if (step + 1) % args.ckpt_every == 0 or step + 1 == args.steps:
+            msd, osd = get_state_dict(model, opt)
+            path = os.path.join(args.ckpt_dir, f"step-{step:07d}")
+            dcp.save({"model": msd, "optim": osd, "step": torch.tensor(step)}, checkpoint_id=path)
+            dist.barrier()
+            if rank == 0:                 # atomically repoint "latest" after all shards are written
+                tmp = latest + ".tmp"
+                if os.path.lexists(tmp):
+                    os.remove(tmp)
+                os.symlink(path, tmp)
+                os.replace(tmp, latest)
+    dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()
+</code></pre>
+  <p>Each transformer block is its own FSDP unit, so only one block's full parameters exist at a time (plus prefetch). Parameters compute in BF16 while gradients reduce in FP32 for stability. Distributed checkpoints (DCP) are written as per-rank shards in parallel and can be reloaded on a different number of GPUs (resharding), which matters when Kueue or spot interruptions change the job's size. The <code>latest</code> symlink is updated only after every rank has finished writing, so a crash mid-save never leaves a half-written checkpoint as the resume point. Real jobs replace the random tokens with a sharded, resumable data loader whose position is also checkpointed.</p>
+
+  <h3>7.8 Deploying vLLM with multi-LoRA and queue-depth autoscaling</h3>
+<pre data-file="vllm.yaml"><code class="language-yaml">apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-70b
+  namespace: llm
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: llm-70b}}
+  strategy: {type: RollingUpdate, rollingUpdate: {maxUnavailable: 0, maxSurge: 1}}
+  template:
+    metadata:
+      labels: {app: llm-70b}
+      annotations: {karpenter.sh/do-not-disrupt: "true"}
+    spec:
+      nodeSelector: {workload: llm-inference}
+      tolerations:
+        - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+      topologySpreadConstraints:
+        - {maxSkew: 1, topologyKey: topology.kubernetes.io/zone, whenUnsatisfiable: ScheduleAnyway,
+           labelSelector: {matchLabels: {app: llm-70b}}}
+      terminationGracePeriodSeconds: 120          # let in-flight generations finish
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:v0.19.0         # pin the exact version you load-tested
+          args:
+            - --model=meta-llama/Llama-3.3-70B-Instruct
+            - --served-model-name=llama-70b
+            - --tensor-parallel-size=2
+            - --quantization=fp8                  # dynamic FP8 weights: 70 GB instead of 140 GB
+            - --kv-cache-dtype=fp8
+            - --max-model-len=32768
+            - --gpu-memory-utilization=0.90
+            - --enable-prefix-caching
+            - --enable-lora
+            - --max-loras=8
+            - --max-lora-rank=32
+            - --lora-modules
+            - support-bot=/adapters/support-bot
+            - contracts=/adapters/contracts
+          env:
+            - name: HF_TOKEN
+              valueFrom: {secretKeyRef: {name: hf-token, key: token}}
+            - {name: HF_HOME, value: /models}
+          ports: [{containerPort: 8000, name: http}]
+          resources:
+            limits: {nvidia.com/gpu: 2, memory: 200Gi}
+            requests: {cpu: "16", memory: 200Gi}
+          startupProbe:
+            httpGet: {path: /health, port: 8000}
+            periodSeconds: 10
+            failureThreshold: 90                  # up to 15 minutes to download and load weights
+          readinessProbe:
+            httpGet: {path: /health, port: 8000}
+            periodSeconds: 5
+          volumeMounts:
+            - {name: models, mountPath: /models}
+            - {name: adapters, mountPath: /adapters, readOnly: true}
+            - {name: dshm, mountPath: /dev/shm}
+      volumes:
+        - {name: models, persistentVolumeClaim: {claimName: model-cache}}     # pre-populated weights
+        - {name: adapters, persistentVolumeClaim: {claimName: lora-adapters}}
+        - {name: dshm, emptyDir: {medium: Memory, sizeLimit: 32Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: llm-70b, namespace: llm}
+spec:
+  selector: {app: llm-70b}
+  ports: [{port: 80, targetPort: 8000, name: http}]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: llm-70b, namespace: llm}
+spec:
+  minAvailable: 1
+  selector: {matchLabels: {app: llm-70b}}
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata: {name: llm-70b, namespace: llm}
+spec:
+  scaleTargetRef: {name: llm-70b}
+  minReplicaCount: 2
+  maxReplicaCount: 8
+  cooldownPeriod: 900                     # GPU replicas are slow to start: scale down cautiously
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown: {stabilizationWindowSeconds: 900, policies: [{type: Pods, value: 1, periodSeconds: 600}]}
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.monitoring:9090
+        query: sum(vllm:num_requests_waiting{model_name="llama-70b"})
+        threshold: "8"                    # target: about 8 waiting requests per replica
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.monitoring:9090
+        query: avg(vllm:kv_cache_usage_perc{model_name="llama-70b"}) * 100
+        threshold: "85"                   # also scale when KV cache is nearly full
+</code></pre>
+  <p>Notable choices: FP8 weights and KV cache fit a 70B model on two H200s with room for hundreds of concurrent sequences (Section 6.2); two LoRA adapters are served from the same replicas and selected per request by model name; startup probes allow for weight loading; a PDB and <code>do-not-disrupt</code> protect warm replicas; KEDA scales on waiting requests and KV-cache pressure, with slow scale-down because adding a replica takes minutes. Metric names differ between vLLM versions (older versions expose <code>vllm:gpu_cache_usage_perc</code>), so check <code>/metrics</code> on your build <span class="tag version">Version-sensitive · checked Nov 2026</span>.</p>
+
+  <h3>7.9 Calling the model and an adapter from Java, Python and Go</h3>
+  <div class="code-tabs">
+<pre data-lang="Java"><code class="language-java">package com.example.llm;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
+import org.springframework.stereotype.Component;
+import org.springframework.web.client.RestClient;
+
+@Component
+public class TenantLlmClient {
+    private final RestClient http;
+
+    public TenantLlmClient() {
+        var rf = new JdkClientHttpRequestFactory();
+        rf.setReadTimeout(Duration.ofSeconds(60));
+        this.http = RestClient.builder().baseUrl("http://llm-70b.llm.svc.cluster.local")
+                .requestFactory(rf).build();
+    }
+
+    /** model = "llama-70b" for the base model, or an adapter name such as "support-bot". */
+    public String complete(String model, String system, String user, int maxTokens) {
+        JsonNode resp = http.post().uri("/v1/chat/completions")
+                .body(Map.of(
+                        "model", model,
+                        "max_tokens", maxTokens,
+                        "temperature", 0.2,
+                        "messages", List.of(
+                                Map.of("role", "system", "content", system),   // stable prefix first
+                                Map.of("role", "user", "content", user))))
+                .retrieve().body(JsonNode.class);
+        return resp.path("choices").path(0).path("message").path("content").asText();
+    }
+}
+</code></pre>
+<pre data-lang="Python"><code class="language-python">from openai import OpenAI
+
+client = OpenAI(base_url="http://llm-70b.llm.svc.cluster.local/v1", api_key="unused")
+resp = client.chat.completions.create(
+    model="support-bot",                       # LoRA adapter on the shared base model
+    messages=[{"role": "system", "content": "You are the support assistant."},
+              {"role": "user", "content": "How do I reset my API key?"}],
+    max_tokens=256, temperature=0.2)
+print(resp.choices[0].message.content, resp.usage)
+</code></pre>
+<pre data-lang="Go"><code class="language-go">package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"time"
+)
+
+func main() {
+	body, _ := json.Marshal(map[string]any{
+		"model":      "contracts",
+		"max_tokens": 256,
+		"messages": []map[string]string{
+			{"role": "system", "content": "You review contract clauses."},
+			{"role": "user", "content": "Summarise the termination clause risks."},
+		},
+	})
+	client := &amp;http.Client{Timeout: 60 * time.Second}
+	resp, err := client.Post("http://llm-70b.llm.svc.cluster.local/v1/chat/completions",
+		"application/json", bytes.NewReader(body))
+	if err != nil {
+		panic(err)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Choices []struct {
+			Message struct{ Content string } `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&amp;out); err != nil {
+		panic(err)
+	}
+	fmt.Println(out.Choices[0].Message.Content)
+}
+</code></pre>
+  </div>
+  <p>Put the stable part of the prompt (system instructions, shared documents) first and the variable part last so prefix caching can reuse KV blocks across requests, and record <code>usage</code> token counts per tenant for chargeback.</p>
+
+  <h3>7.10 Alerting on GPU waste</h3>
+<pre data-file="gpu-cost-rules.yaml"><code class="language-yaml">apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata: {name: gpu-efficiency, namespace: monitoring}
+spec:
+  groups:
+    - name: gpu-efficiency
+      rules:
+        - alert: GpuAllocatedButIdle
+          expr: |
+            avg by (Hostname, gpu, exported_namespace, exported_pod) (DCGM_FI_PROF_SM_ACTIVE) &lt; 0.05
+            and on (Hostname, gpu) (DCGM_FI_DEV_FB_USED &gt; 1024)
+          for: 2h
+          labels: {severity: ticket}
+          annotations:
+            summary: "GPU {{ $labels.gpu }} on {{ $labels.Hostname }} held by {{ $labels.exported_pod }} is idle"
+        - alert: GpuMemoryBoundUnderused
+          expr: avg_over_time(DCGM_FI_PROF_DRAM_ACTIVE[30m]) &lt; 0.2 and avg_over_time(DCGM_FI_PROF_SM_ACTIVE[30m]) &lt; 0.2
+          for: 6h
+          labels: {severity: ticket}
+          annotations:
+            summary: "GPU under 20% busy for 6h: consider MIG, smaller instance, or consolidation"
+        - record: namespace:gpu_hours:rate1h
+          expr: count by (exported_namespace) (DCGM_FI_DEV_FB_USED &gt; 1024)
+</code></pre>
+  <p>An idle GPU that still holds memory is almost always a forgotten notebook, a hung job or an over-provisioned replica. Routing these alerts as tickets to the owning namespace, alongside a per-namespace GPU-hour recording rule for showback, typically recovers more money than any kernel optimisation <span class="tag opinion">Opinion</span>. Label names depend on how the DCGM exporter is configured for pod attribution.</p>
+</section>
+
+<section id="applications">
+  <h2>8. Applications</h2>
+
+  <h3>8.1 An internal LLM platform</h3>
+  <p>The most common pattern in 2026 enterprises: a platform team runs a small number of open-weight base models (one large general model, one small fast model, one embedding model) on vLLM or SGLang behind an OpenAI-compatible gateway, with LoRA adapters per product team, per-team token quotas and chargeback, prefix caching for shared system prompts, and a router that sends some traffic to external APIs (frontier models for hard tasks, small API models for cheap tasks). Java and Go services consume it through the same HTTP API they would use for an external provider, which keeps the build-versus-buy decision reversible.</p>
+
+  <h3>8.2 Fine-tuning as a service</h3>
+  <p>Teams submit LoRA or full fine-tuning jobs through a template (a Kueue-managed Job or Kubeflow training job running FSDP), with datasets versioned and runs tracked in MLflow (Chapter 10.1). Adapters land in the registry; the serving platform loads approved adapters dynamically. Kueue quotas keep one team's hyperparameter sweep from starving another's production retrain.</p>
+
+  <h3>8.3 Shared GPU pools for classical ML and embeddings</h3>
+  <p>Many GPU workloads are small: embedding models, rerankers, vision models, gradient-boosted trees with GPU training. MIG partitions or DRA-managed sharing let several such services share one large GPU with isolation, and batch embedding jobs can soak up spare capacity at night with low-priority Kueue queues that are preempted when interactive work returns.</p>
+
+  <h3>8.4 Large-scale pre-training and research clusters</h3>
+  <p>Frontier and large research labs run tens of thousands of GPUs with rail-optimised InfiniBand or RoCE fabrics, custom schedulers or heavily extended Kubernetes/Slurm, automated node health checking and replacement, and checkpointing designed around frequent failures. Most organisations will not build this; understanding it helps you read vendor claims and size your own fine-tuning and inference needs realistically.</p>
+
+  <h3>8.5 Batch inference</h3>
+  <p>Offline LLM workloads (classifying a million support tickets, generating product descriptions, evaluating a model on a benchmark) run best as batch jobs with large batch sizes and no latency SLO, often on spot GPUs: vLLM's offline <code>LLM</code> class or Ray Data with vLLM, admitted by Kueue at low priority. Throughput per GPU is much higher than for interactive serving because batches can be as large as KV memory allows. API providers' batch endpoints offer a similar trade (lower price for asynchronous completion), which belongs in the break-even analysis.</p>
+</section>
+
+<section id="case-studies">
+  <h2>9. Case Studies</h2>
+
+  <h3>9.1 vLLM and PagedAttention</h3>
+  <p><span class="tag fact">Verified</span> Kwon et al., <a href="https://arxiv.org/abs/2309.06180">"Efficient Memory Management for Large Language Model Serving with PagedAttention"</a> (SOSP 2023), observed that existing systems wasted a large fraction of KV-cache memory through fragmentation and over-reservation. Managing the cache in pages with block tables, with copy-on-write sharing, let vLLM batch far more requests, and the paper reported throughput improvements of 2–4x over prior systems at similar latency. The lesson generalises beyond LLMs: when a resource is the bottleneck, apply operating-system memory management ideas to it.</p>
+
+  <h3>9.2 Meta: Llama 3 training reliability</h3>
+  <p><span class="tag fact">Verified</span> The Llama 3 report (<a href="https://arxiv.org/abs/2407.21783">"The Llama 3 Herd of Models"</a>, 2024) describes pre-training the largest model on up to 16,000 H100 GPUs. During a 54-day snapshot of pre-training it recorded 466 job interruptions, 419 of them unexpected, with the majority attributed to confirmed or suspected hardware issues, GPUs being the largest category. Despite this, automation for detection and recovery kept effective training time above 90%. The figures make the case for frequent, fast checkpointing, automated health checks and node replacement, and job-level restart policies (Sections 4.7 and 7.7).</p>
+
+  <h3>9.3 Meta: building GenAI clusters</h3>
+  <p><span class="tag fact">Verified</span> Meta's engineering post <a href="https://engineering.fb.com/2024/03/12/data-center-engineering/building-metas-genai-infrastructure/">"Building Meta's GenAI Infrastructure"</a> (March 2024) described two clusters of 24,576 GPUs each, one using RoCE and one using InfiniBand networking, built to compare fabrics at scale, along with storage and software optimisations for large training jobs. It is a rare public account of network fabric choice for AI and shows that Ethernet-based RDMA can be engineered to serve large training workloads.</p>
+
+  <h3>9.4 OpenAI: Kubernetes at 7,500 nodes</h3>
+  <p><span class="tag fact">Verified</span> OpenAI's post <a href="https://openai.com/index/scaling-kubernetes-to-7500-nodes/">"Scaling Kubernetes to 7,500 nodes"</a> (2021) described running large research workloads on Kubernetes, including the control-plane, networking, monitoring and scheduling work required at that size, GPU health checking, and approaches to gang scheduling and team-level capacity allocation. It shows both that Kubernetes can run very large ML clusters and that doing so requires engineering beyond defaults, much of which Kueue, DRA and topology-aware scheduling have since made more standard.</p>
+
+  <h3>9.5 Character.AI: inference cost through architecture and caching</h3>
+  <p><span class="tag fact">Verified</span> Character.AI's 2024 post <a href="https://research.character.ai/optimizing-inference/">"Optimizing AI Inference at Character.AI"</a> described serving a very high volume of conversational queries by attacking KV-cache size and reuse: multi-query attention, hybrid local and global attention layers, and sharing KV caches across layers (together reducing KV-cache size by more than an order of magnitude), plus caching KV state between conversation turns with a very high hit rate, and int8 quantisation. It is a concrete example of Section 6.2's arithmetic driving architecture and serving design together: the cheapest token is one whose prefill you never recompute.</p>
+</section>
+
+<section id="tradeoffs-limits">
+  <h2>10. Advantages, Limitations and Operational Cost</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Choice</th><th>Advantages</th><th>Limitations</th><th>Operational cost</th></tr></thead>
+    <tbody>
+      <tr><td>Device plugin (<code>nvidia.com/gpu</code>)</td><td>Simple, universal, every tool supports it</td><td>Integer counts only; attributes via labels; sharing is a workaround</td><td>Low</td></tr>
+      <tr><td>DRA</td><td>Typed attributes, selectors, explicit sharing, partitioning, topology constraints</td><td>Newer; driver feature maturity varies; some features still alpha/beta</td><td>Moderate: new APIs, driver lifecycle</td></tr>
+      <tr><td>MIG</td><td>Hardware isolation and QoS for small workloads</td><td>Fixed profiles; repartitioning disruptive; not on all GPUs</td><td>Moderate: profile planning</td></tr>
+      <tr><td>Time-slicing</td><td>Easy density for dev</td><td>No memory or fault isolation; noisy neighbours</td><td>Low, with risk</td></tr>
+      <tr><td>Kueue</td><td>Quotas, borrowing, gang admission, preemption, works with existing scheduler</td><td>Another controller and API to learn; jobs must handle preemption</td><td>Low to moderate</td></tr>
+      <tr><td>Karpenter</td><td>Fast, flexible, cost-aware provisioning, spot mix</td><td>Churn risk; cloud-specific NodeClass</td><td>Low to moderate</td></tr>
+      <tr><td>vLLM / SGLang</td><td>High throughput, broad model support, OpenAI API, fast-moving</td><td>Frequent breaking changes; tuning needed per model</td><td>Moderate: upgrades and load tests</td></tr>
+      <tr><td>TensorRT-LLM</td><td>Peak NVIDIA performance, FP8/FP4</td><td>Engine builds per model and GPU; less flexible</td><td>Higher: build pipeline</td></tr>
+      <tr><td>FSDP / ZeRO</td><td>Train models far larger than one GPU with simple code changes</td><td>More communication; needs good interconnect at scale</td><td>Moderate</td></tr>
+      <tr><td>Self-hosting LLMs</td><td>Data control, custom models, predictable cost at high steady volume</td><td>Utilisation risk, on-call, model quality gap vs frontier APIs</td><td>High: people plus GPUs</td></tr>
+      <tr><td>LLM APIs</td><td>No infrastructure, frontier quality, elastic</td><td>Per-token cost at volume, data leaves your boundary, rate limits</td><td>Low</td></tr>
+    </tbody>
+  </table></div>
+  <p>The dominant limitation across all of it is <strong>utilisation</strong>. Every architectural choice above changes how much useful work you get per GPU-hour, and a cluster at 25% real utilisation costs four times as much per result as one at 100%.</p>
+</section>
+
+<section id="tradeoffs">
+  <h2>11. Engineering Trade-offs</h2>
+
+  <h3>11.1 Self-host or call an API?</h3>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart TD
+  A{"Must data stay in your environment?"} -->|yes| SH["Self-host or private deployment"]
+  A -->|no| B{"Does an open model meet the quality bar on your eval set?"}
+  B -->|no| API["Use frontier API, revisit quarterly"]
+  B -->|yes| C{"Steady volume above break-even (Section 6.7)?"}
+  C -->|no| API2["Use API, small model tier where possible"]
+  C -->|yes| D{"Team able to run GPU infra and on-call?"}
+  D -->|no| MAN["Managed open-model endpoints or dedicated capacity"]
+  D -->|yes| SH2["Self-host with vLLM or SGLang, keep API fallback"]
+</pre>
+<figcaption>Figure 10.15 — A decision path for LLM hosting.</figcaption>
+</figure>
+  <p><strong>Reading the diagram:</strong> compliance can force the answer; otherwise quality decides whether self-hosting is even an option, then volume decides whether it pays, then team capability decides whether you can run it. Managed endpoints for open models (from clouds and inference providers) are a middle path: your model choice, their operations. Keeping an API fallback behind the same gateway preserves availability and makes the decision reversible.</p>
+
+  <h3>11.2 Choosing a parallelism strategy for training</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Situation</th><th>Strategy</th></tr></thead>
+    <tbody>
+      <tr><td>Model + optimizer fit on one GPU</td><td>DDP</td></tr>
+      <tr><td>Model fits, optimizer state does not</td><td>ZeRO-1/2 or FSDP with sharded optimizer</td></tr>
+      <tr><td>Model does not fit on one GPU, up to tens of billions of parameters, one or a few nodes</td><td>FSDP full sharding, activation checkpointing</td></tr>
+      <tr><td>Very large models, many nodes</td><td>TP inside node + PP across nodes + sharded DP</td></tr>
+      <tr><td>Very long sequences</td><td>Add context/sequence parallelism</td></tr>
+      <tr><td>Mixture of experts</td><td>Add expert parallelism</td></tr>
+      <tr><td>Fine-tuning only</td><td>LoRA/QLoRA on one GPU or FSDP + LoRA; full fine-tuning only if evaluation justifies it</td></tr>
+    </tbody>
+  </table></div>
+
+  <h3>11.3 Choosing an inference engine and configuration</h3>
+  <p><span class="tag opinion">Opinion</span> Start with vLLM (breadth, community, KServe and llm-d integration) or SGLang (prefix-heavy, multi-turn and structured output workloads), benchmark both on your traffic shape, and consider TensorRT-LLM when a single model at very high volume justifies a build pipeline. Configure from SLOs: set the maximum context to what you need (it bounds KV reservations), quantise weights to FP8 on Hopper/Blackwell unless evaluation shows degradation, enable prefix caching, and pick tensor parallelism as the smallest degree that fits the model and enough KV cache, because higher TP adds communication and reduces replica count.</p>
+
+  <h3>11.4 Sharing strategy</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Need</th><th>Choose</th></tr></thead>
+    <tbody>
+      <tr><td>Production multi-tenancy of small models with isolation</td><td>MIG</td></tr>
+      <tr><td>Many small inference processes from one team</td><td>MPS (via DRA config or GPU Operator)</td></tr>
+      <tr><td>Dev notebooks and CI</td><td>Time-slicing</td></tr>
+      <tr><td>Sidecars sharing a GPU within a pod</td><td>DRA shared claim</td></tr>
+      <tr><td>One large model</td><td>Whole GPUs, no sharing</td></tr>
+    </tbody>
+  </table></div>
+
+  <h3>11.5 Capacity type</h3>
+  <p>Reserved or committed capacity for the steady baseline of inference; on-demand for peaks; spot for checkpointed training, batch inference and dev. Interruption-tolerant design (checkpoint every few minutes, Kueue requeue, elastic restarts) is what turns spot discounts into savings rather than lost work.</p>
+</section>
+
+<section id="mistakes">
+  <h2>12. Common Mistakes and Production Failures</h2>
+  <ul>
+    <li><strong>Autoscaling LLM servers on CPU or GPU-Util.</strong> CPU is irrelevant and GPU-Util is pinned near 100% whenever anything runs. Fix: scale on waiting requests, KV-cache usage or TTFT/ITL against SLOs.</li>
+    <li><strong>Over-long <code>max-model-len</code>.</strong> Configuring 128k context "just in case" reserves capacity and hurts batching and scheduling for workloads that average 3k tokens. Fix: set it to what the product needs; route long-context requests to a separate pool.</li>
+    <li><strong>Round-robin load balancing to LLM replicas.</strong> Requests vary in cost by orders of magnitude and prefix-cache affinity is lost. Fix: least-outstanding-requests at minimum, ideally KV- and prefix-aware routing (Gateway API Inference Extension, llm-d).</li>
+    <li><strong>Untainted GPU nodes.</strong> Ordinary pods land on expensive GPU nodes and block GPU pods or keep nodes from scaling down. Fix: taints on GPU pools; tolerations only on GPU workloads.</li>
+    <li><strong>Training without gang scheduling.</strong> Two jobs each get half their pods and wait forever holding GPUs. Fix: Kueue or Volcano admission.</li>
+    <li><strong>No checkpointing, or checkpointing only at the end.</strong> A node failure after three days loses three days times N GPUs. Fix: periodic distributed checkpoints with atomic "latest" pointers; test resume regularly.</li>
+    <li><strong>Small <code>/dev/shm</code>.</strong> NCCL and data loaders fail or slow mysteriously with the default 64 MB. Fix: memory-backed emptyDir.</li>
+    <li><strong>NCCL falling back to TCP sockets.</strong> Missing RDMA device plugin, wrong NIC selection or security groups, and training runs several times slower. Fix: check <code>NCCL_DEBUG=INFO</code> output for the transport in use; run NCCL tests on new clusters.</li>
+    <li><strong>Pulling 20 GB images and downloading weights at every start.</strong> Scale-up takes 15 minutes when traffic spikes. Fix: pre-pulled or lazily loaded images, weights on a shared volume or local cache, model streaming loaders.</li>
+    <li><strong>Treating time-slicing as isolation.</strong> One tenant's memory leak crashes all others. Fix: MIG for isolation.</li>
+    <li><strong>Quantising without evaluation.</strong> INT4 saves memory and silently degrades a task such as code generation or multilingual answers. Fix: evaluate quantised variants on your evaluation set before serving.</li>
+    <li><strong>Ignoring idle reservations.</strong> Notebooks holding GPUs for days, oversized dev replicas, forgotten experiment deployments. Fix: idle-GPU alerts (Section 7.10), TTLs on dev workloads, showback per team.</li>
+    <li><strong>Comparing API and self-host costs at 100% utilisation.</strong> The spreadsheet assumes GPUs are always busy; reality is 30–60%. Fix: measure throughput at SLO and model realistic utilisation.</li>
+  </ul>
+</section>
+
+<section id="production">
+  <h2>13. Production Concerns</h2>
+
+  <h3>13.1 Performance</h3>
+  <p>Benchmark with your real prompt and output length distributions, not synthetic fixed lengths; measure TTFT and ITL percentiles and throughput at increasing concurrency to find the knee of the latency curve; set the operating point below it. Re-benchmark on every engine upgrade: performance changes substantially between releases. For training, track MFU and step-time breakdown (compute, communication, data loading) with the PyTorch profiler; data loading stalls are a common and cheap fix.</p>
+
+  <h3>13.2 Reliability</h3>
+  <ul>
+    <li>Run GPU health checks (DCGM diagnostics) on node start and periodically; cordon nodes with XID errors, ECC errors or degraded NVLink; automate replacement.</li>
+    <li>For inference: multiple replicas across zones, PDBs, slow scale-down, gateway fallbacks to another pool or an external API, and request timeouts and cancellation so abandoned generations free GPU capacity.</li>
+    <li>For training: checkpoints, elastic restarts with a budget, hang detection, and alerts on throughput drops (a slow rank slows everyone).</li>
+    <li>Plan driver and CUDA upgrades as you would kernel upgrades: canary nodes, compatibility matrix with engine versions.</li>
+  </ul>
+
+  <h3>13.3 Security</h3>
+  <ul>
+    <li>Model weights are valuable assets: encrypt at rest, restrict read access to serving service accounts, verify checksums.</li>
+    <li>Prefer safetensors over pickle-based checkpoints from external sources; scan and pin model revisions from public hubs; mirror them internally.</li>
+    <li>Multi-tenant GPU sharing without MIG offers weak isolation; avoid co-locating untrusted tenants via time-slicing.</li>
+    <li>Gateway-level authentication, per-tenant quotas and prompt/response logging policies (with PII handling) are mandatory for internal LLM platforms (Chapter 11.5 covers LLM-specific threats).</li>
+    <li>Limit egress from serving pods; engines do not need internet access once weights are local.</li>
+  </ul>
+
+  <h3>13.4 Scalability</h3>
+  <p>Scale inference horizontally with replicas sized by memory (Section 6.2) and routed intelligently; scale prefill and decode separately (disaggregation) at very high volume. Scale training by parallelism strategy and network fabric; beyond a few nodes, placement and topology dominate. Watch control-plane limits at large node counts (watch load from DaemonSets, metrics cardinality from per-GPU series).</p>
+
+  <h3>13.5 Monitoring</h3>
+  <p>Dashboards per inference pool: request rate, TTFT/ITL percentiles, waiting and running requests, KV-cache usage, preemptions, prefix-cache hit rate, tokens per second, errors, and cost per million tokens. Per node: SM activity, Tensor Core activity, DRAM bandwidth, memory used, temperature, power, XID errors. Per training job: step time, tokens per second, MFU, loss, gradient norm, checkpoint age. Per team: GPU-hours and cost (showback).</p>
+
+  <h3>13.6 Maintainability and cost governance</h3>
+  <p>Keep engine configurations in Git with benchmark results attached to each change; maintain a compatibility matrix (driver, CUDA, engine, model); review GPU spend monthly per team and per model with cost per million tokens as the unit metric; re-run the API-versus-self-host analysis whenever API prices, model quality or your volume change materially, because each has changed many times per year.</p>
+</section>
+
+<section id="exercises">
+  <h2>14. Exercises</h2>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 1 · Foundational</p>
+    <p>An 8B-class model (32 layers, 8 KV heads, head dimension 128) is served in BF16 on one 80 GB H100 with <code>gpu-memory-utilization 0.90</code> and 5 GB of runtime overhead. (a) How many tokens fit in the KV cache? (b) How many concurrent sequences at 8,192 tokens each, and at an average of 2,000? (c) What changes with FP8 KV cache?</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>(a) Usable memory \( 0.9 \times 80 = 72 \) GB; weights \( 8 \times 10^9 \times 2 = 16 \) GB; overhead 5 GB; KV budget = 51 GB. Per token: \( 2 \times 32 \times 8 \times 128 \times 2 = 131{,}072 \) bytes (128 KiB). Tokens: \( 51 \times 10^9 / 131{,}072 \approx 389{,}000 \).</p>
+      <p>(b) At 8,192 tokens per sequence: about 47 sequences if every sequence used its full context. At an average of 2,000: about 194 sequences, since paged allocation only consumes what is actually used.</p>
+      <p>(c) FP8 KV halves the per-token size to 64 KiB, doubling capacity to about 778,000 tokens (about 95 full-length or 389 average sequences). Throughput rises if the workload was KV-limited; quality impact is usually small but must be checked. Note that beyond a certain batch size decode becomes compute-bound (Section 6.3), so doubling concurrency does not always double throughput.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 2 · Intermediate</p>
+    <p>Three teams share a 64-GPU H200 training pool: Research (nominal 32 GPUs), Search (16) and Fraud (16). Fraud's weekly retrain must start within an hour of submission; Research runs long jobs that can be preempted if they checkpoint. Design the Kueue configuration (flavors, queues, cohort, borrowing, preemption, priorities) and explain how Fraud's job gets GPUs when Research has borrowed everything.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <ul>
+        <li><strong>ResourceFlavor</strong> <code>h200</code> (node labels and tolerations for the training pool); optionally <code>h200-spot</code> as a second flavor tried after on-demand.</li>
+        <li><strong>ClusterQueues</strong> <code>research</code> (nominal 32 GPUs), <code>search</code> (16), <code>fraud</code> (16), all in cohort <code>ml-org</code>. Research and Search may borrow (set <code>borrowingLimit</code> on Research, e.g. 32, so it can use the whole pool when idle). Fraud lends its quota when idle.</li>
+        <li><strong>Preemption</strong>: on <code>fraud</code> and <code>search</code>, <code>reclaimWithinCohort: Any</code> so they can reclaim their nominal quota from borrowers; within each queue, <code>withinClusterQueue: LowerPriority</code>.</li>
+        <li><strong>WorkloadPriorityClasses</strong>: <code>production-retrain</code> (high) for Fraud's weekly job, <code>research</code> (low) for experiments.</li>
+        <li><strong>LocalQueues</strong> per namespace pointing to each ClusterQueue.</li>
+      </ul>
+      <p>Scenario: Research has borrowed all 64 GPUs. Fraud submits a 16-GPU job. It fits within Fraud's nominal quota, but the GPUs are lent out, so Kueue preempts enough Research workloads (lowest priority, most recently admitted first) to free 16 GPUs; they are suspended and requeued. Fraud's job is admitted within minutes. Research's jobs resume from their last checkpoints when quota frees up. Requirements that make this work: Research jobs must checkpoint frequently, and Fraud's SLO of one hour must exceed preemption plus pod start-up time (minutes), which it does.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 3 · Intermediate</p>
+    <p>You must fully fine-tune a 70B model with AdamW on 4 nodes of 8 × H100 80 GB, sequence length 4,096. Estimate memory per GPU under FSDP full sharding, decide whether you also need tensor or pipeline parallelism, and suggest a cheaper alternative.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>Model state: \( 16 \times 70 \times 10^9 = 1.12 \) TB. Sharded over 32 GPUs: 35 GB per GPU. FSDP also materialises one unit's full BF16 parameters at a time (a 70B model's transformer block is about 0.86B parameters, 1.7 GB, times two for prefetch), plus activations. With activation checkpointing and a micro-batch of one 4,096-token sequence, per-layer checkpointed activations are modest (hidden size 8,192 × 4,096 tokens × 2 bytes ≈ 67 MB per layer boundary, about 5 GB for 80 layers) plus the recomputation working set of one layer. Total roughly 45–55 GB per GPU: it fits in 80 GB with FSDP alone. Tensor or pipeline parallelism is not required; FSDP's all-gathers across 4 nodes will be communication-heavy, so use hybrid sharding (shard within a node, replicate across nodes) if inter-node bandwidth is limited, at the cost of 4x more state per GPU (140 GB is too much here) or shard across 2-node groups. Practically, keep full sharding and ensure InfiniBand with GPUDirect RDMA.</p>
+      <p>Cheaper alternative: <strong>LoRA</strong> (or QLoRA). With frozen BF16 base weights (140 GB sharded to 4.4 GB per GPU across 32, or a single 8-GPU node at 17.5 GB each) and trainable adapters of tens of millions of parameters, optimizer state becomes negligible. One node suffices, cost falls by roughly 4x or more, and many tasks reach comparable quality. Run an evaluation to decide whether full fine-tuning is justified.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 4 · Advanced</p>
+    <p>An internal chat assistant receives on average 20 requests per second at peak, each producing 600 output tokens on average. Load tests show one vLLM replica sustains 3,000 output tokens/s while meeting the ITL SLO, and a new replica takes 8 minutes from scheduling to ready. Traffic can ramp from 50% to 100% of peak in 10 minutes. Size the deployment, configure autoscaling, and explain why CPU-based HPA would fail.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p><strong>Sizing</strong>: demand at peak = \( 20 \times 600 = 12{,}000 \) output tokens/s. Per replica 3,000 tokens/s at SLO, so 4 replicas at 100% of SLO capacity; with 20–25% headroom for variance, 5 replicas at peak. By Little's law, each replica holds about \( 5\ \text{req/s} \times \) generation time (600 tokens at, say, 40 tokens/s per stream = 15 s) \( = 75 \) concurrent sequences, which must fit in its KV budget; check with the capacity calculator.</p>
+      <p><strong>Autoscaling</strong>: because a replica takes 8 minutes and traffic can double in 10, reactive scaling alone is too slow. Set <code>minReplicaCount</code> to cover the expected base (e.g. 3 during business hours via a KEDA cron trigger, 2 at night), scale on waiting requests (target about 5–10 per replica) and KV-cache usage (85%), scale up aggressively (no stabilisation window for scale-up) and down slowly (15–30 minutes). Pre-pull images and cache weights to cut start-up time, and consider keeping one warm spare.</p>
+      <p><strong>Why CPU HPA fails</strong>: vLLM's CPU usage is dominated by the API server and scheduler and barely changes with load; GPU-Util reads near 100% with any traffic. Neither signal reflects queueing or latency. Queue depth directly measures unmet demand and correlates with TTFT, the user-visible symptom.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 5 · Advanced</p>
+    <p>Using Section 6.7's Option L assumptions, recompute the break-even against the mid-tier API (\$18 per unit) when (a) average utilisation is 30% instead of 60%, and (b) you can use committed-use pricing of \$2.80 per GPU-hour at 60% utilisation. Then write a one-paragraph recommendation for a team expecting 600 units per month growing to 2,500 within a year.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>(a) At 30% utilisation each replica delivers about 788 units per month; marginal cost per unit doubles to about \$7.41. Below two replicas' capacity (1,577 units), self-hosted cost is fixed at \$16,680, so break-even remains about 927 units (the fixed floor dominates). But above 1,577 units, more replicas are needed sooner: at 2,500 units you need 4 replicas: \( 5{,}000 + 4 \times 5{,}840 = \$28{,}360 \) versus API \$45,000. Still cheaper, but the margin shrank from about \$28,300 (at 60% utilisation two replicas suffice: \$16,680 versus \$45,000) to about \$16,600.</p>
+      <p>(b) Committed pricing: replica cost \( 2 \times 2.80 \times 730 = \$4{,}088 \); fixed floor \( 5{,}000 + 2 \times 4{,}088 = \$13{,}176 \); break-even \( 13{,}176 / 18 \approx 732 \) units. Commitments lower the floor but lock in spend for one to three years.</p>
+      <p><strong>Recommendation</strong>: at 600 units per month the API is cheaper (\$10,800 versus a \$16,680 floor) and carries no operational burden, so start on the API, behind an internal gateway with an OpenAI-compatible interface. In parallel, build an evaluation set and test whether an open 70B-class model meets the quality bar. If it does and volume passes roughly 900–1,000 units per month with steady load, move the bulk of traffic to a self-hosted pool on on-demand capacity first, measure real utilisation for a quarter, and only then commit to reserved pricing; keep the API as fallback and for hard queries. Re-run the numbers whenever API prices change, since they have historically fallen quickly.</p>
+    </div></details>
+  </div>
+</section>
+
+<section id="interview">
+  <h2>15. Interview Questions</h2>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> Why is LLM decode memory-bandwidth-bound, and what does that imply for serving?</summary><div>
+    <p>Each decode step generates one token per sequence but must read every model weight (and each sequence's KV cache) from HBM. With batch size \( B \), each weight byte supports roughly \( B \) FLOPs, while modern GPUs need around 200 FLOPs per byte to be compute-bound. So at small batches the GPU's arithmetic units idle while waiting on memory, and step time is about bytes read divided by bandwidth. Implications: batching many sequences (continuous batching) raises throughput almost for free until KV memory or compute limits; anything that reduces bytes read helps (weight quantisation, KV-cache quantisation, GQA); speculative decoding uses idle compute to produce several tokens per weight read; and memory capacity for the KV cache, not FLOPs, usually caps throughput.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> Explain PagedAttention and prefix caching to someone who knows operating systems.</summary><div>
+    <p>The KV cache is like process memory. Naively, each sequence gets a contiguous region sized for its maximum length, causing internal fragmentation (unused reserved space) and external fragmentation (gaps). PagedAttention divides it into fixed-size blocks (pages) and keeps a block table per sequence (a page table) mapping logical token positions to physical blocks allocated on demand, so waste is at most one partial block. Attention kernels follow the block table. Because blocks are indirected, they can be shared with reference counts and copy-on-write, like shared pages after fork: parallel samples share the prompt's blocks. Prefix caching extends this: blocks are identified by a hash of their token content and prefix, so a new request whose prompt starts with the same tokens maps to existing physical blocks and skips that prefill, like a page cache. Eviction is LRU among unreferenced blocks.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> Design the GPU platform for a company that wants internal LLM serving, team fine-tuning and some classical ML on GPUs.</summary><div>
+    <p>One Kubernetes cluster (or one per region) with separate tainted node pools: an inference pool (H200 on reserved plus on-demand capacity, spread across zones), a training pool (B200 or H200 in a placement group with InfiniBand, on-demand and spot), and a small shared pool partitioned with MIG for embeddings and classical models. The GPU Operator installs drivers, the DRA driver and DCGM exporter; Karpenter provisions nodes with spend limits per pool. Kueue provides per-team ClusterQueues in a cohort with borrowing and preemption, and priority classes for production retrains. Inference: vLLM deployments per base model with multi-LoRA for team adapters, behind an inference gateway with authentication, per-team token quotas, prefix-aware routing and fallback to external APIs; KEDA autoscaling on queue depth and KV usage. Training: FSDP templates with checkpointing to shared storage, MLflow tracking, adapters registered and promoted into serving. Observability: engine metrics, DCGM, per-team GPU-hour showback, idle-GPU alerts. Governance: model allow-list, weight provenance, evaluation gates before new models or adapters go live, and a quarterly API-versus-self-host review.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> Device plugins versus Dynamic Resource Allocation: what problem does DRA solve?</summary><div>
+    <p>Device plugins expose devices as opaque integer counts of an extended resource. The scheduler cannot see attributes (model, memory, MIG profile, PCIe topology), so selection relies on node labels; sharing is faked (time-slicing replicas); and you cannot express relationships between devices or reuse one allocation across pods. DRA, GA since Kubernetes 1.34, adds a claim-based API like PersistentVolumeClaims: drivers publish ResourceSlices with typed attributes and capacities, users write ResourceClaims with CEL selectors and constraints, the scheduler allocates devices as part of scheduling, and drivers prepare them on the node. This enables precise selection ("at least 120 GiB, H200 or B200"), explicit sharing via shared claims, dynamic partitioning, and topology constraints, while keeping the scheduler in charge of placement.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> Your vLLM service's p99 time to first token jumps from 400 ms to 6 s at peak, but GPU utilisation looks the same. Diagnose.</summary><div>
+    <p>TTFT is dominated by queueing and prefill. I would check: <code>num_requests_waiting</code> (queueing: not enough replicas, or autoscaling too slow or capped); KV-cache usage and preemption counters (if the cache is full, new requests cannot be admitted and running ones are preempted and recomputed, inflating latency); the prompt length distribution (a new feature sending 30k-token prompts that monopolise prefill; chunked prefill and a token budget help, or route long prompts to a separate pool); prefix-cache hit rate (a prompt template change that put variable content first destroys reuse); and load balancing (round-robin piling long requests onto one replica). GPU-Util is uninformative because it is near 100% whenever anything runs. Fixes follow from the cause: scale out or raise KEDA limits, reduce max context, quantise the KV cache, reorder prompts, adopt prefix-aware routing.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> Compare DDP, FSDP, tensor parallelism and pipeline parallelism.</summary><div>
+    <p>DDP replicates the full model per GPU and all-reduces gradients each step: simplest and efficient, but memory per GPU includes the full model, gradients and optimizer states (about 16 bytes per parameter). FSDP (ZeRO-3) shards parameters, gradients and optimizer states across data-parallel ranks, all-gathering each layer's parameters just in time and reduce-scattering gradients: memory scales down with GPU count for about 1.5x DDP's communication. Tensor parallelism splits individual matrix multiplications across GPUs, requiring collectives inside every layer, so it needs NVLink-class bandwidth and stays within a node; it also reduces per-GPU activation memory and is used for inference of large models. Pipeline parallelism assigns layer ranges to GPUs and streams micro-batches through; it communicates little and crosses nodes well, but has bubble overhead and scheduling complexity. Large jobs combine them: TP within nodes, PP across nodes, sharded DP across replicas.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Coding</span> Write the formula and code to estimate KV-cache memory for a model and workload.</summary><div>
+    <p>Per token: \( 2 \times L \times n_{\text{kv}} \times d_{\text{head}} \times b \); total for a batch: times the sum of sequence lengths.</p>
+<pre><code class="language-python">def kv_cache_gb(layers: int, kv_heads: int, head_dim: int, bytes_per_elem: float,
+                concurrent_seqs: int, avg_tokens: int) -&gt; float:
+    per_token = 2 * layers * kv_heads * head_dim * bytes_per_elem
+    return per_token * concurrent_seqs * avg_tokens / 1e9
+
+# 70B-class, BF16 KV, 100 sequences of 4,000 tokens: about 131 GB
+print(kv_cache_gb(80, 8, 128, 2, 100, 4000))
+</code></pre>
+    <p>Mention: use KV heads, not attention heads (GQA); the factor 2 is for keys and values; with paging, use actual rather than maximum lengths; FP8 KV halves it; tensor parallelism splits it across GPUs.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> Finance asks why the GPU bill doubled while traffic grew 20%. How do you investigate and fix it?</summary><div>
+    <p>Break the bill down by namespace, workload and capacity type using showback metrics (GPU-hours from DCGM per pod). Common findings: idle allocations (notebooks, dev deployments, failed jobs that never released GPUs), autoscaling that scaled up but not down (long cooldowns, minimum replicas raised during an incident and never reverted), a new model deployed at low utilisation, a move from spot to on-demand after interruptions, oversized instances (eight-GPU nodes for one-GPU workloads), or an engine upgrade or configuration change that reduced throughput per GPU (check tokens per second per GPU over time). Fixes: idle-GPU alerts and TTLs, right-sizing via MIG or smaller instances, consolidating models onto shared replicas with multi-LoRA, tuning batching and quantisation, restoring spot with checkpointing, committed-use pricing for the stable baseline, and making cost per million tokens a tracked SLO per service.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> When would you use MIG versus time-slicing versus dedicated GPUs?</summary><div>
+    <p>Dedicated GPUs for anything that can use a whole GPU: LLM serving, training, high-throughput embeddings. MIG for production multi-tenancy of small models where isolation matters: each instance has dedicated compute, memory and bandwidth, and faults are contained; the costs are fixed profiles and disruptive repartitioning. Time-slicing for development, notebooks and CI, where density matters more than isolation; never for untrusted or latency-sensitive tenants, because there is no memory isolation and performance interferes. MPS sits between: concurrent kernels from cooperating processes with SM limits, good for many small inference processes of one team. With DRA, these become claim configurations rather than node-wide settings, which makes mixing them in one cluster easier.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Behavioral</span> Tell me about a time you had to push back on an expensive infrastructure decision.</summary><div>
+    <p>A strong answer is quantitative and collaborative. Example structure: a team wanted to self-host a large open model on a reserved eight-GPU node "to save on API costs". I built the break-even model with them (Section 6.7) using their actual token volumes and a measured throughput benchmark, showing that at their volume the reserved node would run at about 15% utilisation and cost several times their API spend, and that the open model scored below the API model on their evaluation set. Instead of a flat no, I proposed a path: route traffic through an internal gateway now, enable prompt caching on the API, collect volume and quality data, and revisit self-hosting at a defined volume threshold with on-demand capacity first. The team agreed because the decision criteria were explicit and the path kept their option open. The result was lower spend that quarter and a shared, reusable cost model.</p>
+  </div></details>
+</section>
+
+<section id="knowledge-check">
+  <h2>16. Knowledge Check</h2>
+  <ul class="takeaways">
+    <li>GPU performance is bounded by compute or memory bandwidth; LLM decode is bandwidth-bound below batch sizes of roughly 200, so batching, quantisation and KV-cache management dominate serving throughput.</li>
+    <li>Weights need parameters × bytes; KV cache needs 2 × layers × KV heads × head dim × bytes per token; mixed-precision Adam training needs about 16 bytes per parameter before activations.</li>
+    <li>Kubernetes exposes GPUs through device plugins (integer counts) and, since 1.34 GA, Dynamic Resource Allocation (claims with typed selectors, sharing and partitioning).</li>
+    <li>Isolate GPU pools with taints, provision with Karpenter under spend limits, and admit batch jobs all-or-nothing with Kueue quotas, borrowing and preemption.</li>
+    <li>MIG gives hardware isolation, time-slicing gives density without isolation, MPS gives concurrent kernels.</li>
+    <li>Continuous batching, PagedAttention, prefix caching, FP8/INT4 quantisation and speculative decoding are the core inference optimisations; vLLM, SGLang and TensorRT-LLM implement them.</li>
+    <li>Training scales with DDP, FSDP/ZeRO, tensor, pipeline, context and expert parallelism; place communication-heavy groups on the fastest links and checkpoint frequently.</li>
+    <li>Autoscale LLM servers on queue depth and KV usage, never CPU or GPU-Util.</li>
+    <li>Break-even volume = fixed self-hosting cost / (API price per unit − self-hosted marginal cost per unit at realistic utilisation), valid only with quality parity.</li>
+  </ul>
+
+  <div class="quiz" data-answer="c">
+    <p class="q">A 70B model with 80 layers, 8 KV heads and head dimension 128 stores its KV cache in BF16. How much memory does one token need?</p>
+    <ol>
+      <li data-k="a">40 KiB</li>
+      <li data-k="b">160 KiB</li>
+      <li data-k="c">320 KiB</li>
+      <li data-k="d">2.5 MiB</li>
+    </ol>
+    <div class="explain">\( 2 \times 80 \times 8 \times 128 \times 2 = 327{,}680 \) bytes = 320 KiB. 2.5 MiB would apply with 64 KV heads (no GQA).</div>
+  </div>
+
+  <div class="quiz" data-answer="b">
+    <p class="q">Which metric is the best primary autoscaling signal for a vLLM deployment?</p>
+    <ol>
+      <li data-k="a">Container CPU utilisation</li>
+      <li data-k="b">Number of waiting requests (and KV-cache usage)</li>
+      <li data-k="c">nvidia-smi GPU-Util</li>
+      <li data-k="d">Pod memory usage</li>
+    </ol>
+    <div class="explain">Queue depth reflects unmet demand and drives TTFT; CPU is irrelevant, GPU-Util saturates with any load, and memory is preallocated.</div>
+  </div>
+
+  <div class="quiz" data-answer="d">
+    <p class="q">What does Kueue add on top of the default Kubernetes scheduler?</p>
+    <ol>
+      <li data-k="a">GPU driver installation</li>
+      <li data-k="b">Per-pod CPU pinning</li>
+      <li data-k="c">A replacement scheduler that binds pods to nodes</li>
+      <li data-k="d">Queueing, quotas with borrowing, all-or-nothing admission and preemption of whole workloads</li>
+    </ol>
+    <div class="explain">Kueue admits workloads by unsuspending them when their full request fits quota; the default scheduler still places the pods. Volcano is the alternative that replaces the scheduler.</div>
+  </div>
+
+  <div class="quiz" data-answer="a">
+    <p class="q">With 8 pipeline stages and 32 micro-batches per step, what fraction of time is lost to the pipeline bubble?</p>
+    <ol>
+      <li data-k="a">About 18%</li>
+      <li data-k="b">About 25%</li>
+      <li data-k="c">About 8%</li>
+      <li data-k="d">About 50%</li>
+    </ol>
+    <div class="explain">\( (p-1)/(m+p-1) = 7/39 \approx 0.18 \).</div>
+  </div>
+
+  <div class="quiz" data-answer="c">
+    <p class="q">Why does prompt layout affect LLM serving cost?</p>
+    <ol>
+      <li data-k="a">Tokenisers charge more for system prompts</li>
+      <li data-k="b">Longer user messages are compressed automatically</li>
+      <li data-k="c">Prefix caching reuses KV blocks only for identical leading tokens, so stable content should come first</li>
+      <li data-k="d">Variable content must be first for continuous batching to work</li>
+    </ol>
+    <div class="explain">Prefix caching matches block hashes from the start of the prompt; putting variable content early prevents reuse of everything after it.</div>
+  </div>
+
+  <div class="quiz" data-answer="b">
+    <p class="q">Which GPU sharing method gives hardware-level memory and fault isolation?</p>
+    <ol>
+      <li data-k="a">Time-slicing</li>
+      <li data-k="b">MIG</li>
+      <li data-k="c">MPS</li>
+      <li data-k="d">Running two containers with the same NVIDIA_VISIBLE_DEVICES</li>
+    </ol>
+    <div class="explain">MIG partitions SMs, memory and bandwidth in hardware with fault isolation; time-slicing and MPS share one context space without full isolation.</div>
+  </div>
+</section>
+
+<section id="further-reading">
+  <h2>17. Further Reading</h2>
+  <ul class="refs">
+    <li><span class="ref-kind">Book</span> Chip Huyen, <em>AI Engineering</em>, O'Reilly, 2025 — chapter on inference optimisation.</li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/2309.06180">Kwon et al., "Efficient Memory Management for Large Language Model Serving with PagedAttention", SOSP 2023</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://www.usenix.org/conference/osdi22/presentation/yu">Yu et al., "Orca: A Distributed Serving System for Transformer-Based Generative Models", OSDI 2022</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/2211.17192">Leviathan, Kalman and Matias, "Fast Inference from Transformers via Speculative Decoding", ICML 2023</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/1909.08053">Shoeybi et al., "Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism", 2019</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/1910.02054">Rajbhandari et al., "ZeRO: Memory Optimizations Toward Training Trillion Parameter Models", SC 2020</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/2407.21783">Llama Team, Meta, "The Llama 3 Herd of Models", 2024 — infrastructure and reliability sections</a></li>
+    <li><span class="ref-kind">Docs</span> <a href="https://kubernetes.io/docs/concepts/scheduling-eviction/dynamic-resource-allocation/">Kubernetes: Dynamic Resource Allocation</a> and <a href="https://kubernetes.io/blog/2025/09/01/kubernetes-v1-34-dra-updates/">"Kubernetes v1.34: DRA has graduated to GA"</a></li>
+    <li><span class="ref-kind">Docs</span> <a href="https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/index.html">NVIDIA GPU Operator documentation (device plugin, DRA driver, MIG, time-slicing)</a></li>
+    <li><span class="ref-kind">Docs</span> <a href="https://kueue.sigs.k8s.io/docs/">Kueue documentation</a> and <a href="https://karpenter.sh/docs/">Karpenter documentation</a></li>
+    <li><span class="ref-kind">Docs</span> <a href="https://docs.vllm.ai/">vLLM documentation</a>, <a href="https://docs.sglang.ai/">SGLang documentation</a> and <a href="https://nvidia.github.io/TensorRT-LLM/">TensorRT-LLM documentation</a></li>
+    <li><span class="ref-kind">Docs</span> <a href="https://docs.pytorch.org/docs/stable/distributed.fsdp.fully_shard.html">PyTorch FSDP2 (<code>fully_shard</code>)</a> and <a href="https://docs.pytorch.org/docs/stable/distributed.checkpoint.html">Distributed Checkpoint</a></li>
+    <li><span class="ref-kind">Repo</span> <a href="https://github.com/llm-d/llm-d">llm-d: Kubernetes-native distributed LLM inference</a></li>
+    <li><span class="ref-kind">Blog</span> <a href="https://openai.com/index/scaling-kubernetes-to-7500-nodes/">OpenAI, "Scaling Kubernetes to 7,500 nodes", 2021</a></li>
+    <li><span class="ref-kind">Course</span> <a href="https://jax-ml.github.io/scaling-book/">"How to Scale Your Model" (Google DeepMind, free online book on parallelism and rooflines)</a></li>
+  </ul>
+</section>
+
 </article>
 <script src="../assets/js/toc.js"></script>
 <script src="../assets/js/widgets.js"></script>

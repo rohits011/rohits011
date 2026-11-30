@@ -125,9 +125,9 @@ window.BOOK_TOC = [
     part: "Part 10 — MLOps and AI Infrastructure",
     short: "P10",
     chapters: [
-      { id: "p10-01-ml-lifecycle-mlflow", planned: true, title: "The ML Lifecycle, Experiment Tracking, Registries, MLflow & CI/CD for ML", mins: 80 },
-      { id: "p10-02-serving-monitoring-drift", planned: true, title: "Model Serving, Deployment, Monitoring, Drift & Retraining", mins: 80 },
-      { id: "p10-03-ai-infrastructure-gpus", planned: true, title: "AI Infrastructure: Kubernetes, GPUs, Inference Optimization, Distributed Training & Cost", mins: 90 }
+      { id: "p10-01-ml-lifecycle-mlflow", title: "The ML Lifecycle, Experiment Tracking, Registries, MLflow & CI/CD for ML", mins: 80 },
+      { id: "p10-02-serving-monitoring-drift", title: "Model Serving, Deployment, Monitoring, Drift & Retraining", mins: 80 },
+      { id: "p10-03-ai-infrastructure-gpus", title: "AI Infrastructure: Kubernetes, GPUs, Inference Optimization, Distributed Training & Cost", mins: 90 }
     ]
   },
   {
