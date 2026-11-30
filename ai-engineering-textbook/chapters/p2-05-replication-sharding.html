@@ -346,3 +346,904 @@ flowchart LR
   <h3>6.6 Capacity: when to shard</h3>
   <p>A shard count estimate starts from the binding resource: \(S = \max(\text{writes}/w_{\max}, \text{data}/d_{\max}, \ldots) \times \text{headroom}\). If a primary sustains 15k write TPS comfortably and you project 60k at peak with 2x headroom, you need 8 shards for writes; if each shard should stay under 2 TB to keep restore under an hour and you have 10 TB growing 100% a year, you need about 10 now and 20 next year. Create logical shards for a decade (e.g. 512 or 1,024) and map them onto the physical count you need today <span class="tag illus">Illustrative</span>.</p>
 </section>
+
+<section id="code">
+  <h2>7. Code: Routing, Rings, IDs and Lag-Aware Reads</h2>
+  <p>The examples target Java 21 and Spring Boot 3.x <span class="tag version">Version-sensitive · checked Nov 2026</span>. They are complete classes; wiring that depends on your configuration (property names, pool sizes) is shown explicitly.</p>
+
+  <h3>7.1 A consistent-hash ring with virtual nodes</h3>
+  <div class="code-tabs">
+<pre data-lang="Java" data-file="HashRing.java"><code class="language-java">package com.example.sharding;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.*;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+
+/** Thread-safe consistent-hash ring. Reads vastly outnumber membership changes. */
+public final class HashRing&lt;N&gt; {
+    private final NavigableMap&lt;Long, N&gt; ring = new TreeMap&lt;&gt;();
+    private final int vnodes;
+    private final ReadWriteLock lock = new ReentrantReadWriteLock();
+
+    public HashRing(int vnodes) { this.vnodes = vnodes; }
+
+    public void add(N node) {
+        lock.writeLock().lock();
+        try {
+            for (int i = 0; i &lt; vnodes; i++) ring.put(hash(node + "#" + i), node);
+        } finally { lock.writeLock().unlock(); }
+    }
+
+    public void remove(N node) {
+        lock.writeLock().lock();
+        try {
+            for (int i = 0; i &lt; vnodes; i++) ring.remove(hash(node + "#" + i));
+        } finally { lock.writeLock().unlock(); }
+    }
+
+    /** Owner of the key: first point clockwise from hash(key). */
+    public N nodeFor(String key) {
+        return replicasFor(key, 1).get(0);
+    }
+
+    /** First n distinct physical nodes clockwise: the key's replica set. */
+    public List&lt;N&gt; replicasFor(String key, int n) {
+        lock.readLock().lock();
+        try {
+            if (ring.isEmpty()) throw new IllegalStateException("empty ring");
+            LinkedHashSet&lt;N&gt; out = new LinkedHashSet&lt;&gt;();
+            long h = hash(key);
+            for (N node : ring.tailMap(h, true).values()) {
+                if (out.add(node) &amp;&amp; out.size() == n) return List.copyOf(out);
+            }
+            for (N node : ring.headMap(h, false).values()) { // wrap around
+                if (out.add(node) &amp;&amp; out.size() == n) return List.copyOf(out);
+            }
+            return List.copyOf(out); // fewer physical nodes than n
+        } finally { lock.readLock().unlock(); }
+    }
+
+    /** First 8 bytes of MD5: stable across JVMs and languages (unlike hashCode()). */
+    static long hash(String s) {
+        try {
+            byte[] d = MessageDigest.getInstance("MD5").digest(s.getBytes(StandardCharsets.UTF_8));
+            long h = 0;
+            for (int i = 0; i &lt; 8; i++) h = (h &lt;&lt; 8) | (d[i] &amp; 0xFF);
+            return h;
+        } catch (NoSuchAlgorithmException e) { throw new AssertionError(e); }
+    }
+
+    public static void main(String[] args) {
+        HashRing&lt;String&gt; r = new HashRing&lt;&gt;(128);
+        List.of("db-a", "db-b", "db-c", "db-d").forEach(r::add);
+        Map&lt;String, String&gt; before = new HashMap&lt;&gt;();
+        for (int i = 0; i &lt; 100_000; i++) before.put("user:" + i, r.nodeFor("user:" + i));
+        r.add("db-e");
+        long moved = before.entrySet().stream()
+            .filter(e -&gt; !e.getValue().equals(r.nodeFor(e.getKey()))).count();
+        System.out.printf("moved %.1f%% of keys (ideal 20%%)%n", moved / 1000.0);
+    }
+}</code></pre>
+<pre data-lang="Python" data-file="hash_ring.py"><code class="language-python">import bisect
+import hashlib
+
+def _h(s: str) -&gt; int:
+    return int.from_bytes(hashlib.md5(s.encode()).digest()[:8], "big", signed=True)
+
+class HashRing:
+    def __init__(self, vnodes: int = 128):
+        self.vnodes = vnodes
+        self._points: list[int] = []
+        self._owner: dict[int, str] = {}
+
+    def add(self, node: str) -&gt; None:
+        for i in range(self.vnodes):
+            p = _h(f"{node}#{i}")
+            bisect.insort(self._points, p)
+            self._owner[p] = node
+
+    def remove(self, node: str) -&gt; None:
+        for i in range(self.vnodes):
+            p = _h(f"{node}#{i}")
+            self._points.remove(p)
+            del self._owner[p]
+
+    def replicas_for(self, key: str, n: int = 1) -&gt; list[str]:
+        out: list[str] = []
+        start = bisect.bisect_left(self._points, _h(key))
+        for k in range(len(self._points)):
+            node = self._owner[self._points[(start + k) % len(self._points)]]
+            if node not in out:
+                out.append(node)
+                if len(out) == n:
+                    break
+        return out
+
+if __name__ == "__main__":
+    r = HashRing()
+    for n in ["db-a", "db-b", "db-c", "db-d"]:
+        r.add(n)
+    before = {f"user:{i}": r.replicas_for(f"user:{i}")[0] for i in range(100_000)}
+    r.add("db-e")
+    moved = sum(1 for k, v in before.items() if r.replicas_for(k)[0] != v)
+    print(f"moved {moved / 1000:.1f}% (ideal 20%)")</code></pre>
+<pre data-lang="Go" data-file="jump.go"><code class="language-go">package main
+
+import (
+	"fmt"
+	"hash/fnv"
+)
+
+// JumpHash (Lamping and Veach, 2014): maps key to a bucket in [0, n) with minimal
+// movement when n grows. No memory, no ring, buckets must be numbered 0..n-1.
+func JumpHash(key uint64, n int32) int32 {
+	var b, j int64 = -1, 0
+	for j &lt; int64(n) {
+		b = j
+		key = key*2862933555777941757 + 1
+		j = int64(float64(b+1) * (float64(int64(1)&lt;&lt;31) / float64((key&gt;&gt;33)+1)))
+	}
+	return int32(b)
+}
+
+func keyHash(s string) uint64 {
+	h := fnv.New64a()
+	h.Write([]byte(s))
+	return h.Sum64()
+}
+
+func main() {
+	moved := 0
+	for i := 0; i &lt; 100000; i++ {
+		k := keyHash(fmt.Sprintf("user:%d", i))
+		if JumpHash(k, 4) != JumpHash(k, 5) {
+			moved++
+		}
+	}
+	fmt.Printf("moved %.1f%% (ideal 20%%)\n", float64(moved)/1000)
+}</code></pre>
+  </div>
+  <p>Three design notes. Use a hash that is stable across processes and languages, since a Python batch job and a Java service must agree on placement. Prefer a <em>fixed logical-shard count plus a lookup table</em> for relational sharding (simple, explicit, easy to move one shard), and keep the ring for caches and leaderless stores where membership changes often. Jump hash suits numbered buckets that only grow, such as logical shards.</p>
+
+  <h3>7.2 Shard routing in Spring with <code>AbstractRoutingDataSource</code></h3>
+  <p>Spring's <code>AbstractRoutingDataSource</code> picks a target <code>DataSource</code> each time a connection is requested, by calling <code>determineCurrentLookupKey()</code>. The key must be set <em>before</em> the transaction obtains its connection, i.e. before <code>@Transactional</code> begins, so the shard context is established at the edge (controller, message listener) or by an aspect ordered ahead of the transaction interceptor.</p>
+<pre data-file="ShardContext.java"><code class="language-java">package com.example.sharding;
+
+import java.util.function.Supplier;
+
+/** Carries the current shard key. ScopedValue is cleaner on Java 25, ThreadLocal works everywhere. */
+public final class ShardContext {
+    private static final ThreadLocal&lt;Integer&gt; LOGICAL_SHARD = new ThreadLocal&lt;&gt;();
+    private ShardContext() {}
+
+    public static &lt;T&gt; T onShard(int logicalShard, Supplier&lt;T&gt; work) {
+        Integer previous = LOGICAL_SHARD.get();
+        LOGICAL_SHARD.set(logicalShard);
+        try { return work.get(); }
+        finally {
+            if (previous == null) LOGICAL_SHARD.remove(); else LOGICAL_SHARD.set(previous);
+        }
+    }
+
+    public static Integer current() { return LOGICAL_SHARD.get(); }
+}</code></pre>
+<pre data-file="ShardRoutingDataSource.java"><code class="language-java">package com.example.sharding;
+
+import org.springframework.jdbc.datasource.lookup.AbstractRoutingDataSource;
+
+/** Routes to a physical cluster: logical shard -&gt; cluster name via the shard map. */
+public class ShardRoutingDataSource extends AbstractRoutingDataSource {
+    private final ShardMap shardMap;
+
+    public ShardRoutingDataSource(ShardMap shardMap) { this.shardMap = shardMap; }
+
+    @Override
+    protected Object determineCurrentLookupKey() {
+        Integer shard = ShardContext.current();
+        if (shard == null) {
+            // Fail loudly: a silent default shard is how data ends up in the wrong place.
+            throw new IllegalStateException("No shard key bound for this unit of work");
+        }
+        return shardMap.clusterFor(shard);
+    }
+}</code></pre>
+<pre data-file="ShardMap.java"><code class="language-java">package com.example.sharding;
+
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.NavigableMap;
+import java.util.TreeMap;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.CRC32C;
+
+/** 1,024 logical shards; contiguous logical ranges map to clusters. Swapped atomically on change. */
+public class ShardMap {
+    public static final int LOGICAL_SHARDS = 1024;
+    // key = first logical shard of a range, value = cluster name
+    private final AtomicReference&lt;NavigableMap&lt;Integer, String&gt;&gt; ranges;
+
+    public ShardMap(NavigableMap&lt;Integer, String&gt; initial) {
+        this.ranges = new AtomicReference&lt;&gt;(new TreeMap&lt;&gt;(initial));
+    }
+
+    public static int logicalShardOf(UUID tenantId) {
+        CRC32C crc = new CRC32C();
+        crc.update(ByteBuffer.allocate(16)
+            .putLong(tenantId.getMostSignificantBits())
+            .putLong(tenantId.getLeastSignificantBits()).array());
+        return (int) (crc.getValue() % LOGICAL_SHARDS);
+    }
+
+    public static int logicalShardOf(String key) {
+        CRC32C crc = new CRC32C();
+        crc.update(key.getBytes(StandardCharsets.UTF_8));
+        return (int) (crc.getValue() % LOGICAL_SHARDS);
+    }
+
+    public String clusterFor(int logicalShard) {
+        return ranges.get().floorEntry(logicalShard).getValue();
+    }
+
+    /** Called by a watcher on etcd / a config table after a shard move is cut over. */
+    public void replace(NavigableMap&lt;Integer, String&gt; next) {
+        ranges.set(new TreeMap&lt;&gt;(next));
+    }
+}</code></pre>
+<pre data-file="ShardingConfig.java"><code class="language-java">package com.example.sharding;
+
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Primary;
+
+import javax.sql.DataSource;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.TreeMap;
+
+@Configuration
+public class ShardingConfig {
+
+    @Bean
+    ShardMap shardMap() {
+        return new ShardMap(new TreeMap&lt;&gt;(Map.of(0, "cluster-1", 512, "cluster-2")));
+    }
+
+    @Bean
+    @Primary
+    DataSource dataSource(ShardMap shardMap) {
+        Map&lt;Object, Object&gt; targets = new HashMap&lt;&gt;();
+        targets.put("cluster-1", pool("cluster-1", "jdbc:postgresql://c1-primary:5432/app"));
+        targets.put("cluster-2", pool("cluster-2", "jdbc:postgresql://c2-primary:5432/app"));
+        ShardRoutingDataSource ds = new ShardRoutingDataSource(shardMap);
+        ds.setTargetDataSources(targets);
+        ds.setLenientFallback(false); // never fall back to a default target
+        ds.afterPropertiesSet();
+        return ds;
+    }
+
+    private static DataSource pool(String name, String url) {
+        HikariConfig c = new HikariConfig();
+        c.setPoolName(name);
+        c.setJdbcUrl(url);
+        c.setUsername(System.getenv("DB_USER"));
+        c.setPassword(System.getenv("DB_PASSWORD"));
+        c.setMaximumPoolSize(20); // per cluster, per instance: multiply by instances when sizing
+        return new HikariDataSource(c);
+    }
+}</code></pre>
+<pre data-file="OrderController.java"><code class="language-java">package com.example.sharding;
+
+import org.springframework.web.bind.annotation.*;
+import java.util.UUID;
+
+@RestController
+@RequestMapping("/tenants/{tenantId}/orders")
+public class OrderController {
+    private final OrderService orders;
+    public OrderController(OrderService orders) { this.orders = orders; }
+
+    @PostMapping
+    public OrderDto create(@PathVariable UUID tenantId, @RequestBody CreateOrder cmd) {
+        // Bind the shard BEFORE entering the @Transactional service method.
+        return ShardContext.onShard(ShardMap.logicalShardOf(tenantId),
+            () -&gt; orders.create(tenantId, cmd));
+    }
+}</code></pre>
+  <p>(<code>OrderService</code>, <code>OrderDto</code> and <code>CreateOrder</code> are ordinary application classes and omitted.) Production notes. First, if a logical shard is a PostgreSQL <em>schema</em> inside a cluster (Instagram's and Notion's approach), also set <code>search_path</code> or qualify table names per shard; Hibernate's multi-tenancy SPI (<code>MultiTenantConnectionProvider</code> plus <code>CurrentTenantIdentifierResolver</code>) is the cleaner fit for schema-per-shard. Second, connection counts multiply: 2 clusters × 20 connections × 40 service instances is 1,600 connections, which is why proxies (PgBouncer, Vitess, Figma's DBProxy) appear quickly. Third, the shard map must be swapped atomically and only after cutover; a router that reads a half-updated map can write a tenant to two places.</p>
+
+  <h3>7.3 Lag-aware read/write splitting with an LSN token (PostgreSQL)</h3>
+  <p>Within one shard, route read-only transactions to a replica only if it has replayed the user's last write. The write path records <code>pg_current_wal_lsn()</code> after commit; the read path compares with <code>pg_last_wal_replay_lsn()</code> on the replica.</p>
+<pre data-file="CausalReads.java"><code class="language-java">package com.example.replication;
+
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Component;
+
+import javax.sql.DataSource;
+import java.time.Duration;
+import java.util.function.Function;
+
+/** Reads from the replica when it has caught up to the caller's token, else from the primary. */
+@Component
+public class CausalReads {
+    private final JdbcTemplate primary;
+    private final JdbcTemplate replica;
+
+    public CausalReads(DataSource primaryDs, DataSource replicaDs) {
+        this.primary = new JdbcTemplate(primaryDs);
+        this.replica = new JdbcTemplate(replicaDs);
+    }
+
+    /** Call after a write transaction commits; store the token in the user's session or return it to the client. */
+    public String currentLsn() {
+        return primary.queryForObject("select pg_current_wal_lsn()::text", String.class);
+    }
+
+    public &lt;T&gt; T read(String minLsn, Duration maxWait, Function&lt;JdbcTemplate, T&gt; query) {
+        if (minLsn == null) return query.apply(replica);
+        long deadline = System.nanoTime() + maxWait.toNanos();
+        do {
+            Boolean caughtUp = replica.queryForObject(
+                "select pg_last_wal_replay_lsn() &gt;= ?::pg_lsn", Boolean.class, minLsn);
+            if (Boolean.TRUE.equals(caughtUp)) return query.apply(replica);
+            Thread.onSpinWait();
+        } while (System.nanoTime() &lt; deadline);
+        return query.apply(primary); // fall back rather than serve stale data
+    }
+}</code></pre>
+  <p>A real implementation would have several replicas, track each one's replay LSN from a background poller rather than querying per request, and expose a "fell back to primary" metric, since a high fallback rate means the replicas are too far behind to be useful. In MySQL the equivalent is capturing <code>@@gtid_executed</code> (or the session's last GTID via <code>session_track_gtids</code>) and calling <code>WAIT_FOR_EXECUTED_GTID_SET(gtid, timeout)</code> on the replica. For simpler needs, Spring's <code>LazyConnectionDataSourceProxy</code> with a read-only target (Spring Framework 6.1.2 and later) routes <code>@Transactional(readOnly = true)</code> to a replica pool <span class="tag version">Version-sensitive · checked Nov 2026</span>; combine it with a sticky-to-primary window after writes.</p>
+
+  <h3>7.4 Globally unique, shard-encoded IDs</h3>
+  <p>Auto-increment does not work across shards. Instagram's published scheme packs a millisecond timestamp, the logical shard ID and a per-shard sequence into 64 bits, so IDs sort roughly by time and the shard can be read from the ID itself, eliminating a lookup for routing by ID.</p>
+  <div class="code-tabs">
+<pre data-lang="Java" data-file="ShardedIdGenerator.java"><code class="language-java">package com.example.ids;
+
+/** 41 bits ms since custom epoch | 13 bits logical shard | 10 bits sequence. Single generator per shard. */
+public final class ShardedIdGenerator {
+    private static final long EPOCH_MS = 1_704_067_200_000L; // 2024-01-01T00:00:00Z
+    private final long shardId;
+    private long lastMs = -1, seq = 0;
+
+    public ShardedIdGenerator(int shardId) {
+        if (shardId &lt; 0 || shardId &gt;= 8192) throw new IllegalArgumentException("13-bit shard");
+        this.shardId = shardId;
+    }
+
+    public synchronized long next() {
+        long now = System.currentTimeMillis();
+        if (now &lt; lastMs) now = lastMs;              // clock went backwards: hold time still
+        if (now == lastMs) {
+            seq = (seq + 1) &amp; 0x3FF;
+            if (seq == 0) {                             // 1,024 IDs used this ms: wait for next ms
+                while ((now = System.currentTimeMillis()) &lt;= lastMs) Thread.onSpinWait();
+            }
+        } else {
+            seq = 0;
+        }
+        lastMs = now;
+        return ((now - EPOCH_MS) &lt;&lt; 23) | (shardId &lt;&lt; 10) | seq;
+    }
+
+    public static int shardOf(long id) { return (int) ((id &gt;&gt; 10) &amp; 0x1FFF); }
+    public static long epochMillisOf(long id) { return (id &gt;&gt; 23) + EPOCH_MS; }
+
+    public static void main(String[] args) {
+        var g = new ShardedIdGenerator(1337);
+        long id = g.next();
+        System.out.println(id + " shard=" + shardOf(id) + " ts=" + epochMillisOf(id));
+    }
+}</code></pre>
+<pre data-lang="SQL (PostgreSQL)" data-file="next_id.sql"><code class="language-sql">-- In the spirit of Instagram's 2012 PL/pgSQL function: one function per logical-shard schema.
+CREATE SCHEMA IF NOT EXISTS shard_1337;
+CREATE SEQUENCE shard_1337.id_seq;
+
+CREATE OR REPLACE FUNCTION shard_1337.next_id(OUT result bigint) AS $$
+DECLARE
+    our_epoch  bigint := 1704067200000;   -- 2024-01-01 UTC in ms
+    seq_id     bigint;
+    now_ms     bigint;
+    shard_id   int    := 1337;
+BEGIN
+    SELECT nextval('shard_1337.id_seq') % 1024 INTO seq_id;
+    SELECT floor(extract(epoch FROM clock_timestamp()) * 1000) INTO now_ms;
+    result := (now_ms - our_epoch) &lt;&lt; 23;
+    result := result | (shard_id &lt;&lt; 10);
+    result := result | seq_id;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TABLE shard_1337.photos (
+    id         bigint PRIMARY KEY DEFAULT shard_1337.next_id(),
+    owner_id   bigint NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);</code></pre>
+  </div>
+  <p>Trade-offs: 41 bits of milliseconds last about 69 years from the epoch; 10 sequence bits cap a shard at 1,024 IDs per millisecond; IDs leak creation time and approximate volume (do not expose them where that matters). UUIDv7 (RFC 9562, 2024) is the standard alternative when you do not need the shard encoded: time-ordered, 128 bits, generated anywhere without coordination, and index-friendly unlike random UUIDv4.</p>
+
+  <h3>7.5 Cross-shard fan-out with bounded latency</h3>
+<pre data-file="ScatterGather.java"><code class="language-java">package com.example.sharding;
+
+import java.time.Duration;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.function.IntFunction;
+
+/** Run one query per cluster on virtual threads, return partial results on timeout. */
+public final class ScatterGather {
+    public record Result&lt;T&gt;(List&lt;T&gt; rows, Set&lt;String&gt; failedClusters) {}
+
+    public static &lt;T&gt; Result&lt;T&gt; query(List&lt;String&gt; clusters, Duration timeout,
+                                      IntFunction&lt;List&lt;T&gt;&gt; perClusterIndex) throws InterruptedException {
+        try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            List&lt;Callable&lt;List&lt;T&gt;&gt;&gt; tasks = new ArrayList&lt;&gt;();
+            for (int i = 0; i &lt; clusters.size(); i++) {
+                int idx = i;
+                tasks.add(() -&gt; perClusterIndex.apply(idx));
+            }
+            List&lt;Future&lt;List&lt;T&gt;&gt;&gt; futures = pool.invokeAll(tasks, timeout.toMillis(), TimeUnit.MILLISECONDS);
+            List&lt;T&gt; rows = new ArrayList&lt;&gt;();
+            Set&lt;String&gt; failed = new TreeSet&lt;&gt;();
+            for (int i = 0; i &lt; futures.size(); i++) {
+                try { rows.addAll(futures.get(i).get()); }
+                catch (CancellationException | ExecutionException e) { failed.add(clusters.get(i)); }
+            }
+            return new Result&lt;&gt;(rows, failed);
+        }
+    }
+}</code></pre>
+  <p>Scatter/gather is acceptable for rare, admin-type queries; the response must say it is partial when a shard times out, and the caller decides whether partial is acceptable. For ORDER BY + LIMIT across shards, each shard must return its own top <em>k</em> (not top <em>k/S</em>) and the merger re-sorts; for <code>OFFSET</code>-based pagination, the cost multiplies by shard count, which is one more reason to use keyset pagination (Chapter 4).</p>
+</section>
+
+<section id="applications">
+  <h2>8. Applications: How Teams Actually Use These Mechanisms</h2>
+
+  <h3>8.1 The scaling ladder before sharding</h3>
+  <p>Experienced teams climb a ladder and shard only when the next rung is exhausted. Each rung is cheaper and less invasive than the one after it, and each buys a multiple of headroom. <span class="tag opinion">Opinion</span></p>
+  <ol>
+    <li><strong>Fix the queries.</strong> Missing indexes, N+1 queries and OFFSET pagination (Chapter 4) are frequently responsible for most of the load. pg_stat_statements usually shows a handful of statements dominating total time.</li>
+    <li><strong>Scale up.</strong> Moving to a larger instance class is an hour of work. Cloud instances with hundreds of vCPUs and terabytes of RAM exist; a primary that keeps the working set in memory and uses fast NVMe or provisioned IOPS handles tens of thousands of write transactions per second <span class="tag version">Version-sensitive · checked Nov 2026</span>.</li>
+    <li><strong>Cache.</strong> Absorb hot reads in Redis or application caches (Chapter 3), with explicit invalidation.</li>
+    <li><strong>Add read replicas.</strong> Offload read-heavy endpoints and reports, with the lag handling from §3.6.</li>
+    <li><strong>Functional (vertical) partitioning.</strong> Move whole table groups owned by different domains (billing, notifications, audit logs) to separate clusters. No shard key needed; joins across the boundary become application calls. GitHub's 2021 work (§9.2) is a large-scale example.</li>
+    <li><strong>Archive and tier.</strong> Move cold data (old orders, audit events) to cheaper storage or a partitioned archive table, shrinking the hot dataset and backup/restore time.</li>
+    <li><strong>Horizontal sharding</strong> by an entity key, either hand-built or with Vitess/Citus, or migrate to a distributed SQL database.</li>
+  </ol>
+  <p>The signals that the last rung is near: write IOPS or WAL generation near hardware limits; vacuum (or InnoDB purge) unable to keep up on the largest tables; backups and restores exceeding the RTO; schema migrations on the largest tables taking days; replication lag that cannot be held down at peak; or, for PostgreSQL specifically, transaction ID wraparound pressure on very large, very busy tables. Notion and Figma both cite combinations of these in their write-ups (§9).</p>
+
+  <h3>8.2 Choosing a shard key</h3>
+  <p>The shard key is the most consequential and least reversible decision in a sharded design. A good key satisfies four properties:</p>
+  <ul>
+    <li><strong>High cardinality and even distribution</strong>: many distinct values, none of which dominates (country code fails; user ID usually passes).</li>
+    <li><strong>Request locality</strong>: most requests touch data for a single key value, so they are served by one shard. In B2B SaaS that is almost always the tenant (workspace, organisation, shop); in consumer apps, the user, or the container object (a document, a channel).</li>
+    <li><strong>Transaction locality</strong>: the invariants that must be enforced atomically live within one key value (an order and its line items; a workspace's blocks).</li>
+    <li><strong>Stability</strong>: the key of a row never changes. If a user can move between organisations, sharding by organisation means moving their rows.</li>
+  </ul>
+  <p>The result is usually a <strong>hierarchy</strong>: root entity (tenant) and all its descendants share a shard, with the root's ID propagated into every child table as part of the primary key (<code>PRIMARY KEY (tenant_id, order_id)</code>). Citus calls this co-location; Figma calls groups of tables sharing a key "colos". Tables that are small and read everywhere (currencies, plans, feature flags) are replicated to every shard as <strong>reference tables</strong> rather than sharded.</p>
+  <p>When access patterns disagree (messages read by channel but also by user), pick the key for the dominant, latency-critical path and serve the other from a derived, differently-partitioned copy fed by CDC. Trying to satisfy both with one key leads to scatter/gather on the hot path.</p>
+
+  <h3>8.3 Multi-tenant SaaS: pooled, siloed and hybrid</h3>
+  <p>Most B2B platforms end up with a hybrid: thousands of small tenants pooled into shared shards (cheap, efficient), with the largest or most regulated tenants on dedicated shards (isolation, data residency, custom maintenance windows). A tenant directory (§3.11) makes this possible because placement is a per-tenant decision rather than a hash outcome. The directory also enables <strong>tenant moves</strong>, the main rebalancing operation in such systems: copy one tenant's rows via filtered CDC, cut over, delete.</p>
+
+  <h3>8.4 Global applications</h3>
+  <p>For users spread across continents, the common patterns are: a single primary region with read replicas in other regions (simple, but writes pay cross-region latency); <strong>geo-partitioning</strong>, where each user's or tenant's data is homed in their region and the shard map is region-aware (data residency comes almost for free); and consensus databases with per-row region placement (Spanner, CockroachDB <code>REGIONAL BY ROW</code>). Active-active multi-leader with conflict resolution is used mostly for data whose conflicts are naturally mergeable (counters, carts, presence). Chapter 9 of this part covers multi-region failover.</p>
+
+  <h3>8.5 Leaderless stores for high-volume, key-addressed data</h3>
+  <p>Messaging histories, activity feeds, IoT telemetry and per-user timelines fit Cassandra/ScyllaDB/DynamoDB well: one dominant access path (by partition key, ordered within), very high write rates, and tolerance for tunable consistency. Teams use <code>LOCAL_QUORUM</code> for both reads and writes in multi-DC Cassandra so that each datacenter serves consistent reads without cross-DC latency, and accept eventual consistency across DCs.</p>
+
+  <h3>8.6 Replication as a data-integration backbone</h3>
+  <p>Logical replication is not only for replicas. Debezium reads the PostgreSQL WAL or MySQL binlog and publishes row changes to Kafka; consumers maintain search indexes, caches, global secondary indexes, cross-shard analytical copies and the outbox pattern (Chapter 6). Online schema-change tools (gh-ost reads the binlog; pg_repack and pgroll work at the table level) and online resharding (§4.7) are built on the same capability.</p>
+</section>
+
+<section id="case-studies">
+  <h2>9. Case Studies</h2>
+  <p>All five accounts are first-party engineering write-ups. Numbers are as reported by the companies at the time of writing; read the originals for detail.</p>
+
+  <h3>9.1 Notion: sharding PostgreSQL by workspace <span class="tag fact">Verified</span></h3>
+  <p>Source: <a href="https://www.notion.com/blog/sharding-postgres-at-notion">Herding elephants: lessons learned from sharding Postgres at Notion</a> (2021).</p>
+  <p>Notion's data model is a tree of "blocks" that grew to a very large single PostgreSQL table, and the monolithic database showed the classic symptoms: CPU spikes, vacuum stalls, and the looming threat of transaction ID wraparound. The team chose <strong>workspace ID</strong> as the partition key, since nearly every query is scoped to a workspace, and sharded the block table plus everything transitively related to it, so a workspace's data stays together. They chose application-level sharding over a third-party solution to retain control, and set up <strong>480 logical shards</strong> (PostgreSQL schemas) spread over <strong>32 physical databases</strong>, a count chosen because 480 divides evenly in many ways, allowing future rebalancing to different physical counts by moving whole schemas. Migration followed the pattern in §4.7: double-write (via an audit log and catch-up process), backfill historical data, verify with dark reads comparing old and new results, then switch over with a short planned window. Lessons the team draws include sharding earlier, before the pressure is acute, and the importance of the verification phase.</p>
+  <p><strong>What to take away:</strong> many logical shards per physical host, a tenant-scoped key, and verification as a first-class phase. Notion later published follow-ups on expanding the shard fleet; the logical-shard design made that a matter of moving schemas, not re-hashing data.</p>
+
+  <h3>9.2 GitHub: functional partitioning of MySQL <span class="tag fact">Verified</span></h3>
+  <p>Source: <a href="https://github.blog/engineering/partitioning-githubs-relational-databases-scale/">Partitioning GitHub's relational databases to handle scale</a> (2021).</p>
+  <p>GitHub's main MySQL cluster (<code>mysql1</code>) held most of the core data. Rather than horizontally sharding first, the team split it <strong>by domain</strong>: they defined <em>schema domains</em>, groups of tables that are queried and modified together, and enforced the boundaries with linters in CI and at runtime that flag queries joining across domains and transactions spanning domains, which developers then rewrote. Once a domain had no cross-domain queries or transactions, it could be moved to its own cluster. The post describes moving tables with minimal downtime by setting up replication to the new cluster and cutting over, and reports large reductions in load on the primary cluster. For the largest tables, GitHub also adopted Vitess for horizontal sharding.</p>
+  <p><strong>What to take away:</strong> functional partitioning is often the highest-value first step; the hard part is not moving data but finding and removing the cross-boundary queries, which tooling (query linters, runtime instrumentation) makes tractable. The same tooling becomes the guardrail that keeps boundaries intact afterwards.</p>
+
+  <h3>9.3 Shopify: pods <span class="tag fact">Verified</span></h3>
+  <p>Source: <a href="https://shopify.engineering/a-pods-architecture-to-allow-shopify-to-scale">A Pods Architecture To Allow Shopify To Scale</a> (2018).</p>
+  <p>Shopify had already sharded its MySQL database by shop, but other datastores (Redis, Memcached) were shared, so a failure or overload in one shared component could affect every shop. Pods generalise sharding to the whole data tier: a <strong>pod</strong> is a fully isolated set of datastores (MySQL, Redis, Memcached) hosting a subset of shops; stateless application workers are shared and connect to the right pod per request. A routing layer called <strong>Sorting Hat</strong> looks at the request's host and attaches the pod ID, so requests are routed to the correct pod. Shops can be moved between pods to rebalance (Shopify built tooling for this, including its open-source Ghostferry data mover). Each pod can also be failed over between datacenters independently.</p>
+  <p><strong>What to take away:</strong> shard the <em>whole stateful stack</em>, not only the relational database, to bound blast radius; route as early as possible (at the edge, by tenant); and make tenant moves a routine operation.</p>
+
+  <h3>9.4 Figma: horizontally sharding PostgreSQL with a proxy <span class="tag fact">Verified</span></h3>
+  <p>Source: <a href="https://www.figma.com/blog/how-figmas-databases-team-lived-to-tell-the-scale/">How Figma's databases team lived to tell the scale</a> (2024).</p>
+  <p>Figma first scaled with vertical partitioning, moving groups of tables to their own RDS PostgreSQL databases. As some individual tables grew too large for one instance, the team built horizontal sharding in-house, on RDS PostgreSQL, rather than migrating to a different database. Key ideas from the write-up: tables are grouped into <strong>colos</strong> that share a shard key (for example user, file or organisation ID) so related rows co-locate and joins and transactions within a colo stay single-shard; <strong>logical sharding</strong> was rolled out before physical sharding, using per-shard PostgreSQL views so the application could run against the sharded model, and be rolled back, while data still physically lived in one database; a new Go service, <strong>DBProxy</strong>, parses queries, determines the target shard(s), supports a constrained subset of cross-shard queries via scatter/gather, and adds load shedding and observability; and the physical failover to sharded databases was done per table group with brief, planned interruptions. The team deliberately limited supported query shapes to keep the proxy simple.</p>
+  <p><strong>What to take away:</strong> separate the logical change (application routes by shard key) from the physical change (data moves), so each is reversible and testable alone; and narrow the SQL surface rather than build a general distributed query planner.</p>
+
+  <h3>9.5 Instagram: IDs that encode the shard <span class="tag fact">Verified</span></h3>
+  <p>Source: <a href="https://instagram-engineering.com/sharding-ids-at-instagram-1cf5a71e5a5c">Sharding &amp; IDs at Instagram</a> (2012).</p>
+  <p>Instagram sharded PostgreSQL into several thousand logical shards, implemented as PostgreSQL schemas, mapped onto far fewer physical servers, and needed IDs that were unique across shards, roughly time-sortable and 64-bit. After considering ticket servers, Twitter Snowflake-style services and UUIDs, they generated IDs inside PostgreSQL with a PL/pgSQL function: 41 bits of milliseconds since a custom epoch, 13 bits of logical shard ID, and 10 bits from a per-shard sequence modulo 1,024. The design needs no extra service, and the shard can be derived from any ID. §7.4 implements the same layout.</p>
+  <p><strong>What to take away:</strong> design ID generation together with sharding; IDs that carry their shard make routing by ID free and survive physical reshuffles because the <em>logical</em> shard never changes.</p>
+
+  <h3>9.6 A cautionary incident: cross-region failover <span class="tag fact">Verified</span></h3>
+  <p>GitHub's public post-incident analysis of its October 21, 2018 outage describes a brief network partition between a US East Coast datacenter and its hub that led its MySQL orchestration tooling (Orchestrator, Raft-based) to promote primaries in the West Coast datacenter. Writes had landed in both locations during the window, the application tier could not tolerate the cross-country latency, and restoring consistency took about 24 hours of degraded service. The lessons generalise: automated failover must be bounded by topology rules (it should not promote across regions without considering latency and data divergence), and an unflushed write set on the old primary is real data that someone must reconcile. The analysis is on the GitHub blog (search "October 21 post-incident analysis").</p>
+</section>
+
+<section id="tradeoffs-limits">
+  <h2>10. Advantages, Limitations and Operational Cost</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Approach</th><th>Advantages</th><th>Limitations</th><th>Operational cost</th></tr></thead>
+    <tbody>
+      <tr><td>Single-leader, async</td><td>Simple; no write conflicts; low commit latency; read scaling</td><td>RPO &gt; 0 on failover; stale replica reads; writes capped by one node</td><td>Low; failover tooling and lag monitoring required</td></tr>
+      <tr><td>Single-leader, sync/semi-sync</td><td>RPO = 0 for single failures</td><td>Commit latency includes a replica RTT; write stalls if no sync replica (or silent fallback to async in MySQL)</td><td>Low to medium; need ≥2 candidate sync replicas</td></tr>
+      <tr><td>Consensus replication (Raft/Paxos per range)</td><td>Automatic, provably safe failover; RPO = 0; no split brain</td><td>Majority required for writes; cross-region quorum latency</td><td>Medium; usually bundled in a distributed SQL product</td></tr>
+      <tr><td>Multi-leader</td><td>Local writes in every region; tolerates inter-region partitions</td><td>Conflicts; constraints and sequences break; hard to reason about</td><td>High; conflict monitoring and repair</td></tr>
+      <tr><td>Leaderless quorum</td><td>High availability; good tail latency; no failover step</td><td>Not linearizable; LWW loses concurrent writes; tombstone and repair hazards</td><td>Medium to high; repairs, compaction tuning</td></tr>
+      <tr><td>Key-range partitioning</td><td>Efficient range scans; adaptive split points</td><td>Hot spots on sequential keys</td><td>Medium; split and merge management (automatic in modern systems)</td></tr>
+      <tr><td>Hash partitioning</td><td>Even spread; no sequential hot spot</td><td>No range scans on the key; per-key hot spots remain</td><td>Medium</td></tr>
+      <tr><td>Directory partitioning</td><td>Per-tenant placement, isolation and moves</td><td>Directory is a critical dependency; extra lookup</td><td>Medium; cache and replicate the directory</td></tr>
+      <tr><td>Application-level sharding</td><td>Full control; works on managed PostgreSQL/MySQL; incremental</td><td>Every service must be shard-aware; cross-shard queries and transactions are yours to build</td><td>High; you own routing, moves, IDs, migrations across N databases</td></tr>
+      <tr><td>Vitess / Citus</td><td>Routing, resharding, and fan-out provided; mature at large scale</td><td>Query and feature restrictions; another distributed system to run</td><td>Medium to high (lower with managed offerings)</td></tr>
+      <tr><td>Distributed SQL (Spanner, CockroachDB, YugabyteDB, TiDB)</td><td>Transparent sharding; distributed transactions; global indexes</td><td>Higher per-write latency; cost; PostgreSQL/MySQL compatibility gaps</td><td>Medium; different performance tuning model</td></tr>
+    </tbody>
+  </table></div>
+  <p>Two costs are routinely underestimated. First, <strong>schema migrations multiply</strong>: a migration across 32 or 500 databases must be orchestrated, observed and resumable; partial application leaves shards with different schemas, so code must tolerate both for a while. Second, <strong>operational tasks scale with shard count</strong>: backups, restores, version upgrades, parameter changes and incident response all become fleet operations that need automation from day one.</p>
+</section>
+
+<section id="tradeoffs">
+  <h2>11. Engineering Trade-offs and Decision Guide</h2>
+  <h3>11.1 Choosing a replication design</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Requirement</th><th>Prefer</th><th>Why</th></tr></thead>
+    <tbody>
+      <tr><td>System of record, RPO = 0, one region</td><td>Single-leader, synchronous to ANY 1 of 2+ replicas in other AZs</td><td>No loss on single failure; one slow replica does not stall commits</td></tr>
+      <tr><td>RPO of seconds acceptable, lowest latency</td><td>Single-leader async plus frequent WAL archiving</td><td>Cheapest; PITR covers logical errors</td></tr>
+      <tr><td>Automatic safe failover across AZs is critical</td><td>Consensus-based store (or Patroni with sync mode)</td><td>Majority-based leadership excludes split brain</td></tr>
+      <tr><td>Writes in every region with local latency, mergeable data</td><td>Multi-leader with CRDTs, or leaderless with LOCAL_QUORUM</td><td>Conflicts merge deterministically</td></tr>
+      <tr><td>Writes in every region, non-mergeable invariants</td><td>Home-region per record, or distributed SQL with regional placement</td><td>Avoids conflicts by construction</td></tr>
+      <tr><td>Very high write volume, key-value access, tunable freshness</td><td>Leaderless (Cassandra/ScyllaDB) or DynamoDB</td><td>Horizontal writes built in, no failover step</td></tr>
+    </tbody>
+  </table></div>
+
+  <h3>11.2 Choosing a sharding approach</h3>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart TD
+  A["Single primary near a limit?"] -->|No| B["Do not shard: tune, scale up, cache, replicas"]
+  A -->|Yes| C["Is load concentrated in a few domains?"]
+  C -->|Yes| D["Functional partitioning first"]
+  C -->|No| E["Does a key scope most requests and invariants?"]
+  D --> E
+  E -->|No| F["Consider distributed SQL, or redesign the model"]
+  E -->|Yes| G["Starting fresh or can migrate engines?"]
+  G -->|Yes| H["Distributed SQL or managed sharded service"]
+  G -->|No| I["MySQL or PostgreSQL in place?"]
+  I -->|MySQL| J["Vitess"]
+  I -->|PostgreSQL| K["Citus, or app-level sharding with logical shards"]
+</pre>
+<figcaption>Figure 5.6 — A decision flow for sharding a relational workload.</figcaption>
+</figure>
+  <p><strong>Reading the diagram:</strong> the flow pushes sharding as late as possible and functional partitioning first, then asks the question that determines whether sharding will be pleasant: does one key scope both requests and invariants? If not, any sharded design will be dominated by cross-shard work, and a database that hides it (distributed SQL) or a model change is the better investment. Between Vitess, Citus and in-house routing, the deciding factors are the engine you already run and whether your managed provider supports the tool (Citus is available as a managed service on Azure; many managed PostgreSQL services do not support it) <span class="tag version">Version-sensitive · checked Nov 2026</span>. <span class="tag opinion">Opinion</span></p>
+
+  <h3>11.3 Hash versus range versus directory</h3>
+  <ul>
+    <li>Choose <strong>hash</strong> when access is by exact key and the key space is large: user IDs, session IDs, device IDs.</li>
+    <li>Choose <strong>range</strong> when range scans on the key are the main access path and you can avoid sequential write hot spots (compound keys with a high-cardinality prefix), or when the database splits ranges automatically.</li>
+    <li>Choose <strong>directory</strong> for multi-tenant systems with very uneven tenant sizes, data-residency requirements or the need to move tenants individually. Often combined: a hash of tenant ID selects a default logical shard, and the directory overrides placement for exceptions.</li>
+  </ul>
+
+  <h3>11.4 Local versus global secondary indexes</h3>
+  <p>Use local indexes when queries usually include the shard key too (<code>WHERE tenant_id = ? AND status = ?</code>), which is the common case in tenant-sharded systems and the reason the shard key is often the first column of every index. Use a global index when a lookup by another attribute is on the hot path (login by email) and accept either asynchronous staleness (fine for search, not for uniqueness checks) or the latency and complexity of synchronous maintenance.</p>
+</section>
+
+<section id="mistakes">
+  <h2>12. Common Mistakes and Production Failures</h2>
+  <ul>
+    <li><strong>Read/write splitting without lag handling.</strong> Routing every <code>readOnly = true</code> transaction to a replica, including the one that renders the page after a save. Fix: read-your-writes tokens or a sticky-to-primary window (§3.6, §7.3).</li>
+    <li><strong>Treating synchronous replication as read consistency.</strong> <code>synchronous_commit = on</code> means the standby flushed the WAL, not that a query on it sees the row. Use <code>remote_apply</code> if reads on the standby must see the write, and accept the latency.</li>
+    <li><strong>Unmonitored semi-sync fallback.</strong> MySQL semi-sync degrades to async on timeout; without an alert on <code>Rpl_semi_sync_source_status</code> you discover the RPO change during the failover that loses data.</li>
+    <li><strong>Failover without fencing.</strong> Relying on "the old primary is surely dead" or on DNS changes that clients cache. Use a consensus-backed lease plus self-demotion, STONITH, or fencing tokens.</li>
+    <li><strong>Over-eager failure detection.</strong> Timeouts of a few seconds fail over during GC pauses or network blips, producing more downtime than they prevent, and cascading moves under load.</li>
+    <li><strong>Abandoned replication slots.</strong> A decommissioned replica or stalled CDC connector holds a slot, WAL accumulates, and the primary's disk fills. Alert on slot lag; set <code>max_slot_wal_keep_size</code>.</li>
+    <li><strong>Long queries on hot standbys.</strong> Either cancelled ("canceling statement due to conflict with recovery") or, with <code>hot_standby_feedback</code>, causing primary bloat. Run analytics on a dedicated replica or a warehouse.</li>
+    <li><strong>Hash mod N on physical nodes.</strong> Adding a node moves most data. Use logical shards, consistent hashing or jump hash.</li>
+    <li><strong>Unstable hash functions.</strong> <code>String.hashCode()</code> is stable in Java but not portable; Python's <code>hash()</code> is randomised per process; Go map iteration order is random. Use a documented hash (Murmur3, xxHash, CRC32C, MD5 truncated) everywhere.</li>
+    <li><strong>A low-cardinality or mutable shard key.</strong> Sharding by country or plan type creates a few giant shards; sharding by an attribute that changes forces row moves.</li>
+    <li><strong>Monotonic keys on range-partitioned stores.</strong> Timestamp or sequence prefixes send all writes to the tail partition.</li>
+    <li><strong>Ignoring the celebrity problem.</strong> Perfect key distribution, terrible load distribution. A viral post, a giant tenant, or a bot account saturates one shard.</li>
+    <li><strong>Cross-shard transactions by accident.</strong> A service method updates two tenants' rows (a transfer between workspaces) inside one <code>@Transactional</code>; with routing per transaction, half the work goes to the wrong shard or fails. Make cross-shard operations explicit sagas (Chapter 6).</li>
+    <li><strong>Unique constraints that silently become per-shard.</strong> <code>UNIQUE(email)</code> on each shard does not prevent duplicates across shards. Use a global lookup table with its own uniqueness.</li>
+    <li><strong>Too few logical shards.</strong> Starting with 4 shards and hash-mod-4 makes the first reshard a full re-hash; start with hundreds or thousands of logical shards.</li>
+    <li><strong>Resharding with application dual writes and no verification.</strong> Non-atomic double writes diverge; without checksums or shadow reads the divergence is discovered by customers.</li>
+    <li><strong>Leaderless deletes without timely repair.</strong> Zombie data reappears after <code>gc_grace_seconds</code>.</li>
+    <li><strong>Assuming quorum reads are linearizable.</strong> Failed writes that partially succeeded and LWW with clock skew break that assumption; use LWT or a consensus store for compare-and-set.</li>
+  </ul>
+</section>
+
+<section id="production">
+  <h2>13. Production Engineering</h2>
+  <h3>13.1 Monitoring</h3>
+  <ul>
+    <li><strong>Replication lag</strong> in time and bytes: PostgreSQL <code>pg_stat_replication.replay_lag</code> and <code>pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn)</code>; MySQL heartbeat tables rather than <code>Seconds_Behind_Source</code>. Alert on sustained lag above your read-your-writes window.</li>
+    <li><strong>Synchronous replication state</strong>: <code>sync_state</code> in <code>pg_stat_replication</code>, <code>Rpl_semi_sync_source_status</code> and <code>Rpl_semi_sync_source_no_tx</code> in MySQL.</li>
+    <li><strong>Replication slots</strong>: retained WAL per slot, inactive slots.</li>
+    <li><strong>Per-shard RED metrics</strong>: request rate, error rate and latency per shard, so a hot shard stands out against the fleet median; CPU, IOPS and connection counts per cluster.</li>
+    <li><strong>Hot keys</strong>: sampled top-k keys per shard (Redis <code>--hotkeys</code>, application-side count-min sketches, DynamoDB CloudWatch Contributor Insights).</li>
+    <li><strong>Router health</strong>: shard-map version per service instance (all instances should converge quickly after a move), scatter/gather rate, partial-result rate, fallback-to-primary rate.</li>
+    <li><strong>Leaderless repair</strong>: time since last successful repair per table, pending hints, dropped mutations, tombstone warnings.</li>
+  </ul>
+
+  <h3>13.2 Reliability</h3>
+  <ul>
+    <li>Place replicas across availability zones; for quorum systems, place one replica per AZ so an AZ loss leaves a majority.</li>
+    <li>Rehearse failover regularly (game days), measuring actual RTO and RPO, including client reconnection: HikariCP's <code>maxLifetime</code>, DNS TTLs and JDBC multi-host URLs determine how fast applications follow a new primary.</li>
+    <li>Keep a delayed replica or point-in-time recovery for logical corruption; replication faithfully copies a bad <code>UPDATE</code> to every replica within milliseconds.</li>
+    <li>Make shard moves boring: automated, rate-limited, checksum-verified, reversible, and run frequently enough that the tooling stays healthy.</li>
+  </ul>
+
+  <h3>13.3 Handling hot spots</h3>
+  <ul>
+    <li><strong>Read hot spots</strong>: cache the hot item (with request coalescing so a cache miss does not stampede the shard), replicate it to many cache nodes, or serve it from additional read replicas of that shard.</li>
+    <li><strong>Write hot spots</strong>: split the key, writing to <code>post:123#0..15</code> and aggregating on read (a sharded counter); buffer and batch increments in memory or Kafka; or switch to an append-only design (insert events, aggregate asynchronously).</li>
+    <li><strong>Hot tenants</strong>: move them to dedicated shards via the directory; within the tenant, sub-shard by a secondary key (project, document) if one tenant outgrows a machine.</li>
+    <li><strong>Celebrity fan-out</strong>: for feeds, combine push (precomputed timelines for normal users) with pull (merge celebrity posts at read time), as covered in Chapter 10's case studies.</li>
+  </ul>
+
+  <h3>13.4 Cross-shard queries</h3>
+  <p>Classify every query by its shard reach: single-shard (the goal for the hot path), multi-shard with a known small set (batch by shard and fan out in parallel), and all-shard. All-shard queries belong in derived stores (search index, warehouse, CDC-maintained aggregates) except for rare administrative use, where scatter/gather with timeouts and explicit partial results (§7.5) is fine. Cross-shard <em>writes</em> are sagas or outbox-driven workflows (Chapter 6); two-phase commit across independently managed shards is possible (Vitess offers an atomic distributed transaction mode; Citus uses 2PC internally for multi-shard writes) but adds latency and coordinator failure modes <span class="tag version">Version-sensitive · checked Nov 2026</span>.</p>
+
+  <h3>13.5 Security and compliance</h3>
+  <ul>
+    <li>Sharding by tenant enables per-tenant encryption keys, data residency (place EU tenants on EU shards) and clean tenant deletion. Make the router enforce tenant scoping; never trust a client-supplied shard ID.</li>
+    <li>Replication connections carry full data: use TLS, dedicated replication users with minimal privileges, and network rules limiting who can connect as a replica.</li>
+    <li>CDC streams and replicas are copies of personal data subject to the same retention and deletion obligations as the primary.</li>
+  </ul>
+
+  <h3>13.6 Maintainability</h3>
+  <ul>
+    <li>Centralise shard routing in one library or proxy, and forbid direct connections in code review and with network policy.</li>
+    <li>Run migrations through a fleet-aware tool that records per-shard state and can resume.</li>
+    <li>Test with at least two shards locally (Testcontainers can start several PostgreSQL containers) so missing shard context and cross-shard assumptions fail in CI, not in production.</li>
+  </ul>
+</section>
+
+<section id="exercises">
+  <h2>14. Exercises</h2>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 1 · Foundational</p>
+    <p>A PostgreSQL primary has two standbys in other AZs. The business requires that no acknowledged order is lost if any single machine fails, and that one slow standby must not stall checkout. Write the relevant settings and explain what happens to commits if both standbys become unreachable.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p><code>synchronous_standby_names = 'ANY 1 (standby_a, standby_b)'</code> and <code>synchronous_commit = on</code> (or <code>remote_write</code> if you accept a tiny window where both the primary and the standby's OS buffers could be lost simultaneously). Each commit waits for whichever standby flushes first, so a slow standby is simply not the one waited for. If both are unreachable, commits block (clients hang until timeout) because PostgreSQL will not silently degrade to async. That is the correct behaviour for RPO = 0, but you need an alert and a runbook: either restore a standby or consciously change <code>synchronous_standby_names</code> to empty, accepting temporary RPO &gt; 0. Patroni's <code>synchronous_mode</code> automates the standby list, and <code>synchronous_mode_strict</code> decides whether to block or degrade.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 2 · Intermediate</p>
+    <p>Users report that after posting a comment, it sometimes disappears on refresh and reappears a few seconds later. The service uses a primary plus three replicas behind a round-robin read pool. Name the anomalies involved and design a fix that keeps most reads on replicas.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>"Disappears after posting" is a read-your-writes violation; "appears, disappears, reappears" across refreshes is a monotonic-reads violation caused by round-robin across replicas with different lag. Fix: on each write, capture the commit LSN and store it against the user (server-side session or a signed cookie). On each read, choose a replica whose last known replay LSN is at least the token (a background poller tracks each replica's <code>pg_last_wal_replay_lsn()</code> every 100 ms); if none qualifies, wait briefly or read from the primary. Also store the highest LSN the user has <em>read</em> and apply the same rule, which gives monotonic reads. Users who have not written recently carry no token and are freely load-balanced. Measure the fallback rate; if high, the replicas are under-provisioned.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 3 · Intermediate</p>
+    <p>A cache tier uses <code>hash(key) % N</code> over 8 Redis nodes holding 400 GB. You must add 2 nodes. Estimate the fraction of keys that change node, compare with consistent hashing (with vnodes) and with 1,024 fixed slots, and describe the operational impact.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>Going from 8 to 10 nodes with mod-N, a key stays only if <code>h mod 8 = h mod 10</code>. Since lcm(8, 10) = 40 and residues coincide for 8 of every 40 values (h mod 40 in 0–7), only 20% stay: 80% of keys (about 320 GB) are now looked up on the wrong node, which for a cache means an 80% miss storm hitting the database at once. With consistent hashing and vnodes the new nodes take about 2/10 = 20% of keys, roughly 80 GB, spread evenly from all existing nodes. With 1,024 fixed slots you reassign about 205 slots to the new nodes and migrate them gradually (Redis Cluster migrates slot by slot with <code>ASK</code> redirects), so you control the rate and the miss impact. For a cache you can also warm the new nodes or shift slots slowly to cap the miss rate.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 4 · Advanced</p>
+    <p>Design the sharding scheme for a B2B project-management SaaS: 200k tenants, tenant sizes from 1 to 50k users, 5 TB growing 80% per year, some EU tenants requiring EU residency. Users log in by email and may belong to several tenants. Specify the shard key, logical shard count, placement, global indexes, ID scheme and how login works.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p><strong>Shard key</strong>: <code>tenant_id</code>; every tenant-owned table has it as the first primary-key column, and all invariants (projects, tasks, comments, permissions) are within a tenant. <strong>Logical shards</strong>: 4,096, mapped to e.g. 8 physical clusters today (16–32 within three years). <strong>Placement</strong>: a tenant directory (<code>tenant_id → logical_shard, region</code>), defaulting to <code>hash(tenant_id) mod 4096</code> within the tenant's region, so EU tenants land on EU clusters; large tenants are pinned to dedicated logical shards on less loaded or dedicated clusters. The directory is a small, replicated table cached in every service with change notifications. <strong>Users</strong> are global entities: a global (unsharded or separately sharded by user ID) identity service holds <code>users</code>, <code>email → user_id</code> with a unique constraint, and <code>memberships(user_id, tenant_id)</code>. For EU residency, the identity service itself may need regional instances with an email-domain or explicit region choice at login. <strong>Login</strong>: look up email in the identity store, authenticate, list memberships, issue a token with the selected <code>tenant_id</code>; the router derives the shard from the token, never from client input. <strong>IDs</strong>: UUIDv7 for entities (no need to encode the shard, since every query carries tenant_id), or 64-bit Instagram-style IDs if IDs must be compact. <strong>Cross-tenant queries</strong> (admin, analytics) go to a warehouse fed by CDC. <strong>Moves</strong>: filtered logical replication per tenant, verify, cut over by directory update with a brief write freeze for that tenant only.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 5 · Advanced</p>
+    <p>A Cassandra table <code>likes_by_post(post_id, user_id)</code> with partition key <code>post_id</code> handles a viral post receiving 50,000 likes per second; the three replicas of that partition are saturated while the rest of the cluster idles. Propose a redesign and the read path for the like count.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>Split the hot partition: partition key <code>(post_id, bucket)</code> where <code>bucket = hash(user_id) mod B</code>; B can be small (1) for normal posts and raised (e.g. 64) for posts flagged as hot, stored in a small metadata row so writers and readers know B. Writes now spread over B partitions and therefore many replica sets. For the count, do not <code>COUNT(*)</code> over likes; maintain counts asynchronously: writers publish like events to Kafka keyed by post, a consumer aggregates in memory and periodically writes per-post totals (or per-bucket counter rows that the reader sums). The displayed count is eventually consistent, which is acceptable for likes. "Has this user liked the post" stays a single-partition read because the bucket is derived from <code>user_id</code>.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 6 · Expert</p>
+    <p>Write the runbook to split logical shards 512–1023 from cluster-2 onto a new cluster-3 with under 5 seconds of write unavailability for the affected tenants, using PostgreSQL logical replication and the <code>ShardMap</code> from §7.2.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <ol>
+        <li>Provision cluster-3 with the same schema version (run migrations there first; schema changes are frozen for the duration).</li>
+        <li>On cluster-2, create a publication for the sharded tables with a row filter (PostgreSQL 15+) on <code>logical_shard BETWEEN 512 AND 1023</code>, or, with schema-per-shard, a publication of those schemas.</li>
+        <li>On cluster-3, create the subscription with initial copy; monitor until the copy completes and the slot's lag is a few MB.</li>
+        <li>Verify: per-shard row counts and checksums of key ranges, compared while replication runs (tolerating in-flight differences, then re-checking).</li>
+        <li>Optionally move reads for those shards to cluster-3 with a lag-aware guard.</li>
+        <li>Cutover: set a per-shard write-block flag in the router (requests for 512–1023 wait up to a few seconds); on cluster-2 revoke write privileges for those shards or take an advisory lock the app checks; record <code>pg_current_wal_lsn()</code>; wait until the subscription's confirmed position passes it; advance sequences on cluster-3 beyond those on cluster-2; publish the new shard map (<code>512 → cluster-3</code>) with an incremented version; wait until all router instances report the new version; release the write block.</li>
+        <li>Set up reverse replication cluster-3 → cluster-2 for those shards to allow rollback during a bake period.</li>
+        <li>After the bake period, drop the reverse subscription, delete the moved rows from cluster-2 in batches, and drop the slots.</li>
+      </ol>
+      <p>Key risks: a service instance with a stale map writing to cluster-2 after cutover (mitigated by revoking writes there, so stale writers fail loudly), sequences colliding (mitigated by UUIDs or shard-encoded IDs), and DDL during migration (frozen).</p>
+    </div></details>
+  </div>
+</section>
+
+<section id="interview">
+  <h2>15. Interview Questions</h2>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> What is the difference between replication and partitioning, and why do real systems use both?</summary><div>
+    <p>Replication stores copies of the same data on several nodes; it provides fault tolerance, read scaling and locality, but in single-leader systems it does not add write capacity because every replica replays every write. Partitioning splits the dataset so each node owns a subset; it adds write and storage capacity and limits blast radius, but introduces cross-partition queries, transactions and rebalancing. Real systems partition to scale and replicate each partition to survive failures, so each partition is an independent replica group with its own leader, typically three replicas across availability zones. The two choices interact: the replication design determines failover behaviour per partition, and the partitioning design determines how many replica groups you operate.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> Explain synchronous, asynchronous and semi-synchronous replication and the RPO each gives.</summary><div>
+    <p>Asynchronous: the leader acknowledges after its own durable write, so commit latency is lowest, but on leader failure any transactions not yet received by a replica are lost, RPO &gt; 0 and roughly equal to the replication lag. Synchronous: the leader waits for one or more replicas to confirm (received, flushed or applied, depending on configuration), giving RPO = 0 for single failures at the cost of an extra round trip per commit and the risk of blocking writes if confirming replicas are unavailable. Semi-synchronous (MySQL) waits for receipt in the replica's relay log, not application; with the AFTER_SYNC wait point the transaction is not visible on the source before a replica has it, so failover to that replica loses nothing, but it falls back to async on timeout, so the RPO guarantee is conditional and must be monitored. The common production pattern is synchronous to any one of several replicas, which keeps RPO = 0 while tolerating a slow replica.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> With N=3, W=2, R=2, can a read return stale data? Explain.</summary><div>
+    <p>Yes, in several situations even though W + R &gt; N. If a write reaches only one replica and is reported as failed, it is not rolled back, so subsequent reads may return it or not depending on which replicas answer, so the system is not linearizable. If a read is concurrent with a write, it can return the old or new value, and two successive reads by different clients can see the new value then the old one unless reads do blocking read repair. With sloppy quorums, writes accepted by non-home nodes during a partition do not overlap with reads from the home replicas until hinted handoff delivers them. With LWW and clock skew, a later write with a smaller timestamp is discarded. And if a replica holding the latest value fails and is replaced from a stale copy, the effective write count drops below W. Quorums give high probability freshness and availability, not strict consistency; compare-and-set needs Paxos-based lightweight transactions or a consensus store.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> How would you implement read-your-writes in a Spring Boot service with read replicas?</summary><div>
+    <p>Start with routing: an <code>AbstractRoutingDataSource</code> or <code>LazyConnectionDataSourceProxy</code> that sends <code>@Transactional(readOnly = true)</code> to replicas and everything else to the primary. Then add causality. After each write transaction commits (a <code>TransactionSynchronization.afterCommit</code> hook), read <code>pg_current_wal_lsn()</code> (or the session's GTID in MySQL) and store it as the user's "minimum read position" in the server-side session or a short-TTL Redis key keyed by user ID, which also covers cross-device reads. On a read-only transaction, the router picks a replica whose replay position, polled in the background, is at least that position; if none, it either waits up to a small budget or uses the primary. A simpler fallback is a sticky window: route a user's reads to the primary for a few seconds after a write, sized above p99.9 lag. I would expose metrics for the fallback rate and per-replica lag, and test the behaviour by artificially delaying replay on a test replica.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> What is split brain and how do production systems prevent it?</summary><div>
+    <p>Split brain is two nodes simultaneously acting as leader and accepting writes, producing divergent histories. It typically arises when the old leader is partitioned rather than dead: the failover controller promotes a replica while clients that can still reach the old leader keep writing. Prevention has two parts. First, a single authority for leadership based on consensus: a lease in etcd/Consul/ZooKeeper that a leader must renew (Patroni), or a Raft group where a leader needs a majority to commit (CockroachDB, etcd itself). Second, fencing so the deposed leader cannot do harm even if it is slow to notice: self-demotion when the lease cannot be renewed, a hardware or kernel watchdog to reset a node that fails to demote, STONITH via the cloud API, removing it from the load balancer, and fencing tokens (a monotonically increasing epoch) that storage or downstream services check to reject writes from an older term. Process pauses are the subtle case: a GC pause longer than the lease means the process wakes up believing it still leads, which only fencing tokens fully address.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> Why does consistent hashing need virtual nodes?</summary><div>
+    <p>With one position per node, the ring is cut into N arcs whose lengths are highly uneven; the largest is about ln N times the average, so some nodes own several times their fair share. And when a node leaves, its whole arc goes to a single successor, doubling that node's load; when one joins, it takes data from one neighbour only. Virtual nodes give each physical node many positions, so its share is the sum of many small arcs, which concentrates around the mean (relative spread shrinks roughly as one over the square root of the vnode count). Joins and leaves then exchange small amounts with many nodes, spreading streaming load, and heterogeneous machines can get proportionally more vnodes. The costs are larger routing metadata, more ranges to repair, and, at RF=3, a higher chance that any multi-node failure covers all replicas of some range, which is why Cassandra lowered its default vnode count in 4.0 and introduced a smarter token allocator.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> Local versus global secondary indexes: which would you choose for looking up orders by customer email in a system sharded by tenant?</summary><div>
+    <p>If the lookup always happens within a tenant ("find this customer's orders in my shop"), the query includes <code>tenant_id</code>, so a local index on <code>(tenant_id, customer_email)</code> on each shard is ideal: one shard, transactional with the data, no extra infrastructure. If the lookup is cross-tenant ("find all orders for this email across all shops", e.g. for GDPR export or fraud), a local index would require scatter/gather over all shards, so I would maintain a global index: a lookup table <code>email_hash → (tenant_id, order_id)</code>, partitioned by email hash, updated asynchronously from CDC. Async is acceptable because these cross-tenant use cases tolerate seconds of staleness. If the index had to enforce uniqueness or be read-your-writes, I would need a synchronous update, either in a distributed SQL database or with a carefully designed write-to-index-first protocol plus reconciliation.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> One shard is at 95% CPU while the rest are at 30%. Walk through your diagnosis and fixes.</summary><div>
+    <p>First confirm what is hot: per-shard query metrics (pg_stat_statements on that shard compared to others) and sampled top keys. Three causes are typical. (1) A hot tenant or key, the celebrity problem: one tenant's traffic dominates. Short term, rate-limit or cache that tenant's hottest reads; medium term, move the tenant to a dedicated shard via the directory, and if one tenant exceeds a machine, sub-shard within it. (2) Uneven placement: the shard simply holds more logical shards or larger ones; rebalance by moving logical shards to colder clusters. (3) A bad query or plan on that shard only: different statistics or data distribution produce a different plan; fix the index or statistics. In parallel I would check for a maintenance cause (vacuum on a large table, an index build) and for retry storms from clients. Longer term, add alerts on per-shard deviation from the fleet median and make tenant moves a routine, automated operation.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Coding</span> Implement shard routing that tolerates a shard move without writing to the wrong place.</summary><div>
+    <p>I would keep the shard map as an immutable, versioned object (<code>NavigableMap&lt;Integer, String&gt;</code> plus a version number) swapped through an <code>AtomicReference</code>, as in §7.2, and resolve the target once per unit of work so a transaction never switches clusters halfway. Safety must not depend on every instance swapping instantly, so the database side also enforces ownership: each cluster stores which logical shards it owns in a small table, and writes go through a check (a trigger, or an application-level guard that reads it in the same transaction, or simply revoking write privileges on moved schemas). During cutover the move tool sets a write block on the moving shards, waits for replication to catch up, flips ownership on both clusters, publishes the new map version, and releases the block. A stale instance then gets an explicit "shard moved" error on the old cluster, refreshes the map and retries, so stale routing causes a retry, never a misplaced write.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> Your team wants to shard the main PostgreSQL database next quarter. What would you ask and what would you propose?</summary><div>
+    <p>I would ask for evidence of the bottleneck: which resource is near its limit (CPU, write IOPS, WAL volume, storage, vacuum), its growth rate, and whether the top queries have been optimised. Then whether the load is concentrated in a few domains (audit logs, notifications, events), which could be moved out with functional partitioning in weeks, or archived. I would also check whether a larger instance buys a year. If sharding is still justified, I would ask whether a single key scopes the important requests and invariants; that determines feasibility. A proposal would include the shard key and co-located table groups, a large fixed number of logical shards, the ID strategy, the routing component (Citus, or a single in-house library or proxy), how non-key queries are served (CDC to a search index or warehouse), how cross-shard writes become sagas, and a migration plan modelled on Figma's and Notion's: logical sharding first with the data in place, then per-group physical moves using logical replication with verification and reversible cutover. I would also budget for fleet tooling: migrations, backups, upgrades and observability across shards.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> Why is hash(key) mod N a poor sharding function and what are the alternatives?</summary><div>
+    <p>Changing N remaps almost every key: about N/(N+1) of keys move when adding one node, so growing from 9 to 10 nodes relocates around 90% of the data, causing a cache miss storm or a full data reshuffle. Alternatives: a fixed number of logical partitions much larger than the node count, with a partition-to-node table (keys never change partition, partitions move whole); consistent hashing with virtual nodes (about 1/(N+1) moves); rendezvous hashing (minimal movement, simple, O(N) per lookup); jump consistent hash (minimal movement for numbered buckets, no memory); or dynamic range splitting where the database splits and moves ranges automatically. For relational sharding, logical partitions plus a directory are the most operable choice.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Behavioral</span> Tell me about a time replication or sharding caused an incident. What did you change?</summary><div>
+    <p>A strong answer is specific and structured: context (e.g. a checkout service using read replicas for order confirmation pages), the symptom (customers seeing "order not found" right after paying, and duplicate orders when they retried), the diagnosis (replica lag spiking to several seconds during a nightly batch job, combined with read-only routing for the confirmation endpoint), the immediate mitigation (route confirmation reads to the primary, throttle the batch job on replica lag), and the durable fix (LSN-based read-your-writes, idempotency keys on order creation, a lag SLO with alerting, and a dedicated replica for batch work). Close with what you changed in process: a design-review checklist item asking, for every replica read, what happens if it is ten seconds stale.</p>
+  </div></details>
+</section>
+
+<section id="knowledge-check">
+  <h2>16. Knowledge Check</h2>
+  <ul class="takeaways">
+    <li>Replication copies data for availability, read scale and durability; partitioning splits data for write and storage scale. Production systems partition, then replicate each partition.</li>
+    <li>The commit mode is a choice about time: async risks losing recent commits, sync costs latency and can block, semi-sync can silently degrade. "Sync to any one of several" is the usual compromise.</li>
+    <li>Durability on a replica is not visibility on a replica; read-your-writes needs routing logic (LSN/GTID tokens, sticky windows), not just synchronous replication.</li>
+    <li>Monotonic reads need replica stickiness or a high-water mark; consistent prefix needs causally related data in one partition or causal metadata.</li>
+    <li>Safe failover needs a consensus-backed authority and fencing; automatic failover with short timeouts causes its own outages.</li>
+    <li>Quorums (W + R &gt; N) give overlap, not linearizability.</li>
+    <li>Never shard with hash mod N over physical nodes; use many logical shards, consistent hashing with vnodes, or jump hash.</li>
+    <li>Pick a shard key that scopes both requests and invariants; co-locate related tables; replicate small reference tables everywhere.</li>
+    <li>Uniform hashing balances keys, not load; hot keys require splitting, caching or dedicated placement.</li>
+    <li>Reshard with snapshot plus change-log catch-up, verification, and reversible cutover; separate logical sharding from physical moves.</li>
+  </ul>
+
+  <div class="quiz" data-answer="c">
+    <p class="q">A PostgreSQL primary uses <code>synchronous_commit = on</code> with one synchronous standby. A client commits and immediately reads from that standby. What is guaranteed?</p>
+    <ol>
+      <li data-k="a">The read sees the commit, because the standby acknowledged it.</li>
+      <li data-k="b">The read never sees the commit until the next checkpoint.</li>
+      <li data-k="c">The WAL is durable on the standby, but the read may not see the change until it is replayed.</li>
+      <li data-k="d">Nothing, because synchronous_commit only applies to the primary.</li>
+    </ol>
+    <div class="explain"><code>on</code> waits for the standby to flush WAL, not to apply it; only <code>remote_apply</code> makes the change visible to standby queries before the commit returns. Checkpoints are unrelated to standby visibility, and the setting does involve the standby.</div>
+  </div>
+
+  <div class="quiz" data-answer="b">
+    <p class="q">You grow a cache from 4 to 5 nodes using <code>hash(key) % N</code>. Approximately what fraction of keys now map to a different node?</p>
+    <ol>
+      <li data-k="a">20%</li>
+      <li data-k="b">80%</li>
+      <li data-k="c">50%</li>
+      <li data-k="d">0%, since existing keys are unaffected</li>
+    </ol>
+    <div class="explain">A key stays only when h mod 4 equals h mod 5, which happens for 4 out of every 20 residues (20%), so about 80% move. Consistent hashing would move about 20%.</div>
+  </div>
+
+  <div class="quiz" data-answer="d">
+    <p class="q">A user sees a reply to a comment before the comment itself. Which guarantee is violated and what is the most robust fix?</p>
+    <ol>
+      <li data-k="a">Read-your-writes; read from the primary after writing.</li>
+      <li data-k="b">Monotonic reads; pin the user to one replica.</li>
+      <li data-k="c">Linearizability; use two-phase commit.</li>
+      <li data-k="d">Consistent prefix; store the thread and its replies in the same partition, or track causal dependencies.</li>
+    </ol>
+    <div class="explain">Seeing an effect before its cause is a consistent-prefix violation, typical when causally related records live in partitions with independent logs. Co-locating them gives a single ordered log; otherwise causal metadata must delay visibility.</div>
+  </div>
+
+  <div class="quiz" data-answer="a">
+    <p class="q">Which mechanism most directly prevents a partitioned former leader from continuing to accept writes in a Patroni cluster?</p>
+    <ol>
+      <li data-k="a">The leader demotes itself when it cannot renew its leader lease in the DCS before the TTL expires.</li>
+      <li data-k="b">DNS TTLs on the primary hostname.</li>
+      <li data-k="c">Semi-synchronous replication.</li>
+      <li data-k="d">Read repair.</li>
+    </ol>
+    <div class="explain">Self-fencing on lease loss is the core split-brain defence (optionally backed by a watchdog). DNS changes are cached by clients; replication mode does not decide leadership; read repair is a leaderless anti-entropy mechanism.</div>
+  </div>
+
+  <div class="quiz" data-answer="c">
+    <p class="q">A system sharded by tenant needs to enforce that email addresses are unique across all tenants. What works?</p>
+    <ol>
+      <li data-k="a">A UNIQUE constraint on email in each shard.</li>
+      <li data-k="b">A local secondary index on email in each shard.</li>
+      <li data-k="c">A global lookup table keyed by email (partitioned by email) with its own uniqueness constraint, written as part of sign-up.</li>
+      <li data-k="d">Hashing email into the tenant ID.</li>
+    </ol>
+    <div class="explain">Per-shard constraints and local indexes only see their own shard. Uniqueness across shards requires a structure partitioned by the unique value itself, i.e. a global index.</div>
+  </div>
+
+  <div class="quiz" data-answer="b">
+    <p class="q">Why did Notion choose 480 logical shards over 32 physical databases rather than 32 shards?</p>
+    <ol>
+      <li data-k="a">PostgreSQL limits each server to 15 schemas.</li>
+      <li data-k="b">Many logical shards let them rebalance onto different physical counts later by moving whole shards, without re-hashing data.</li>
+      <li data-k="c">To enable cross-shard joins.</li>
+      <li data-k="d">To avoid needing a shard key.</li>
+    </ol>
+    <div class="explain">Decoupling logical from physical shards means growth is a matter of moving schemas between hosts; 480 also divides evenly into many physical counts. There is no such schema limit, and logical shards do not enable cross-shard joins.</div>
+  </div>
+
+  <div class="quiz" data-answer="a">
+    <p class="q">In a leaderless store, why can deleted data reappear?</p>
+    <ol>
+      <li data-k="a">A replica missed the delete and repair did not run before tombstones were garbage-collected on other replicas.</li>
+      <li data-k="b">Hinted handoff always replays deletes twice.</li>
+      <li data-k="c">Quorum reads ignore tombstones.</li>
+      <li data-k="d">Consistent hashing reassigns deleted keys to new nodes.</li>
+    </ol>
+    <div class="explain">Once tombstones are purged after gc_grace_seconds, a replica still holding the old value looks newer to repair and the value is resurrected. Run repair more often than the grace period.</div>
+  </div>
+</section>
+
+<section id="further-reading">
+  <h2>17. Further Reading</h2>
+  <ul class="refs">
+    <li><span class="ref-kind">Book</span> Martin Kleppmann and Chris Riccomini, <em>Designing Data-Intensive Applications</em>, 2nd ed., O'Reilly (first edition 2017) — replication and partitioning chapters; the source of the replication-lag anomaly framing used here.</li>
+    <li><span class="ref-kind">Book</span> Alex Petrov, <em>Database Internals</em>, O'Reilly, 2019 — Part II on distributed systems, failure detection, leader election and consensus.</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://www.postgresql.org/docs/current/high-availability.html">PostgreSQL: High Availability, Load Balancing, and Replication</a> and <a href="https://www.postgresql.org/docs/current/logical-replication.html">Logical Replication</a></li>
+    <li><span class="ref-kind">Docs</span> <a href="https://dev.mysql.com/doc/refman/8.4/en/replication-semisync.html">MySQL 8.4: Semisynchronous Replication</a></li>
+    <li><span class="ref-kind">Docs</span> <a href="https://patroni.readthedocs.io/">Patroni documentation</a></li>
+    <li><span class="ref-kind">Docs</span> <a href="https://vitess.io/docs/">Vitess documentation</a> (VSchema, vindexes, Reshard and MoveTables workflows)</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://docs.citusdata.com/">Citus documentation</a> (distributed and reference tables, co-location, shard rebalancing)</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://docs.spring.io/spring-framework/docs/current/javadoc-api/org/springframework/jdbc/datasource/lookup/AbstractRoutingDataSource.html">Spring Framework: AbstractRoutingDataSource</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf">DeCandia et al., Dynamo: Amazon's Highly Available Key-value Store, SOSP 2007</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/1406.2294">Lamping and Veach, A Fast, Minimal Memory, Consistent Hash Algorithm, 2014</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://raft.github.io/raft.pdf">Ongaro and Ousterhout, In Search of an Understandable Consensus Algorithm (Raft), USENIX ATC 2014</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://research.google/pubs/spanner-googles-globally-distributed-database-2/">Corbett et al., Spanner: Google's Globally-Distributed Database, OSDI 2012</a></li>
+    <li><span class="ref-kind">Blog</span> <a href="https://www.notion.com/blog/sharding-postgres-at-notion">Notion: Herding elephants, sharding Postgres</a></li>
+    <li><span class="ref-kind">Blog</span> <a href="https://github.blog/engineering/partitioning-githubs-relational-databases-scale/">GitHub: Partitioning GitHub's relational databases to handle scale</a></li>
+    <li><span class="ref-kind">Blog</span> <a href="https://shopify.engineering/a-pods-architecture-to-allow-shopify-to-scale">Shopify: A Pods Architecture to Allow Shopify to Scale</a></li>
+    <li><span class="ref-kind">Blog</span> <a href="https://www.figma.com/blog/how-figmas-databases-team-lived-to-tell-the-scale/">Figma: How Figma's databases team lived to tell the scale</a></li>
+    <li><span class="ref-kind">Blog</span> <a href="https://instagram-engineering.com/sharding-ids-at-instagram-1cf5a71e5a5c">Instagram: Sharding &amp; IDs at Instagram</a></li>
+  </ul>
+  <p>Previous: <a href="p2-04-databases-indexing.html">Chapter 4 — Database Selection, SQL vs NoSQL, Indexing &amp; Query Optimization</a>. Next: <a href="p2-06-consistency-transactions.html">Chapter 6 — Consistency, CAP, Distributed Transactions, Sagas, Outbox &amp; Idempotency</a>, which picks up where replication lag leaves off: formal consistency models, and how to keep invariants across shards and services.</p>
+</section>
+
+</article>
+<script src="../assets/js/toc.js"></script>
+<script src="../assets/js/widgets.js"></script>
+<script src="../assets/js/book.js"></script>
+</body>
+</html>
