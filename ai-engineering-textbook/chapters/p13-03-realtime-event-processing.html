@@ -51,6 +51,26 @@
   <p>Research systems in 2013 attacked the problem from different sides. Google's <strong>MillWheel</strong> paper described exactly-once, stateful stream processing with low watermarks. Spark Streaming's <strong>discretized streams</strong> processed micro-batches with batch-style fault tolerance. LinkedIn's <strong>Samza</strong> paired Kafka with local, changelog-backed state. In 2014, Jay Kreps proposed the <strong>Kappa architecture</strong>, in "Questioning the Lambda Architecture": keep the log, use one streaming system, and reprocess by replaying the log through a new version of the job.</p>
   <p>The <strong>Dataflow model</strong> paper (Akidau et al., VLDB 2015) gave the field its vocabulary: event time versus processing time, windows, watermarks, triggers and accumulation. <strong>Apache Flink</strong>, which grew out of the Stratosphere research project and became an Apache top-level project at the end of 2014, implemented these ideas with <strong>asynchronous barrier snapshotting</strong> (Carbone et al., 2015), a variant of the Chandy–Lamport algorithm that checkpoints distributed state without stopping the stream. Kafka added <strong>Kafka Streams</strong> (2016) as a library for stateful processing, and <strong>exactly-once semantics</strong> with idempotent producers and transactions in 2017. Flink added a two-phase-commit sink the same year, which made end-to-end exactly-once pipelines from Kafka to Kafka practical.</p>
   <p>Since then the trend has been operational rather than conceptual. Kafka 4.0 (2025) removed ZooKeeper entirely in favour of KRaft and made the new consumer rebalance protocol (KIP-848) generally available. Later 4.x releases made share groups (KIP-932, queue-like consumption) production-ready. Flink 2.0 (2025) removed long-deprecated APIs and introduced disaggregated state storage for very large state, and Flink 2.3 was released in June 2026. Tiered storage lets Kafka keep months of history cheaply, which makes Kappa-style replay realistic. <span class="tag version">Version-sensitive · checked Nov 2026</span> The engineering problems that remain are the ones this chapter focuses on: modelling time correctly, sizing state, choosing delivery guarantees per sink, and evolving a long-running stateful job without losing correctness.</p>
+  <figure class="diagram">
+<pre class="mermaid">
+timeline
+  title From Lambda architecture to unified streaming
+  section Two code paths
+    2011 : Kafka and Storm open-sourced : Lambda architecture described
+  section Ideas
+    2013 : MillWheel : Spark discretized streams : Samza
+    2014 : Kappa architecture proposed : Flink becomes Apache top-level project
+    2015 : Dataflow model paper : asynchronous barrier snapshotting
+  section Exactly-once in practice
+    2016 : Kafka Streams
+    2017 : Kafka idempotence and transactions : Flink two-phase-commit sink
+  section Operations
+    2025 : Kafka 4.0 drops ZooKeeper : Flink 2.0
+    June 2026 : Flink 2.3
+</pre>
+  <figcaption>Figure 13.3.1 — The dated milestones above, grouped by what each period solved. Kafka and Flink versions are <span class="tag version">Version-sensitive · checked Nov 2026</span>.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> the field moved from two code paths (Lambda), through the concepts that made one path correct (watermarks, snapshots, the Dataflow vocabulary), to exactly-once plumbing, and finally to operational improvements. Sentinel uses something from every section.</p>
 </section>
 
 <section id="fundamentals">
@@ -155,7 +175,7 @@ sequenceDiagram
   LD->>RDS: set if version is newer
   Note over DAPI,RDS: the next authorization for card-42 sees these features
 </pre>
-  <figcaption>Figure 13.3.1 — The synchronous decision uses features computed by the stream up to the previous event, and the stream updates them within about a second.</figcaption>
+  <figcaption>Figure 13.3.2 — The synchronous decision uses features computed by the stream up to the previous event, and the stream updates them within about a second.</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> the authorization path never waits for Flink. It reads precomputed features from Redis and applies a small, fast policy that combines them with the current request (Section 7.6). The stream closes the loop asynchronously. This split is the standard pattern for real-time ML in payments: heavy, stateful computation happens off the critical path, and the critical path is a single key lookup. The cost is that features lag by one event plus about a second, so a burst of transactions within a second can slip past velocity checks. The streaming alerts from the Flink job (Section 4.3) catch those bursts a few seconds later and block the card.</p>
 
@@ -177,8 +197,20 @@ flowchart LR
   SC --> S3[("features.card, at-least-once")]
   SC -->|keyBy merchant| W["1-min event-time windows, 10-min lateness"]
   W --> S4[("olap.merchant_minute, exactly-once")]
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
+  class P,M,R data
+  class SP,SM,SR infra
+  class EN,CV,SC,W service
+  class S1,S4 data
+  class S2,S3 client
+  class LATE risk
 </pre>
-  <figcaption>Figure 13.3.2 — Operators, keys and sinks of the Sentinel job. Each arrow labelled keyBy is a network shuffle.</figcaption>
+  <figcaption>Figure 13.3.3 — Operators, keys and sinks of the Sentinel job. Each arrow labelled keyBy is a network shuffle. Amber: input topics and exactly-once sinks; violet: sources; teal: stateful operators; blue: at-least-once, latency-sensitive sinks; red: the late-data side output.</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> there are three shuffles (by merchant for enrichment, by card for features and scoring, by merchant again for aggregates). Each shuffle costs serialisation and network, so the graph keys by merchant only where the state is per merchant. Rules arrive on a broadcast stream, which is replicated to every scoring subtask. Merchants arrive on a keyed stream joined with payments, because millions of merchants are too many to broadcast. Both reference streams use a <em>maximum watermark</em> so that they never hold back event time (Section 4.5).</p>
 
@@ -227,7 +259,7 @@ sequenceDiagram
   SNK->>KB: commit T811
   Note over KB: read_committed consumers now see the output of interval 811
 </pre>
-  <figcaption>Figure 13.3.3 — A checkpoint snapshots offsets and state, and the exactly-once sink commits its transaction only after the checkpoint is complete.</figcaption>
+  <figcaption>Figure 13.3.4 — A checkpoint snapshots offsets and state, and the exactly-once sink commits its transaction only after the checkpoint is complete.</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> the sink's pending transaction ID is part of the checkpoint. If the job fails after the checkpoint completes but before the commit, recovery restores the checkpoint, finds the pending transaction and commits it. If the job fails before the checkpoint completes, the transaction is aborted (or times out), and its records are replayed from the restored offsets. Output is visible to <code>read_committed</code> consumers only after step 11, so the latency of exactly-once output is roughly the checkpoint interval plus checkpoint duration. That is why Sentinel uses exactly-once only where the delay is acceptable. The transaction timeout must exceed the worst-case time between pre-commit and commit (including a restart), and must not exceed the broker's <code>transaction.max.timeout.ms</code>.</p>
 
@@ -299,15 +331,26 @@ flowchart LR
   ROUTER --> CASE
   ROUTER --> NOTIFY
   T4 --> LAKE
+  classDef client fill:#e8eef8,stroke:#2b5ba8,color:#0f1c2e
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef infra fill:#eeebf7,stroke:#5b4a9e,color:#0f1c2e
+  classDef risk fill:#f8e6e3,stroke:#b03a32,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
+  class AUTH,RULESVC client
+  class MDB,T1,T2,T3,T4,T5,T6,T7,CKP,REDIS,CH,LAKE data
+  class JOB infra
+  class LOADER,DAPI,ROUTER service
+  class CASE,NOTIFY risk
 </pre>
-  <figcaption>Figure 13.3.4 — Sentinel's components. Kafka decouples every producer from every consumer, and the Flink job is the only component that holds per-card history.</figcaption>
+  <figcaption>Figure 13.3.5 — Sentinel's components. Kafka decouples every producer from every consumer, and the Flink job is the only component that holds per-card history. Subgraphs are tiers. Blue: upstream producers; amber: topics and stores; violet: the stateful stream processor; teal: online and routing services; red: actions with cardholder impact.</figcaption>
   </figure>
   <p><strong>Reading the diagram:</strong> the authorization service talks to Sentinel in two ways. It publishes events asynchronously, and it calls the decision API synchronously. If the Flink job is down, authorizations continue with slightly stale features. If the decision API is down, the authorization service applies its own fallback policy. Neither failure stops payments, which is the most important availability property. <code>payments.scored</code> is the system of record of every decision Sentinel made, with the rule and model versions used. It feeds the lake for model training, audits and the late-data corrections. The alert router uses Kafka share groups for its work queue so that slow notification calls do not block other alerts behind them in a partition. <span class="tag version">Version-sensitive · checked Nov 2026</span></p>
 
   <h3>5.2 Consumer groups and partition assignment</h3>
   <figure class="diagram">
     <div class="widget" data-widget="kafka-consumer-group"></div>
-    <figcaption>Figure 13.3.5 — Partition assignment and rebalancing in a consumer group.</figcaption>
+    <figcaption>Figure 13.3.6 — Partition assignment and rebalancing in a consumer group.</figcaption>
   </figure>
   <p>Use the widget to build intuition for the consumers around the Flink job. Add consumers to a group reading a 12-partition topic and watch how partitions are assigned. Then add a 13th consumer and notice that it is idle: a partition is consumed by at most one member of a group, which is why <code>fraud.alerts</code> has 12 partitions and the alert router can scale to 12 instances (share groups remove this limit). Compare the sticky strategy with range and round-robin when a consumer leaves: sticky moves only the partitions of the departed consumer. The KIP-848 protocol that Sentinel's Go and Python consumers use (<code>group.protocol=consumer</code>) goes further by moving the assignment to the broker and rebalancing incrementally, so the remaining consumers keep processing. The Flink Kafka source does not use group rebalancing at all. It assigns partitions to its own subtasks and stores offsets in checkpoints, and the group ID is used only to commit offsets for monitoring.</p>
 
@@ -2539,6 +2582,24 @@ jobs:
       <tr><td>M7 Go-live</td><td>Decision API enforcing, alert actions enabled (step-up, block, notify), on-call runbooks</td><td>Fraud loss rate and false-decline rate measured against the previous system for one month, with agreed targets</td></tr>
     </tbody>
   </table></div>
+  <figure class="diagram">
+<pre class="mermaid">
+timeline
+  title Sentinel milestone sequence
+  section Data and state
+    M1 Ingestion contract : schemas, keyed idempotent producer
+    M2 Stateful features : exactly-once scored stream
+  section Shadow decisions
+    M3 Online features : Redis and decision API in shadow
+    M4 Rules and model : broadcast rules, ONNX, alerts
+  section Operate and enforce
+    M5 Analytics : merchant-minute windows, corrections
+    M6 Replay and evolution : backtests, schema rollout
+    M7 Go-live : enforcing decisions and actions
+</pre>
+  <figcaption>Figure 13.3.7 — The seven milestones in build order. Everything before M7 runs in production in shadow; acceptance criteria are in the table above. Order, not calendar dates.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> decisions are only enforced in the last milestone. Every earlier phase produces measurable output that can be compared with the existing fraud system without risking a payment.</p>
   <p>Outside payments, the same building blocks recur. <strong>IoT:</strong> per-device keyed state (last readings, rolling statistics), event-time windows tolerant of devices that buffer data offline, broadcast thresholds per device model, and alerts. <strong>Security analytics:</strong> per-user login sequences, impossible-travel features, and rules managed by a detection team. <strong>Ads and metering:</strong> exactly-once aggregates per campaign or tenant feeding billing, where duplicates cost money directly. The usage-metering pipeline in <a href="p13-01-ai-saas-platform.html">Chapter 13.1</a> is a smaller example of the same pattern.</p>
 </section>
 
@@ -2549,7 +2610,7 @@ jobs:
   <h3>9.2 Flink's fraud-detection application patterns <span class="tag fact">Verified</span></h3>
   <p>The Flink project's blog series "Advanced Flink Application Patterns" uses a fraud detection system as its case study (<a href="https://flink.apache.org/2020/01/15/advanced-flink-application-patterns-vol.1-case-study-of-a-fraud-detection-system/">Vol. 1, 2020</a>). It covers dynamic data partitioning and rules delivered through broadcast state without restarting the job, which is the mechanism Sentinel uses for its rule sets. The series is a good complement to this chapter because it focuses on making the keying itself dynamic, which Sentinel does not need.</p>
   <h3>9.3 The Dataflow model and asynchronous barrier snapshots <span class="tag fact">Verified</span></h3>
-  <p>Two papers explain most of the behaviour in this chapter. The <a href="https://www.vldb.org/pvldb/vol8/p1792-Akidau.pdf">Dataflow model paper</a> (Akidau et al., VLDB 2015) separates what is computed (transformations), where in event time (windows), when in processing time results are emitted (watermarks and triggers), and how refinements relate (accumulation). Sentinel's re-firing windows with revisions are an "accumulating" mode in that vocabulary. The <a href="https://arxiv.org/abs/1506.08603">asynchronous barrier snapshotting paper</a> (Carbone et al., 2015) describes the checkpoint algorithm in Figure 13.3.3.</p>
+  <p>Two papers explain most of the behaviour in this chapter. The <a href="https://www.vldb.org/pvldb/vol8/p1792-Akidau.pdf">Dataflow model paper</a> (Akidau et al., VLDB 2015) separates what is computed (transformations), where in event time (windows), when in processing time results are emitted (watermarks and triggers), and how refinements relate (accumulation). Sentinel's re-firing windows with revisions are an "accumulating" mode in that vocabulary. The <a href="https://arxiv.org/abs/1506.08603">asynchronous barrier snapshotting paper</a> (Carbone et al., 2015) describes the checkpoint algorithm in Figure 13.3.4.</p>
   <h3>9.4 Kafka's exactly-once design <span class="tag fact">Verified</span></h3>
   <p><a href="https://cwiki.apache.org/confluence/display/KAFKA/KIP-98+-+Exactly+Once+Delivery+and+Transactional+Messaging">KIP-98</a> introduced idempotent producers and transactions in Kafka 0.11 (2017), and it explains why consumers must use <code>read_committed</code> and how transaction markers, the transaction coordinator and producer epochs fence "zombie" producers after a failover. Flink's exactly-once Kafka sink builds on this, which is why transactional ID prefixes must be unique per job: two jobs sharing a prefix fence each other's producers.</p>
   <h3>9.5 What public case studies rarely show</h3>
@@ -2587,6 +2648,25 @@ jobs:
       <tr><td>State backend</td><td>RocksDB (local disk)</td><td>Heap, or disaggregated (ForSt)</td><td>RocksDB: state is larger than the heap but small enough for local disks. Revisit disaggregated state if state reaches hundreds of GB per subtask or rescaling speed becomes critical <span class="tag version">Version-sensitive · checked Nov 2026</span></td></tr>
     </tbody>
   </table></div>
+  <figure class="diagram">
+<pre class="mermaid">
+flowchart TD
+  Q1{"Is the sink a record or aggregate?"} -->|"yes"| EO["Exactly-once transactional sink"]
+  Q1 -->|"no"| Q2{"Does latency matter more than duplicates?"}
+  Q2 -->|"yes"| AL["At-least-once plus idempotent consumer"]
+  Q2 -->|"no"| EO
+  EO --> E1["payments.scored, olap.merchant_minute"]
+  AL --> E2["fraud.alerts, features.card"]
+  classDef service fill:#e3f1f2,stroke:#0e7c86,color:#0f1c2e
+  classDef data fill:#fbf0dc,stroke:#a9690e,color:#0f1c2e
+  classDef decision fill:#ffffff,stroke:#0f1c2e,color:#0f1c2e
+  class Q1,Q2 decision
+  class EO,AL service
+  class E1,E2 data
+</pre>
+  <figcaption>Figure 13.3.8 — The "Sink guarantee" row of the decision table as a decision tree, with Sentinel's sinks under each outcome.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> exactly-once is the default for anything that is a system of record or feeds money and reporting. At-least-once with idempotent consumers is chosen deliberately where waiting for a checkpoint commit would delay an alert or a feature update.</p>
 
   <h3>11.2 Synchronous versus asynchronous scoring</h3>
   <p>Putting the full streaming job in the authorization path (calling Flink synchronously) is tempting, but streaming systems are optimised for throughput and correctness under failure, not for request-response latency. A checkpoint alignment pause or a restart would delay authorizations. Sentinel keeps the authorization path to a key lookup and a small policy, and accepts that features lag by about a second. Teams that need same-transaction features for every decision usually compute those few features in the authorization service itself (for example, "amount compared with the typical amount", which needs only the stored average and the current amount), which is exactly what the Go decision policy does.</p>
