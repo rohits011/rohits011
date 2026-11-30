@@ -4,23 +4,160 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>RAG: Chunking, Vector Databases, Hybrid Search, Reranking &amp; Evaluation — AI-Era Software Engineering</title>
-<meta name="description" content="Planned chapter: not yet written.">
+<meta name="description" content="Retrieval-augmented generation as a search-engineering problem: indexing and query pipelines, parsing and chunking strategies, embedding selection, HNSW/IVF/PQ/DiskANN indexes and filtering, pgvector versus dedicated vector databases, BM25 plus vector hybrid search with RRF, cross-encoder and ColBERT reranking, query transformation, GraphRAG, and retrieval evaluation with Spring AI, Python and SQL.">
 <link rel="stylesheet" href="../assets/css/book.css">
 <script src="../assets/js/theme-init.js"></script>
 </head>
-<body data-chapter="p8-04-rag-retrieval" data-root=".." data-status="planned">
+<body data-chapter="p8-04-rag-retrieval" data-root="..">
 <article class="chapter" id="content">
+
 <header class="chapter-head">
-  <p class="eyebrow">Part 8 — Generative AI and LLM Engineering</p>
+  <p class="eyebrow">Part 8 · Chapter 4</p>
   <h1>RAG: Chunking, Vector Databases, Hybrid Search, Reranking &amp; Evaluation</h1>
-  <p class="lede">This chapter is planned but not yet written.</p>
+  <p class="lede">Most "the LLM got it wrong" incidents in a RAG system are really "the retriever handed it the wrong passages". This chapter treats retrieval-augmented generation as what it is — a search engine with a language model bolted on the end — and works through every stage you will have to own: parsing, chunking, embedding, approximate nearest-neighbour indexing, hybrid ranking, reranking, query rewriting and, above all, measurement.</p>
+  <ul class="chapter-meta">
+    <li><strong>Prerequisites:</strong> <a href="p7-03-attention-transformers-embeddings.html">embeddings and transformers</a>, <a href="p8-02-prompting-structured-tools.html">prompting and Spring AI's ChatClient</a>, PostgreSQL indexing (B-tree, GIN), and comfort with SQL CTEs.</li>
+    <li><strong>You will be able to:</strong> design an indexing and query pipeline; pick a chunking strategy for a given corpus; choose and size an ANN index; decide between pgvector and a dedicated vector database; implement BM25 + vector hybrid search with RRF in one SQL statement; add a reranker; and build a golden set that tells you, with numbers, whether a change helped.</li>
+  </ul>
 </header>
-<section id="planned">
-  <div class="callout note"><p class="callout-title">Coming later</p><p>The chapter will follow the same 17-section structure as the rest of the book. Until then, use the <a href="references.html">Reference Library</a> for this topic, and see the <a href="roadmap.html">12-month roadmap</a> for where it fits in the study plan.</p></div>
+
+<section id="introduction">
+  <h2>1. Introduction: Retrieval Is the Product</h2>
+  <p>A large language model knows what was in its training data up to a cutoff, compressed lossily into weights. It does not know your refund policy as amended last Tuesday, the runbook for your payment service, or which of 40,000 Confluence pages a particular employee is allowed to read. Retrieval-augmented generation (RAG) closes that gap with a simple contract: <em>before</em> the model answers, fetch a handful of relevant passages from a corpus you control, put them in the prompt, and instruct the model to answer from them and cite them.</p>
+  <p>That contract solves four real problems at once. <strong>Freshness</strong>: updating a document updates answers within the indexing latency, not the next fine-tune. <strong>Grounding</strong>: answers can carry citations a human can check, which turns hallucination from an invisible failure into an auditable one. <strong>Access control</strong>: because retrieval is a query you run, you can filter by tenant and permission before the model sees anything — something no fine-tuned weight can do. <strong>Cost</strong>: a 1,500-token context of the right passages is far cheaper than stuffing 500K tokens into a long-context model on every request.</p>
+  <p>The difficulty is that the "R" is an information-retrieval problem with forty years of literature, and most teams arrive at it via a five-line tutorial: split text every 1,000 characters, embed, cosine top-5, done. That works on the demo corpus and degrades on the real one — tables split in half, product codes that embeddings cannot match, a permission filter that silently drops recall to zero, and no way to tell whether last week's chunking change made things better or worse. The rest of this chapter is about replacing each of those tutorial shortcuts with an engineered component.</p>
+
+  <div class="bridge">
+    <h4>Bridging from Java &amp; Spring Boot</h4>
+    <dl>
+      <dt>What you already know</dt><dd>Spring Data repositories with derived queries; Hibernate Search or Spring Data Elasticsearch over Lucene (analyzers, inverted indexes, BM25 scoring, <code>bool</code> queries with filters); PostgreSQL B-tree and GIN indexes and reading <code>EXPLAIN ANALYZE</code>; Spring Batch or Kafka consumers that keep a search index in sync with a system of record via CDC; cache-aside with Redis.</dd>
+      <dt>Why that is not enough</dt><dd>Lexical search matches tokens, not meaning: "how do I get my money back" does not share terms with a page titled "Refund policy". Embeddings fix that but introduce new failure modes your Lucene experience does not prepare you for — approximate indexes that trade recall for speed, filters that interact badly with graph traversal, and relevance that depends on how you cut documents into pieces. And the consumer of your results is not a human scanning ten blue links; it is a model that will confidently use whatever you give it.</dd>
+      <dt>The modern approach</dt><dd>Treat RAG as two pipelines. An <em>indexing</em> pipeline (think Spring Batch job or Kafka consumer) parses, chunks, enriches, embeds and writes chunks with ACL metadata. A <em>query</em> pipeline (think a <code>@Service</code> with a filter chain) rewrites the query, runs lexical and vector retrieval in parallel, fuses, reranks, packs context and generates with citations. Both are versioned, observable and evaluated against a golden set on every change.</dd>
+      <dt>Where Python and Go fit</dt><dd>Python owns experimentation: parsers (Unstructured, Docling, PyMuPDF), embedding and reranker models (sentence-transformers), and evaluation notebooks. Go is a good fit for a high-QPS retrieval gateway or embedding batcher. Spring AI (2.x on Spring Boot 4) gives you <code>VectorStore</code>, document readers, splitters and a <code>RetrievalAugmentationAdvisor</code> so the business service stays idiomatic Spring.</dd>
+      <dt>In production</dt><dd>A PostgreSQL + pgvector (or OpenSearch, Qdrant, etc.) store holds chunks with tenant and ACL columns; a reranker runs on a shared GPU pool; dashboards track retrieval latency per stage, empty-result rate, citation rate and offline recall@k on the golden set per release.</dd>
+      <dt>Use it when / avoid it when</dt><dd>Use RAG when answers must reflect private, changing or permissioned knowledge and be citable. Avoid it when the task is a style or format change (fine-tune or prompt), when the answer is a structured lookup (call the API as a tool instead), or when the whole relevant corpus fits comfortably and cheaply in a cached long context.</dd>
+    </dl>
+  </div>
 </section>
-</article>
-<script src="../assets/js/toc.js"></script>
-<script src="../assets/js/widgets.js"></script>
-<script src="../assets/js/book.js"></script>
-</body>
-</html>
+
+<section id="history">
+  <h2>2. History: From Inverted Indexes to Retrieval-Augmented Generation</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>When</th><th>Development</th><th>Why it matters for RAG today</th></tr></thead>
+    <tbody>
+      <tr><td>1970s–1994</td><td>Vector-space model and TF-IDF (Salton); Okapi BM25 from Robertson and colleagues at City University London, presented at TREC-3 (1994).</td><td>BM25 is still the lexical baseline every dense retriever must beat, and the lexical half of hybrid search.</td></tr>
+      <tr><td>1999–2010</td><td>Lucene (1999), then Solr and Elasticsearch (2010) make inverted-index search a commodity.</td><td>Your team probably already operates one; OpenSearch/Elasticsearch now also do vector search.</td></tr>
+      <tr><td>2009</td><td>Reciprocal Rank Fusion (Cormack, Clarke, Büttcher, SIGIR 2009).</td><td>The standard, tuning-free way to combine lexical and vector result lists.</td></tr>
+      <tr><td>2011</td><td>Product quantisation for nearest-neighbour search (Jégou, Douze, Schmid, IEEE TPAMI).</td><td>Compresses vectors 16–64× so billion-scale indexes fit in memory; basis of IVF-PQ.</td></tr>
+      <tr><td>2013</td><td>word2vec shows dense vectors capture semantic similarity.</td><td>The idea that "close in vector space" means "related in meaning".</td></tr>
+      <tr><td>2016</td><td>HNSW graphs (Malkov and Yashunin, arXiv 1603.09320).</td><td>The default ANN index in pgvector, Qdrant, Weaviate, Milvus, OpenSearch and Lucene.</td></tr>
+      <tr><td>2017</td><td>FAISS from Facebook AI Research (Johnson, Douze, Jégou).</td><td>Reference implementations of IVF, PQ and GPU search.</td></tr>
+      <tr><td>2019</td><td>BERT cross-encoders for passage reranking (Nogueira and Cho); DiskANN (Subramanya et al., NeurIPS 2019); pgvector first released.</td><td>Two-stage retrieve-then-rerank; SSD-resident billion-scale indexes; vectors inside Postgres.</td></tr>
+      <tr><td>2020</td><td>Dense Passage Retrieval (Karpukhin et al.); ColBERT late interaction (Khattab and Zaharia, SIGIR); "Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks" (Lewis et al., arXiv 2005.11401) names the pattern.</td><td>Learned dense retrieval beats BM25 on many tasks; RAG becomes a term of art.</td></tr>
+      <tr><td>2021–2022</td><td>BEIR benchmark (Thakur et al.) shows dense retrievers often generalise worse than BM25 out of domain; MTEB embedding leaderboard (Muennighoff et al., 2022); HyDE (Gao et al., Dec 2022).</td><td>Why hybrid search is the safe default; how teams shortlist embedding models; query-side tricks.</td></tr>
+      <tr><td>2023</td><td>ChatGPT-driven RAG boom; "Lost in the Middle" (Liu et al.) shows models under-use mid-context passages; RAGAS evaluation framework; pgvector 0.5 adds HNSW.</td><td>Context packing order matters; LLM-judged faithfulness metrics; Postgres becomes a credible vector store.</td></tr>
+      <tr><td>2024</td><td>Microsoft GraphRAG (Edge et al., arXiv 2404.16130); Anthropic "Contextual Retrieval" (Sept); late chunking (Jina); pgvector 0.7 adds <code>halfvec</code> and binary quantisation; Matryoshka embeddings become common.</td><td>Global "sensemaking" queries; chunk-level context enrichment; cheaper storage.</td></tr>
+      <tr><td>2025–2026</td><td>pgvector 0.8 iterative index scans for filtered queries; Spring AI 1.0 (May 2025) then 2.x on Spring Boot 4 (2.1.0 GA Nov 2026) ship modular RAG advisors; "agentic RAG" — retrieval as a tool the model calls repeatedly — becomes mainstream. <span class="tag version">Version-sensitive · checked Nov 2026</span></td><td>Filtering finally behaves; RAG is a first-class Spring concept; retrieval quality still decides answer quality.</td></tr>
+    </tbody>
+  </table></div>
+  <p>The lesson of the timeline is that almost nothing in "modern RAG" is new except the generator. Inverted indexes, rank fusion, quantisation and two-stage reranking are decades old. Engineers who know classic search have an advantage; engineers who skip it rediscover its lessons in production.</p>
+</section>
+
+<section id="fundamentals">
+  <h2>3. Fundamentals</h2>
+
+  <h3>3.1 The two pipelines</h3>
+  <p>A RAG system is two loosely coupled pipelines sharing a store. The <strong>indexing pipeline</strong> runs asynchronously: source connector → parser → cleaner → chunker → enricher (titles, contextual summaries, metadata) → embedder → writer. It is a batch/stream ETL job with all the usual concerns — idempotency, incremental updates, deletes, back-pressure, reprocessing when you change the chunker. The <strong>query pipeline</strong> runs per request under a latency budget: authenticate → (optionally) rewrite the query → retrieve candidates (lexical and vector, filtered by ACL) → fuse → rerank → select and order context → generate with citations → validate. Keeping them separate lets you rebuild the index with a new chunker or embedding model while the old one keeps serving — the blue/green deployment pattern applied to an index.</p>
+
+  <h3>3.2 Parsing: garbage in, garbage retrieved</h3>
+  <p>Real corpora are PDFs, DOCX, HTML, Markdown, Confluence storage format, slide decks and scanned images. Parsing quality caps everything downstream. The hard parts are: <strong>reading order</strong> in multi-column PDFs; <strong>tables</strong>, which naive text extraction flattens into number soup; <strong>headers, footers and page numbers</strong> repeated on every page that pollute chunks; <strong>headings</strong>, whose hierarchy you want to keep as metadata; and <strong>images and scans</strong>, which need OCR or a vision model. Practical options include Apache Tika (Spring AI's <code>TikaDocumentReader</code>), PDFBox, PyMuPDF, Unstructured, Docling, and vision-LLM-based extraction for the ugliest documents. Convert everything to a normalised intermediate form — Markdown with heading levels and tables preserved is a good choice — so the chunker sees structure, not bytes.</p>
+  <div class="callout tip"><p class="callout-title">Tip</p><p>Keep the parsed intermediate form in object storage keyed by <code>(doc_id, content_hash, parser_version)</code>. When you change the chunker you re-chunk from that, instead of re-parsing 200,000 PDFs.</p></div>
+
+  <h3>3.3 Chunking strategies</h3>
+  <p>A chunk is the unit you embed, retrieve and cite. Too large, and the embedding averages several topics into a vector close to none of them, and you waste context tokens. Too small, and a chunk lacks the context to be understood ("It must be submitted within 30 days" — what must?). Strategies, from simplest to most elaborate:</p>
+  <ul>
+    <li><strong>Fixed-size</strong> windows of N tokens with an overlap of 10–20%. Predictable, fast, structure-blind. Overlap reduces the chance that an answer straddles a boundary but duplicates content.</li>
+    <li><strong>Recursive</strong> splitting: try to split on the strongest separator (blank lines between sections), and only if a piece is still too large fall back to weaker ones (paragraphs, sentences, words). This is LangChain's <code>RecursiveCharacterTextSplitter</code> idea and a sensible default for prose.</li>
+    <li><strong>Structure-aware</strong> splitting uses the document's own structure: Markdown/HTML headings, numbered clauses in contracts, functions and classes in code (via a parser such as tree-sitter), rows-with-header for tables. Each chunk carries its heading path ("Billing › Refunds › EU customers") as metadata and often as a prefix in the embedded text.</li>
+    <li><strong>Semantic</strong> chunking embeds each sentence and starts a new chunk where similarity between neighbouring sentences drops below a threshold. It adapts to topic shifts but costs an embedding per sentence at index time and is sensitive to the threshold; its gains over good structure-aware chunking are corpus-dependent <span class="tag opinion">Opinion</span>.</li>
+    <li><strong>Parent-child</strong> (small-to-big): index small child chunks (one or two paragraphs) for precise matching, but return their larger parent (the whole section) to the model. You get the matching precision of small vectors and the context of big ones. A variant is <em>sentence-window</em> retrieval: match a sentence, return it with ±k neighbours.</li>
+    <li><strong>Contextual retrieval</strong>: before embedding, use an LLM to write a one- or two-sentence description situating the chunk in its document ("This chunk is from ACME's 2025 EU refund policy, section on digital goods…") and prepend it to the chunk for both the embedding and the BM25 index. Anthropic reported that contextual embeddings plus contextual BM25 reduced top-20 retrieval failure rates by 49%, and by 67% when combined with reranking, on their evaluation sets <span class="tag fact">Verified</span> (<a href="https://www.anthropic.com/news/contextual-retrieval">source</a>). Prompt caching of the full document makes the per-chunk LLM calls affordable.</li>
+    <li><strong>Late chunking</strong> runs a long-context embedding model over the whole document and pools token embeddings per chunk afterwards, so each chunk vector "saw" the surrounding text. It needs an embedding model that exposes token-level outputs.</li>
+  </ul>
+
+  <h3>3.4 Embeddings and how to choose a model</h3>
+  <p>An embedding model maps text to a fixed-length vector such that semantically similar texts are close under cosine similarity or dot product. For retrieval you want a <em>bi-encoder</em> trained contrastively on query–passage pairs (as covered in <a href="p7-03-attention-transformers-embeddings.html">Chapter 7.3</a>). Selection criteria, in the order that usually matters:</p>
+  <ol>
+    <li><strong>Quality on your data</strong>, not the leaderboard. Use MTEB's retrieval tasks to shortlist three or four candidates, then measure recall@k on your golden set. Rankings frequently change on domain data.</li>
+    <li><strong>Languages and domain</strong>: multilingual corpora need a multilingual model; code and legal text benefit from domain-trained models.</li>
+    <li><strong>Max input length</strong>: a 512-token model silently truncates a 900-token chunk.</li>
+    <li><strong>Dimensions and Matryoshka support</strong>: 1,024 dims at float32 is 4 KB per vector. Models trained with Matryoshka representation learning let you truncate to 256 or 512 dims with modest quality loss.</li>
+    <li><strong>Asymmetric prefixes</strong>: many models expect "query: " / "passage: " or an instruction prefix. Forgetting it is a common, silent quality loss.</li>
+    <li><strong>Hosting and data residency</strong>: API models (OpenAI, Voyage AI, Cohere, Google) versus self-hosted open models (BGE, E5, GTE, Nomic, Jina families) served via Hugging Face Text Embeddings Inference, vLLM or Ollama. Anthropic does not offer a first-party embedding model and points customers to Voyage AI <span class="tag version">Version-sensitive · checked Nov 2026</span>.</li>
+  </ol>
+  <div class="callout warn"><p class="callout-title">Warning</p><p>Vectors from different models (or different versions of the same model) live in different spaces and are not comparable. Store <code>embedding_model</code> and <code>embedding_version</code> with every row, and treat a model change as a full re-index behind a blue/green switch.</p></div>
+
+  <h3>3.5 Similarity metrics</h3>
+  <p>Cosine similarity compares direction; dot product also rewards magnitude; L2 distance measures straight-line distance. For L2-normalised vectors, all three produce the same ranking, so normalise at write time and use the cheapest operator (inner product). pgvector exposes <code>&lt;=&gt;</code> (cosine distance), <code>&lt;#&gt;</code> (negative inner product) and <code>&lt;-&gt;</code> (L2); the index's operator class must match the operator in your query or the index is not used.</p>
+
+  <h3>3.6 Exact versus approximate nearest neighbour</h3>
+  <p>Exact k-NN scans every vector: \(O(N \cdot d)\). For 100K vectors that is a few milliseconds and perfectly fine — no index needed. At 10M+ vectors, you need an <strong>approximate nearest-neighbour (ANN)</strong> index that inspects a small fraction of vectors and returns most of the true neighbours. "Most" is the key word: ANN recall (the fraction of the true top-k returned) is a tunable knob, typically 0.90–0.99, traded against latency and memory. It is separate from, and multiplies with, the <em>relevance</em> recall of your embedding model.</p>
+  <ul>
+    <li><strong>HNSW</strong> (Hierarchical Navigable Small World): a multi-layer proximity graph. Upper layers are sparse "express lanes"; search greedily descends to layer 0 and does a best-first search keeping a candidate list of size <code>ef_search</code>. Parameters: <code>M</code> (links per node), <code>ef_construction</code> (build-time candidate list). Excellent recall/latency, supports incremental inserts, but memory-hungry and slow to build.</li>
+    <li><strong>IVF</strong> (inverted file): k-means the vectors into <code>lists</code> (nlist) clusters; at query time search only the <code>probes</code> (nprobe) nearest clusters. Faster to build and smaller than HNSW, but needs training data representative of the distribution and degrades when data drifts from the centroids.</li>
+    <li><strong>PQ</strong> (product quantisation): split each vector into m sub-vectors, quantise each to one of 256 centroids, store m bytes per vector. Distances are computed from lookup tables. Usually combined as IVF-PQ, with re-ranking of the shortlist using full-precision vectors. Scalar (int8) and binary quantisation are simpler cousins.</li>
+    <li><strong>DiskANN / Vamana</strong>: a graph index designed to live on SSD with compressed vectors in RAM, enabling billion-scale search on a single machine with few disk reads per query. Implementations include Microsoft's DiskANN, Milvus's DiskANN index, and Timescale's pgvectorscale extension for Postgres <span class="tag version">Version-sensitive · checked Nov 2026</span>.</li>
+  </ul>
+
+  <h3>3.7 Filtering: the part tutorials skip</h3>
+  <p>Every production query has filters: tenant, ACL groups, language, document type, date. With an ANN index there are three strategies. <strong>Post-filtering</strong> retrieves top-<code>ef</code> candidates then drops those failing the filter — fast, but a selective filter (a user who can see 0.1% of documents) returns few or zero results. <strong>Pre-filtering</strong> computes the allowed set first and searches only within it — exact but can degrade to a brute-force scan. <strong>Filtered/in-graph search</strong> skips disallowed nodes during traversal but keeps going until k allowed results are found; Qdrant's payload-aware HNSW, Weaviate's ACORN-based filtering and pgvector 0.8's iterative index scans are versions of this. For hard multi-tenancy, physical separation (partition per tenant, collection per tenant, or a partial index) beats any filtering cleverness.</p>
+
+  <h3>3.8 Lexical retrieval and BM25</h3>
+  <p>BM25 scores a document by summing, over query terms, the term's inverse document frequency times a saturating function of its frequency in the document, normalised by document length. It excels at exactly what embeddings are weak at: rare tokens such as error codes (<code>ORA-01555</code>), SKUs, names, acronyms and exact phrases. In PostgreSQL, <code>tsvector</code> + GIN with <code>ts_rank_cd</code> is BM25-<em>like</em> (it lacks IDF), while extensions such as ParadeDB's pg_search provide true BM25; Elasticsearch/OpenSearch use BM25 by default. <strong>Learned sparse</strong> models (SPLADE, BGE-M3's sparse output) produce weighted term vectors that act like BM25 with query expansion.</p>
+
+  <h3>3.9 Hybrid search and rank fusion</h3>
+  <p>Hybrid search runs lexical and dense retrieval and merges the lists. Score-level fusion (weighted sum of normalised scores) requires calibrating incomparable score scales. <strong>Reciprocal Rank Fusion</strong> ignores scores and uses ranks only: each document gets \(\sum 1/(k + \text{rank})\) across lists. It is robust, needs no training and is the default in most engines. BEIR's finding that dense retrievers often underperform BM25 out of domain, while the two are complementary, is why hybrid is the safe default.</p>
+
+  <h3>3.10 Reranking</h3>
+  <p>A bi-encoder embeds query and passage independently, so it can pre-compute passage vectors — but it never lets query and passage tokens attend to each other. A <strong>cross-encoder</strong> feeds "[query] [SEP] [passage]" into one transformer and outputs a relevance score. It is much more accurate and much more expensive (one forward pass per pair), so it is used as a second stage: retrieve 50–200 candidates cheaply, rerank to the top 5–10. Options include open models (BGE-reranker, ms-marco MiniLM cross-encoders, Jina and mixedbread rerankers) and APIs (Cohere Rerank, Voyage rerank). <strong>ColBERT</strong> (late interaction) sits in between: it stores one vector per token and scores with MaxSim — for each query token, the max similarity over passage tokens, summed. It is more accurate than single-vector retrieval and cheaper than cross-encoders at query time, at the cost of much more storage. An LLM can also act as a listwise reranker, at higher latency and cost.</p>
+
+  <h3>3.11 Query transformation</h3>
+  <p>User queries are short, ambiguous and conversational ("and for EU?"). Techniques: <strong>conversational rewriting</strong> (turn the last turn plus history into a standalone query — essential for chat); <strong>multi-query</strong> (generate 3–5 paraphrases, retrieve for each, fuse with RRF); <strong>HyDE</strong> (Hypothetical Document Embeddings: have the LLM write a plausible answer and embed <em>that</em>, because answers look more like passages than questions do); <strong>step-back</strong> prompting (ask a more general question first); <strong>decomposition</strong> (split a multi-hop question into sub-questions); and <strong>routing</strong> (decide which index, or whether to retrieve at all). Each costs an LLM call on the critical path, so measure gains before adopting.</p>
+
+  <h3>3.12 GraphRAG and structured retrieval</h3>
+  <p>Vector search answers "find passages like this question". It struggles with <em>global</em> questions ("What are the main themes across all incident reports this year?") and multi-hop relational ones ("Which services owned by teams in the Payments org depend on the deprecated auth library?"). <strong>GraphRAG</strong> (Microsoft Research, 2024) uses an LLM to extract entities and relationships into a knowledge graph, clusters it into communities (Leiden algorithm), and pre-generates community summaries; global questions are answered map-reduce style over summaries. It is expensive to index (many LLM calls) and best reserved for corpora where those questions matter. Often the cheaper win is noticing the question is about structured data and giving the model a SQL or API tool instead.</p>
+
+  <h3>3.13 Evaluation vocabulary</h3>
+  <p>Retrieval is evaluated with <strong>golden sets</strong>: queries labelled with the chunks (or documents) that are relevant. Metrics: <strong>recall@k</strong> (did the relevant items appear in the top k?), <strong>precision@k</strong>, <strong>MRR</strong> (how high was the first relevant item?), <strong>nDCG@k</strong> (graded relevance with a logarithmic position discount), and <strong>hit rate</strong>. Generation is evaluated for <strong>faithfulness/groundedness</strong> (is every claim supported by retrieved context?), <strong>answer relevance</strong>, <strong>context precision/recall</strong> and <strong>citation accuracy</strong>, usually with LLM judges calibrated against human labels. Formulas are in §6.</p>
+</section>
+
+<section id="internals">
+  <h2>4. Internal Working: A Query, Step by Step</h2>
+  <p>Follow one request — "Can EU customers get a refund on a digital download after 20 days?" from user <code>u-17</code> in tenant <code>acme</code> — through a well-built query pipeline.</p>
+  <h3>4.1 Authenticate and derive the filter</h3>
+  <p>The Spring Security filter chain validates the JWT. The service derives <code>tenant_id = 'acme'</code> and <code>groups = {support, eu-staff}</code> <em>from the token and the IdP</em>, never from the request body. These become a mandatory predicate on every retrieval call. This is the single most important security property in RAG (see <a href="p11-05-ai-llm-security.html">Chapter 11.5</a>).</p>
+  <h3>4.2 Rewrite</h3>
+  <p>If there is conversation history, a small, fast model rewrites the turn into a standalone query. Optionally, a multi-query step produces paraphrases ("refund window digital goods EU", "right of withdrawal digital content"). Each LLM call here adds roughly 200–600 ms; cache rewrites keyed by normalised history <span class="tag illus">Illustrative</span>.</p>
+  <h3>4.3 Embed the query</h3>
+  <p>The query is embedded with the <em>same</em> model and version as the index, with the query-side prefix if the model needs one. One embedding call: typically 10–50 ms self-hosted on GPU, more over a public API.</p>
+  <h3>4.4 Candidate generation (in parallel)</h3>
+  <p><strong>Dense:</strong> the HNSW index is entered at the top layer's entry point; greedy search descends layer by layer; at layer 0 a best-first search maintains a candidate heap of size <code>ef_search</code> (say 100), expanding the closest unvisited node's neighbours until no candidate can improve the result. With pgvector 0.8 iterative scans, if the ACL predicate eliminates too many of those, the scan continues to further graph regions until enough rows pass or a limit is hit. <strong>Lexical:</strong> <code>websearch_to_tsquery</code> parses the query; the GIN index returns posting lists for "refund", "eu", "digital", "download"; rows are ranked. Both return ~50 candidates each.</p>
+  <h3>4.5 Fuse</h3>
+  <p>RRF assigns each chunk \(1/(60+r)\) per list it appears in and sums. A chunk ranked 3rd lexically and 7th semantically (0.0159 + 0.0149 = 0.0308) beats one ranked 1st semantically only (0.0164). Agreement between retrievers is rewarded — exactly the behaviour you want.</p>
+  <h3>4.6 Rerank</h3>
+  <p>The top ~40 fused candidates are sent with the query to a cross-encoder in one batched call. On a GPU, scoring 40 pairs of ~300 tokens takes tens of milliseconds <span class="tag illus">Illustrative</span>. The result is a calibrated-ish relevance score per chunk; you keep chunks above a threshold, up to a token budget.</p>
+  <h3>4.7 Expand and pack</h3>
+  <p>For parent-child indexing, replace each child with its parent section, de-duplicating parents. Order context deliberately: most relevant first (and, if long, also near the end) because models under-use the middle of long contexts. Each passage is wrapped with an ID, title and source URL for citation, and marked clearly as data, not instructions.</p>
+  <h3>4.8 Generate, cite, validate</h3>
+  <p>The model is instructed to answer only from the passages, cite IDs, and say "I don't know" when unsupported. A post-check verifies that every cited ID was actually provided (models occasionally invent them) and, for high-stakes domains, runs a groundedness check. Telemetry records the retrieved IDs, scores, latency per stage and token usage — this trace is what you debug from.</p>
+  <pre class="ascii">stage                 p50 latency (illustrative)
+auth + filter derive       2 ms
+query rewrite            300 ms   (skip when no history)
+embed query               20 ms
+dense ‖ lexical           25 ms   (parallel)
+RRF fuse                  &lt;1 ms
+cross-encoder rerank      60 ms
+pack context               2 ms
+LLM generation       1200-4000 ms (streamed; TTFT ~500 ms)</pre>
+  <p>The retrieval stages together are typically under 10–20% of end-to-end latency, which is why a reranker is almost always worth its cost.</p>
+</section>

@@ -4,23 +4,345 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Replication, Partitioning &amp; Sharding — AI-Era Software Engineering</title>
-<meta name="description" content="Planned chapter: not yet written.">
+<meta name="description" content="Single-leader, multi-leader and leaderless replication; synchronous, asynchronous and semi-synchronous commit; replication-lag anomalies and their fixes; failover and split brain; key-range versus hash partitioning, consistent hashing, rebalancing, secondary indexes and routing; and sharding in practice with Vitess, Citus and Spring's AbstractRoutingDataSource.">
 <link rel="stylesheet" href="../assets/css/book.css">
 <script src="../assets/js/theme-init.js"></script>
 </head>
-<body data-chapter="p2-05-replication-sharding" data-root=".." data-status="planned">
+<body data-chapter="p2-05-replication-sharding" data-root="..">
 <article class="chapter" id="content">
+
 <header class="chapter-head">
-  <p class="eyebrow">Part 2 — Advanced System Design and Distributed Systems</p>
+  <p class="eyebrow">Part 2 · Chapter 5</p>
   <h1>Replication, Partitioning &amp; Sharding</h1>
-  <p class="lede">This chapter is planned but not yet written.</p>
+  <p class="lede">Replication copies the same data to several machines; partitioning splits different data across several machines. Almost every large system does both, and almost every painful database incident is a consequence of misunderstanding one of them: a replica that served stale data, a failover that produced two primaries, a shard key that put a celebrity on one overloaded node. This chapter takes both mechanisms apart, then shows how real teams (Notion, GitHub, Shopify, Figma, Instagram) sharded relational databases without stopping the business.</p>
+  <ul class="chapter-meta">
+    <li><strong>Prerequisites:</strong> <a href="p2-04-databases-indexing.html">Chapter 4 (databases, MVCC, indexes, WAL)</a>; production experience with PostgreSQL or MySQL, read replicas, HikariCP and Spring <code>@Transactional</code>.</li>
+    <li><strong>You will be able to:</strong> choose a replication topology and commit mode from RPO/RTO targets; explain and fix read-your-writes, monotonic-read and consistent-prefix violations; design failover that cannot produce split brain; choose between key-range, hash and directory partitioning; reason quantitatively about consistent hashing and virtual nodes; pick local or global secondary indexes; implement shard routing in Spring Boot; and plan a zero-downtime reshard.</li>
+  </ul>
 </header>
-<section id="planned">
-  <div class="callout note"><p class="callout-title">Coming later</p><p>The chapter will follow the same 17-section structure as the rest of the book. Until then, use the <a href="references.html">Reference Library</a> for this topic, and see the <a href="roadmap.html">12-month roadmap</a> for where it fits in the study plan.</p></div>
+
+<section id="introduction">
+  <h2>1. Introduction: Copies and Pieces</h2>
+  <p>A single database server has three hard ceilings: it can fail (availability), it can be far from some users (latency), and it can run out of CPU, memory, disk or write I/O (capacity). Two mechanisms push those ceilings back, and they are orthogonal:</p>
+  <ul>
+    <li><strong>Replication</strong> keeps a copy of the <em>same</em> data on several nodes. It buys availability (a replica can take over), read throughput (replicas serve reads), geographic latency (a replica near the user) and durability (a commit survives the loss of a disk or a host). It does <em>not</em> increase write capacity in single-leader systems, because every write still lands on one node and is then replayed on every replica.</li>
+    <li><strong>Partitioning</strong> (called <em>sharding</em> when partitions live on different servers) splits <em>different</em> data across nodes. It buys write throughput and storage capacity, and it bounds the blast radius of a failure to the users on one shard. It costs you cross-partition queries, cross-partition transactions and the operational burden of rebalancing.</li>
+  </ul>
+  <p>Production systems combine them: each partition is replicated, typically three ways, so a 64-shard cluster has 64 leaders and 128 followers. The hard problems live at the seams: what a client sees while a write is still propagating, who decides that a leader is dead, how a key finds its partition, and how you move data between partitions while traffic is flowing.</p>
+  <p>The single most important idea in this chapter is that <strong>replication is a choice about time</strong>. Every replication design answers the question "when is a write considered done, and who can see it at that moment?" Synchronous replication answers "after several nodes have it", which costs latency and availability. Asynchronous replication answers "after the leader has it", which costs durability and consistency. Everything else (semi-sync, quorums, read-your-writes tokens, fencing) is engineering that recovers some of what each answer gives up.</p>
+
+  <div class="bridge">
+    <h4>Bridging from Java &amp; Spring Boot</h4>
+    <dl>
+      <dt>What you already know</dt><dd>An RDS or Cloud SQL instance with one or two read replicas; a second <code>DataSource</code> bean for reporting queries; <code>@Transactional(readOnly = true)</code>; perhaps a hand-written <code>AbstractRoutingDataSource</code> that sends read-only transactions to the replica; Flyway migrations run against "the" database; and a bug report saying "I saved my profile and the page still shows the old name".</dd>
+      <dt>Why that is not enough</dt><dd>Read/write splitting without lag awareness produces exactly that bug. A failover managed by the cloud provider still loses the last few hundred milliseconds of asynchronously replicated commits. Once write volume exceeds one primary, a second <code>DataSource</code> does not help: you need a shard key, a routing layer, a strategy for queries that do not include the key, a way to generate unique IDs across shards, and a resharding plan. JPA and Spring Data assume one database; every one of those concerns is outside their model.</dd>
+      <dt>The modern approach</dt><dd>Pick replication and commit modes from explicit RPO/RTO targets; make replica reads lag-aware (LSN/GTID tokens or sticky-to-primary windows); automate failover with fencing; postpone sharding with vertical scaling, functional partitioning and caching; when you must shard, choose a key that co-locates the data each request touches, start with many logical shards mapped to few physical ones, and put routing in a proxy (Vitess, Citus, a custom proxy as Figma built) or one well-tested library rather than scattered through services.</dd>
+      <dt>Where Python and Go fit</dt><dd>Much of the operational tooling (Vitess, Orchestrator, Patroni's Go-era cousins, Figma's DBProxy, gh-ost) is written in Go; Patroni and many migration scripts are Python. §7 shows the same routing logic in Python and Go so you can read and extend that tooling.</dd>
+      <dt>In production</dt><dd>PostgreSQL with Patroni (or a managed service) for failover; MySQL with semi-sync and Orchestrator, or Vitess; Citus for distributed PostgreSQL; DynamoDB, Cassandra or ScyllaDB when built-in hash partitioning and leaderless replication fit the access pattern; CockroachDB, YugabyteDB, TiDB or Spanner when you want sharding and consensus replication handled by the database itself.</dd>
+      <dt>Use it when / avoid it when</dt><dd>Add replicas as soon as you need high availability (that means almost always). Shard only when a measured bottleneck (write throughput, storage, vacuum or backup duration, blast radius) cannot be fixed more cheaply; a well-tuned single PostgreSQL or MySQL primary on modern hardware carries far more than most teams assume. <span class="tag opinion">Opinion</span></dd>
+    </dl>
+  </div>
 </section>
-</article>
-<script src="../assets/js/toc.js"></script>
-<script src="../assets/js/widgets.js"></script>
-<script src="../assets/js/book.js"></script>
-</body>
-</html>
+
+<section id="history">
+  <h2>2. History: From Log Shipping to Self-Sharding Databases</h2>
+  <h3>2.1 Primary/backup and log shipping (1980s–2000s)</h3>
+  <p>Commercial databases offered primary/standby replication long before the web: a standby replays the primary's redo log, initially by shipping whole log files. MySQL introduced statement-based replication in version 3.23 (2000), later adding row-based replication (5.1, 2008) because replaying statements such as <code>UPDATE ... LIMIT 10</code> or <code>NOW()</code> on a replica is non-deterministic. PostgreSQL shipped built-in streaming physical replication and hot standby in 9.0 (2010), synchronous replication in 9.1 (2011), and built-in logical replication in 10 (2017). MySQL's semi-synchronous replication arrived as a plugin in 5.5 (2010); the "lossless" <code>AFTER_SYNC</code> wait point became the default in 5.7 (2015). MySQL Group Replication (Paxos-based) became generally available in 5.7.17 (2016).</p>
+  <h3>2.2 Consensus (1989–2014)</h3>
+  <p>Leslie Lamport's Paxos (written in 1989, published in 1998) defined how a group of nodes agrees on a sequence of values despite failures. It was notoriously hard to implement; Google's Chubby (2006) and the "Paxos Made Live" paper (2007) documented the gap between theory and practice. Raft (Ongaro and Ousterhout, USENIX ATC 2014) was designed for understandability, and it now underpins etcd, Consul, CockroachDB, TiKV, YugabyteDB and Kafka's KRaft mode. Consensus is what modern failover leans on, directly or through a coordination store.</p>
+  <h3>2.3 Consistent hashing and Dynamo (1997–2010)</h3>
+  <p>Karger et al. introduced consistent hashing in 1997 to spread web caches across a changing set of machines. Amazon's Dynamo paper (SOSP 2007) combined consistent hashing with virtual nodes, leaderless replication, sloppy quorums, hinted handoff, vector clocks and Merkle-tree anti-entropy. Cassandra (Facebook, open-sourced 2008), Riak (2009) and Voldemort adopted these ideas; DynamoDB (2012), despite the name, uses a different, leader-per-partition design internally. Google's Bigtable (2006) popularised key-range partitioning with automatic tablet splitting, the model followed by HBase and later by Spanner, CockroachDB and TiDB.</p>
+  <h3>2.4 Sharding relational databases at web scale (2005–2020)</h3>
+  <p>Facebook, Flickr, Tumblr, Pinterest and Instagram sharded MySQL or PostgreSQL in the application, typically with many logical shards on few physical hosts. YouTube built Vitess (from 2010) to put a sharding and connection-pooling proxy in front of MySQL; it was open-sourced and later became a CNCF graduated project (2019). Citus (open-sourced as an extension in 2016, acquired by Microsoft in 2019) distributed PostgreSQL tables across worker nodes. Shopify (pods, 2018 article), GitHub (functional partitioning and Vitess, 2021 article), Notion (2021) and Figma (2024) published detailed accounts that §9 uses.</p>
+  <h3>2.5 NewSQL: sharding as a database feature (2012–present)</h3>
+  <p>Spanner (OSDI 2012) shards by key range, replicates each range with Paxos, and splits and moves ranges automatically. CockroachDB, YugabyteDB and TiDB brought the same architecture to open source with Raft. For new systems that expect to outgrow one primary, using one of these, or a managed sharded service such as Aurora Limitless Database or PlanetScale, is now a serious alternative to hand-built sharding <span class="tag version">Version-sensitive · checked Nov 2026</span>.</p>
+</section>
+
+<section id="fundamentals">
+  <h2>3. Fundamentals</h2>
+
+  <h3>3.1 The replication log</h3>
+  <p>All replication starts from a log of changes the leader produces and followers replay. What the log contains matters:</p>
+  <ul>
+    <li><strong>Statement-based</strong>: ship SQL text. Compact, but non-deterministic functions, triggers, auto-increment and <code>LIMIT</code> without <code>ORDER BY</code> can diverge. Largely obsolete.</li>
+    <li><strong>Physical (WAL shipping)</strong>: ship the storage engine's own redo log (PostgreSQL streaming replication). Byte-identical replicas, very low overhead, but coupled to the engine version and page layout: you cannot replicate between major versions or to a different engine, and every index and vacuum operation is replicated too.</li>
+  <li><strong>Logical (row-based)</strong>: ship row-level changes, "row with key 42 in <code>orders</code> changed from X to Y" (MySQL binlog in ROW format, PostgreSQL logical decoding with <code>pgoutput</code>). Decoupled from storage, so it allows cross-version upgrades, partial replication, and change data capture into Kafka with Debezium (Chapter 7). This is the foundation for online resharding (§4.7).</li>
+  </ul>
+  <p>Each log position has an identifier: a PostgreSQL <strong>LSN</strong> (log sequence number, a byte offset such as <code>0/3A1B2C8</code>) or a MySQL <strong>GTID</strong> (<code>source_uuid:transaction_id</code>). These identifiers are how you ask "has this replica applied my write yet?", the basis of the lag-aware reads in §3.6.</p>
+
+  <h3>3.2 Single-leader replication</h3>
+  <p>One node, the leader (primary, source), accepts writes; it appends to its log and streams it to followers (replicas, standbys), which apply it in the same order. Reads can go to either. Because there is one serialisation point, there are no write conflicts, and the followers are always a prefix of the leader's history. This is the default for PostgreSQL, MySQL, SQL Server, MongoDB replica sets, Redis and Kafka partitions, and it is the right default for most systems of record.</p>
+  <p>Its limits: write throughput is capped by one node; the leader is a single point of failure until failover completes; and followers apply changes serially (or with limited parallelism), so a write-heavy leader can outrun them. Topologies vary: replicas can cascade (a replica feeding other replicas, reducing load on the leader), and a delayed replica (MySQL <code>SOURCE_DELAY</code>, PostgreSQL <code>recovery_min_apply_delay</code>) gives you an hour-old copy to recover from a bad <code>DELETE</code> without restoring a backup.</p>
+
+  <h3>3.3 Synchronous, asynchronous and semi-synchronous commit</h3>
+  <p>The commit mode defines when the leader tells the client "committed":</p>
+  <ul>
+    <li><strong>Asynchronous</strong>: as soon as the leader's own WAL is durable. Lowest latency; the leader never waits for slow replicas. But if the leader dies, commits not yet received by any replica are lost (RPO &gt; 0), and a promoted replica may be missing acknowledged writes.</li>
+    <li><strong>Synchronous</strong>: after one or more replicas confirm. In PostgreSQL, <code>synchronous_standby_names = 'FIRST 1 (s1, s2)'</code> or <code>'ANY 1 (s1, s2, s3)'</code> with <code>synchronous_commit</code> choosing how far the standby must go: <code>remote_write</code> (received and handed to the OS), <code>on</code> (flushed to the standby's disk), or <code>remote_apply</code> (replayed, so visible to reads on that standby). RPO = 0 for single failures, at the cost of a network round trip per commit and of blocking writes if no synchronous standby is available.</li>
+    <li><strong>Semi-synchronous</strong> (MySQL): the leader waits until at least <code>rpl_semi_sync_source_wait_for_replica_count</code> replicas have <em>received</em> the transaction into their relay log (not applied it). With the <code>AFTER_SYNC</code> wait point, the leader waits before committing in its storage engine, so no other client can see a transaction that could be lost. If no replica answers within <code>rpl_semi_sync_source_timeout</code>, MySQL silently degrades to asynchronous, which is a durability hole you must monitor.</li>
+  </ul>
+  <p>The usual production compromise is "synchronous to one of several replicas, asynchronous to the rest": a commit survives the loss of the leader, and one slow replica cannot stall writes because any one of the set suffices (<code>ANY 1</code>). Note that synchronous replication guarantees durability, not read consistency: unless you use <code>remote_apply</code>, a synchronous standby may have the WAL on disk but not yet visible to queries.</p>
+
+  <h3>3.4 Multi-leader replication</h3>
+  <p>Several nodes accept writes and replicate to each other asynchronously. The motivating cases are multi-datacenter deployments (each region writes locally, avoiding cross-region latency on the write path), offline-capable clients (each device is a "leader" that syncs later: calendars, note apps, CRDT-based collaborative editors), and keeping writes available during an inter-region partition.</p>
+  <p>The price is <strong>write conflicts</strong>: two leaders accept concurrent updates to the same record. Resolution strategies, from crude to principled:</p>
+  <ul>
+    <li><strong>Avoid conflicts by routing</strong>: give every record a home region and send its writes there (all writes for user 42 go to EU). This turns multi-leader into "single leader per record", and it is what most successful multi-region relational designs actually do.</li>
+    <li><strong>Last-writer-wins (LWW)</strong>: attach a timestamp and keep the highest. Simple and lossy: concurrent writes are silently discarded, and clock skew decides the winner.</li>
+    <li><strong>Merge functions</strong>: application code combines versions (union of shopping-cart items, sum of counter deltas).</li>
+    <li><strong>CRDTs</strong> (conflict-free replicated data types): data types whose merge is commutative, associative and idempotent (G-counters, OR-sets, sequence CRDTs for text), so replicas converge regardless of delivery order.</li>
+    <li><strong>Keep siblings</strong>: store all concurrent versions and let the reader resolve (Dynamo, Riak), detecting concurrency with version vectors.</li>
+  </ul>
+  <p>Unique constraints, foreign keys and auto-increment sequences do not survive multi-leader replication unchanged; two regions can both insert username "alice". MySQL's <code>auto_increment_increment</code>/<code>auto_increment_offset</code> trick (region A issues odd IDs, region B even) addresses only IDs. Treat a multi-leader relational setup as a specialised tool, not a scaling default. <span class="tag opinion">Opinion</span></p>
+
+  <h3>3.5 Leaderless replication and quorums</h3>
+  <p>In leaderless systems (Dynamo-style: Cassandra, ScyllaDB, Riak), the client, or a coordinator node acting for it, sends each write to all \(N\) replicas of a key and considers it successful when \(W\) acknowledge; reads query replicas and wait for \(R\) answers, returning the value with the newest version. If \(W + R &gt; N\), every read set overlaps every write set in at least one node, so a read sees the latest successful write, under assumptions discussed below. Typical choices: \(N=3, W=2, R=2\) (Cassandra <code>QUORUM</code>), or \(W=1, R=1\) for maximum availability and minimum latency with eventual consistency.</p>
+  <p>Replicas that missed writes catch up through three mechanisms: <strong>read repair</strong> (a coordinator that sees divergent versions during a read writes the newest back to stale replicas), <strong>hinted handoff</strong> (a node stores writes destined for an unreachable replica and replays them when it returns), and <strong>anti-entropy</strong> (background comparison of Merkle trees of key ranges, Cassandra's <code>nodetool repair</code>, streaming only the differing ranges).</p>
+  <p>The quorum condition is weaker than it looks. It does not give linearizability: a write that succeeded on fewer than \(W\) nodes is reported as failed but is not rolled back, so later reads may or may not see it; concurrent writes are resolved by LWW timestamps; a read concurrent with a write can return either value; and with a <strong>sloppy quorum</strong> (writes accepted by nodes outside the key's home replica set during a partition) the overlap guarantee disappears entirely until hints are delivered. Use quorums for availability with probabilistically fresh reads, and use lightweight transactions (Cassandra's Paxos-based <code>IF</code> conditions) or a consensus-based store when you need compare-and-set.</p>
+
+  <h3>3.6 Replication lag and the three anomalies</h3>
+  <p>With asynchronous followers, lag is normally milliseconds but can grow to seconds or minutes under load, long-running replica queries (PostgreSQL <code>hot_standby_feedback</code> and recovery conflicts), large transactions, schema changes or network trouble. Kleppmann's framing of the client-visible anomalies is the clearest:</p>
+  <ul>
+    <li><strong>Read-your-writes (read-after-write) violation</strong>: a user writes, then reads from a lagging replica and does not see their own change. The canonical "I saved it and it vanished" bug.</li>
+    <li><strong>Monotonic reads violation</strong>: a user reads twice from different replicas, the second more stale than the first, and sees time go backwards (a comment appears, then disappears on refresh).</li>
+    <li><strong>Consistent prefix violation</strong>: causally related writes are observed out of order, an answer before its question. In single-leader replication this cannot happen within one partition, because each follower applies a prefix of one log; it appears when related records live in <em>different</em> partitions with independent logs, or in leaderless and multi-leader systems.</li>
+  </ul>
+  <p>Fixes, roughly in order of cost:</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Anomaly</th><th>Fix</th><th>How, concretely</th></tr></thead>
+    <tbody>
+      <tr><td>Read-your-writes</td><td>Read own data from the leader</td><td>Profile pages and "my orders" always hit the primary; others' data goes to replicas.</td></tr>
+      <tr><td>Read-your-writes</td><td>Sticky-to-primary window</td><td>After a user writes, route their reads to the primary for N seconds (cookie or session flag), with N above the p99.9 lag.</td></tr>
+      <tr><td>Read-your-writes</td><td>Causal token</td><td>Return the commit LSN/GTID to the client; on read, use a replica whose replay position is at least that token, or wait (MySQL <code>WAIT_FOR_EXECUTED_GTID_SET</code>), or fall back to the primary.</td></tr>
+      <tr><td>Monotonic reads</td><td>Replica stickiness</td><td>Hash the user ID to a replica so each user always reads the same one (until it fails); or carry the highest LSN seen and never read from a replica behind it.</td></tr>
+      <tr><td>Consistent prefix</td><td>Co-locate causally related data</td><td>Put a thread and its replies in the same partition (shard by thread ID); or attach causal metadata (version vectors) and delay delivery until dependencies are visible.</td></tr>
+    </tbody>
+  </table></div>
+  <p>Cross-device read-your-writes (write on the phone, read on the laptop) defeats session-scoped stickiness; the token must then travel with the user identity (stored server-side), or those reads must go to the primary.</p>
+
+  <h3>3.7 Failover and split brain</h3>
+  <p>Failover replaces a failed leader: detect the failure, choose a new leader (the most up-to-date replica, so as to lose the least data), reconfigure clients and the other replicas, and ensure the old leader cannot accept writes if it comes back. Every step has a failure mode:</p>
+  <ul>
+    <li><strong>Detection</strong> relies on timeouts. Too short and a GC pause, a long checkpoint or a congested network triggers an unnecessary failover, which is itself a disruption; too long and the outage lasts longer. Patroni's default leader TTL is 30 seconds <span class="tag version">Version-sensitive · checked Nov 2026</span>.</li>
+    <li><strong>Choosing</strong> a new leader with asynchronous replication may lose acknowledged writes. Worse, if the old leader had issued IDs that the new one reissues, external systems (caches, search indexes, other services) can end up holding references to IDs that now point at different rows.</li>
+    <li><strong>Split brain</strong>: two nodes both believe they are the leader and both accept writes, producing divergent histories that are expensive or impossible to reconcile. It happens when the old leader was partitioned rather than dead and keeps serving clients that can still reach it.</li>
+  </ul>
+  <p>The defences are a <strong>single source of truth for leadership</strong> and <strong>fencing</strong>. Patroni stores a leader key with a TTL in etcd, Consul or ZooKeeper (a consensus store); a node that cannot renew its key demotes itself. Kubernetes operators use the same idea with leases. Fencing makes the old leader harmless even if it does not know it lost: STONITH ("shoot the other node in the head", power off via IPMI or the cloud API), revoking its network route or virtual IP, or <strong>fencing tokens</strong>, a monotonically increasing epoch number attached to each leadership term that downstream storage rejects when stale. Consensus-replicated systems (Raft groups in CockroachDB, KRaft) build this in: a leader without a majority cannot commit, so a minority-side "leader" is harmless.</p>
+
+  <h3>3.8 Partitioning: goals and vocabulary</h3>
+  <p>A partitioning scheme maps every key to exactly one partition. Its goals are to spread data and load evenly (avoid <strong>skew</strong>; a partition with disproportionate load is a <strong>hot spot</strong>), to keep the data a typical request touches in one partition, and to allow rebalancing without moving more data than necessary. Terminology varies by system: a <em>shard</em> (MongoDB, Elasticsearch, Vitess), a <em>region</em> (HBase, TiKV), a <em>tablet</em> (Bigtable), a <em>vnode</em> or token range (Cassandra), a <em>range</em> (CockroachDB), a <em>partition</em> (DynamoDB, Kafka). Note that PostgreSQL's declarative <strong>table partitioning</strong> splits a table within one server; it helps pruning, retention (drop a partition instead of a mass <code>DELETE</code>) and vacuum, but not write capacity, and it is a different tool from sharding.</p>
+
+  <h3>3.9 Key-range partitioning</h3>
+  <p>Assign contiguous key ranges to partitions, like volumes of an encyclopedia: [a, f), [f, m), … The boundaries adapt to the data distribution and partitions split when they grow too large (HBase, Bigtable, CockroachDB split at about 512 MiB by default <span class="tag version">Version-sensitive · checked Nov 2026</span>). The great advantage is efficient <strong>range scans</strong>: "all events for device 17 between 10:00 and 11:00" reads one or a few adjacent partitions. The great danger is <strong>sequential keys</strong>: if the key is a timestamp or a monotonically increasing ID, all current writes land in the last partition, which becomes a hot spot no matter how many nodes you add. Mitigations prefix the key with something that spreads writes (device ID before timestamp, or a small hash "salt" bucket), at the cost of turning one range scan into one per bucket.</p>
+
+  <h3>3.10 Hash partitioning</h3>
+  <p>Apply a hash function to the key and partition by hash value. A good hash (Murmur3, xxHash; not <code>String.hashCode()</code>, whose distribution and stability are unsuitable, and never a language's randomised per-process hash) spreads even sequential keys uniformly. The cost: adjacent keys are scattered, so range queries on the partition key must hit every partition. Cassandra's compound primary key is the classic compromise: hash the <em>partition key</em> to choose the node, then sort rows within the partition by <em>clustering columns</em>, so <code>(user_id) → messages ordered by sent_at</code> supports "latest 50 messages of user X" efficiently while users spread uniformly.</p>
+  <p>Naive <code>hash(key) mod N</code> is the trap: when \(N\) changes from 4 to 5, about 80% of keys change partition (a key stays only if its hash mod 4 equals its hash mod 5). The general fraction moved is \(1 - 1/(N+1)\) on average for adding one node to \(N\). Hence the three standard schemes that decouple keys from physical nodes:</p>
+  <ul>
+    <li><strong>Fixed number of logical partitions</strong>: create many more partitions than nodes (say 1,024 or 4,096) up front, hash keys to partitions, and map partitions to nodes in a table. Rebalancing moves whole partitions; keys never change partition. Used by Elasticsearch (primary shard count fixed at index creation), Riak, Couchbase (1,024 vBuckets), Redis Cluster (16,384 hash slots), and every "logical shard" design in §9. The hard choice is the count: too few limits future scale; too many adds per-partition overhead.</li>
+    <li><strong>Consistent hashing</strong>: place nodes and keys on a ring of hash values; a key belongs to the first node clockwise. Adding a node takes over only the keys between it and its predecessor, about \(1/(N+1)\) of the data. With virtual nodes (each physical node owns many points on the ring), load spreads evenly and a new node takes a little from everyone. Cassandra and Dynamo use this.</li>
+    <li><strong>Dynamic splitting</strong>: start with one or a few partitions and split them as they grow (HBase, MongoDB chunks/ranges, DynamoDB, CockroachDB). The partition count tracks data volume automatically; applies to hash or key-range schemes.</li>
+  </ul>
+  <p>Two other functions are worth knowing for client-side routing: <strong>rendezvous (highest random weight) hashing</strong>, where each key picks the node maximising \(h(\text{key}, \text{node})\), giving minimal movement without a ring structure, and <strong>jump consistent hash</strong> (Lamping and Veach, 2014), a few lines of code mapping a 64-bit key to one of \(N\) numbered buckets with minimal movement and no memory, ideal when buckets are numbered and only added at the end.</p>
+
+  <h3>3.11 Directory-based partitioning</h3>
+  <p>Store an explicit lookup table from key (or tenant) to shard. Maximum flexibility: you can move one large tenant to dedicated hardware, place tenants by region for data residency, or migrate tenants one at a time. The directory becomes a critical dependency (cache it aggressively, replicate it, and design what happens when it is unavailable). Shopify's pods and many B2B SaaS platforms use tenant directories; §9.3 shows how.</p>
+
+  <h3>3.12 Secondary indexes on partitioned data</h3>
+  <p>A primary-key lookup goes to one partition. A query on another attribute ("orders with status = PENDING", "users with email = x") needs a secondary index, and there are two ways to partition one:</p>
+  <ul>
+    <li><strong>Local (document-partitioned) index</strong>: each partition indexes only its own rows. Writes update one partition (cheap, transactional with the row). Reads by the indexed attribute must <strong>scatter/gather</strong> across all partitions and merge, so tail latency is the slowest partition's, and the cost grows with partition count. MongoDB, Cassandra secondary indexes, Elasticsearch, and DynamoDB Local Secondary Indexes work this way.</li>
+    <li><strong>Global (term-partitioned) index</strong>: the index itself is partitioned by the indexed value, so all rows with <code>email = x</code> are found in one index partition. Reads hit one index partition (then fetch rows, possibly from several data partitions). Writes must update an index partition that is usually on a different node, so the index is either updated asynchronously (DynamoDB Global Secondary Indexes are eventually consistent) or with a distributed transaction (Spanner, CockroachDB, YugabyteDB, which keep it consistent at the cost of write latency).</li>
+  </ul>
+  <p>In application-level sharding you typically build a global index by hand: a separate lookup table such as <code>email → user_id</code>, itself sharded by email, maintained in the same request (with retry and reconciliation) or asynchronously via CDC. Uniqueness across shards (no two accounts with one email) is enforceable only through such a global structure.</p>
+
+  <h3>3.13 Request routing</h3>
+  <p>Something must translate a key into a node address, and keep that mapping current as partitions move. Three placements:</p>
+  <ol>
+    <li><strong>Any node forwards</strong>: the client contacts any node, which serves or forwards (Cassandra coordinators; nodes learn the ring via gossip).</li>
+    <li><strong>Routing tier</strong>: a partition-aware proxy (Vitess VTGate, Citus coordinator, MongoDB <code>mongos</code>, Figma's DBProxy) consults metadata in a consensus store (ZooKeeper, etcd, a config server).</li>
+    <li><strong>Partition-aware client</strong>: the client library holds the map and connects directly (Kafka producers, Redis Cluster clients reacting to <code>MOVED</code>/<code>ASK</code> redirects, DynamoDB's SDK via the request router, your own Spring routing <code>DataSource</code>).</li>
+  </ol>
+  <p>Whichever you choose, the map changes during rebalancing, so the protocol must handle stale routing: a node that no longer owns a key must reject or redirect, never silently serve.</p>
+
+  <h3>3.14 Rebalancing strategies</h3>
+  <p>Rebalancing moves load when nodes are added, removed or overloaded. Requirements: load is fair afterwards; the database keeps serving during the move; and no more data moves than necessary. Decide also whether it is <strong>automatic or operator-triggered</strong>. Fully automatic rebalancing combined with automatic failure detection is dangerous: an overloaded node that responds slowly is declared dead, its partitions are moved, the extra streaming load slows the remaining nodes, and the cluster cascades. Many teams let the system propose moves and require a human (or a rate-limited controller) to apply them. <span class="tag opinion">Opinion</span></p>
+</section>
+
+<section id="internals">
+  <h2>4. Internal Working</h2>
+
+  <h3>4.1 PostgreSQL streaming replication, step by step</h3>
+  <ol>
+    <li>A backend executing <code>COMMIT</code> writes a commit record into WAL buffers and flushes the WAL to its local disk (<code>pg_wal/</code>).</li>
+    <li>A <strong>walsender</strong> process per standby reads new WAL and streams it over a replication connection to the standby's <strong>walreceiver</strong>, which writes it to the standby's <code>pg_wal</code> and flushes it.</li>
+    <li>The standby's <strong>startup process</strong> replays WAL records into data pages, exactly as crash recovery would. Hot standby lets read-only queries run against the replayed state.</li>
+    <li>The walreceiver reports three positions back: <code>write_lsn</code>, <code>flush_lsn</code> and <code>replay_lsn</code>. The primary exposes them in <code>pg_stat_replication</code>, alongside <code>write_lag</code>, <code>flush_lag</code> and <code>replay_lag</code>.</li>
+    <li>With synchronous replication the committing backend waits until a quorum of standbys listed in <code>synchronous_standby_names</code> reports the position required by <code>synchronous_commit</code>; only then does the client get its acknowledgement.</li>
+    <li>A <strong>replication slot</strong> makes the primary retain WAL until the slot's consumer has confirmed it. Slots prevent a reconnecting replica from finding its WAL recycled, and they can fill the primary's disk if a consumer (a dead replica, a stalled Debezium connector) never advances. Cap them with <code>max_slot_wal_keep_size</code>.</li>
+  </ol>
+  <p>Recovery conflicts are the subtle part. Replaying a vacuum that removes row versions a standby query still needs would break that query; PostgreSQL either delays replay (up to <code>max_standby_streaming_delay</code>, increasing lag) or cancels the query. <code>hot_standby_feedback = on</code> tells the primary about the standby's oldest snapshot, which avoids cancellations but lets long replica queries cause bloat on the primary. This is the classic reason not to run long analytics on an OLTP replica.</p>
+
+  <h3>4.2 MySQL binlog replication, step by step</h3>
+  <ol>
+    <li>On commit, InnoDB prepares the transaction (redo log), the server writes the transaction's events to the <strong>binary log</strong>, then InnoDB commits (two-phase commit between binlog and storage engine, coordinated internally).</li>
+    <li>With lossless semi-sync (<code>AFTER_SYNC</code>), after the binlog is synced the source waits for an ACK from the required number of replicas before the engine commit becomes visible.</li>
+    <li>Each replica's <strong>I/O (receiver) thread</strong> pulls events into its <strong>relay log</strong> and sends the semi-sync ACK.</li>
+    <li>The <strong>SQL (applier) thread</strong>, or several parallel workers (<code>replica_parallel_workers</code>, with <code>replica_preserve_commit_order=ON</code> to keep commit order visible), applies events. Writeset-based dependency tracking lets non-conflicting transactions apply in parallel.</li>
+    <li>With GTIDs enabled, each transaction carries a global ID, so a replica knows exactly which transactions it has (<code>gtid_executed</code>), and failover can repoint replicas to a new source without file/offset arithmetic.</li>
+  </ol>
+  <p><code>Seconds_Behind_Source</code> is a famously misleading lag metric (it compares event timestamps and reads zero when the I/O thread is itself behind); production setups write a heartbeat row on the source every second (pt-heartbeat, or Vitess's built-in heartbeats) and measure age on each replica.</p>
+
+  <h3>4.3 A leaderless write and read (Cassandra)</h3>
+  <ol>
+    <li>The client driver (token-aware) hashes the partition key with Murmur3 to a 64-bit token and sends the request to a node that owns that token, which acts as coordinator.</li>
+    <li>The coordinator sends the mutation to all \(N\) replicas (the token's owner and the next \(N-1\) distinct nodes on the ring, rack- and DC-aware with <code>NetworkTopologyStrategy</code>).</li>
+    <li>Each replica appends to its commit log, applies to its memtable, and acknowledges. The coordinator replies to the client after \(W\) ACKs (for <code>LOCAL_QUORUM</code>, a majority within the local DC).</li>
+    <li>For an unreachable replica, the coordinator stores a <strong>hint</strong> and replays it when the node returns, within <code>max_hint_window</code> (three hours by default <span class="tag version">Version-sensitive · checked Nov 2026</span>); beyond that, only repair will fix it.</li>
+    <li>A read at <code>QUORUM</code> requests full data from one replica and digests (hashes) from others; on digest mismatch it fetches full data, returns the version with the highest write timestamp, and writes it back to stale replicas (blocking read repair).</li>
+  </ol>
+  <p>Deletes are writes of <strong>tombstones</strong>. A tombstone must reach every replica before it is garbage-collected (after <code>gc_grace_seconds</code>, ten days by default); if a replica missed the delete and the tombstone is purged elsewhere, a later repair resurrects the deleted data. This is why repair must run more often than <code>gc_grace_seconds</code>.</p>
+
+  <h3>4.4 Automated failover with Patroni</h3>
+  <ol>
+    <li>Each node runs a Patroni agent. The leader holds a key in the DCS (etcd/Consul/ZooKeeper/Kubernetes) with a TTL and renews it every <code>loop_wait</code> seconds.</li>
+    <li>If the leader cannot renew (crash, partition from the DCS), it demotes itself to read-only before the TTL expires: if it cannot prove leadership, it stops accepting writes. This self-fencing is the core split-brain defence.</li>
+    <li>When the key expires, replicas race to acquire it. Each first checks that it is healthy and that its WAL position is within <code>maximum_lag_on_failover</code> of the last known leader position; in synchronous mode only a synchronous standby may be promoted, which preserves RPO = 0.</li>
+    <li>The winner promotes (<code>pg_promote()</code>), increments the timeline, and the others follow it. The old leader, when it returns, rejoins as a replica, using <code>pg_rewind</code> to discard WAL it wrote that the new timeline does not contain.</li>
+    <li>Clients find the new leader through a load balancer health check (Patroni's REST API returns 200 on <code>/primary</code> only on the leader), DNS, or libpq/JDBC multi-host URLs with <code>targetServerType=primary</code>.</li>
+  </ol>
+
+  <h3>4.5 Consistent hashing with virtual nodes, mechanically</h3>
+  <p>Hash each node identifier with suffixes, <code>h("db-a#0")</code>, <code>h("db-a#1")</code>, …, to place \(V\) points per node on a ring of \(2^{64}\) positions, and keep the points in a sorted structure (<code>TreeMap&lt;Long, Node&gt;</code>). To route a key, compute \(h(k)\) and take the first point at or after it (<code>ceilingEntry</code>, wrapping to <code>firstEntry</code>). For replication, walk clockwise collecting the next \(N\) <em>distinct</em> physical nodes (skipping further vnodes of a node already chosen). When a node joins, its \(V\) points each take over the arc from their predecessor point, so it receives small slices from many existing nodes; when a node leaves, its arcs fall to their successors, again spread across many nodes. Heterogeneous hardware is handled by giving bigger nodes more vnodes.</p>
+
+  <h3>4.6 How a sharding proxy executes a query (Vitess)</h3>
+  <p>VTGate parses the SQL and consults the <strong>VSchema</strong>, which declares for each table its <em>primary vindex</em> (the function from a column to a keyspace ID, such as <code>hash</code> or <code>xxhash</code>) and any <em>lookup vindexes</em> (global secondary indexes backed by lookup tables). Shards own ranges of keyspace ID (for example <code>-80</code> and <code>80-</code> for two shards). A query with <code>WHERE customer_id = 7</code> routes to one shard; a query on a lookup-vindexed column first queries the lookup table, then the owning shard; a query with neither scatters to all shards and merges, with ordering, limits and simple aggregates applied in VTGate. Each shard is a normal MySQL replication group managed by VTTablet agents, with VTOrc handling failover.</p>
+
+  <h3>4.7 Online resharding, step by step</h3>
+  <p>Whether done by Vitess (<code>Reshard</code> workflow), Citus (shard moves and splits with logical replication), or by hand as Notion and Figma did, the safe pattern is the same:</p>
+  <ol>
+    <li><strong>Provision targets</strong> with the new layout (for example, split shard <code>-80</code> into <code>-40</code> and <code>40-80</code>).</li>
+    <li><strong>Copy</strong> a consistent snapshot of each source to its targets, filtering rows by the new key ranges, while recording the log position at which the snapshot was taken.</li>
+    <li><strong>Catch up</strong> by replaying the change stream (binlog/logical replication) from that position, filtered the same way, until lag is near zero.</li>
+    <li><strong>Verify</strong>: row counts and checksums per range (Vitess <code>VDiff</code>), or dual reads comparing results in shadow mode.</li>
+    <li><strong>Switch reads</strong> to the targets first (reversible, low risk).</li>
+    <li><strong>Switch writes</strong>: briefly stop writes on the source (milliseconds to seconds), wait for the targets to reach the final position, flip routing, and start reverse replication target to source so you can roll back.</li>
+    <li><strong>Clean up</strong> after a bake period: stop reverse replication and drop the source.</li>
+  </ol>
+  <p>The alternative, application <strong>dual writes</strong> (write to old and new locations from the service), is tempting and error-prone: the two writes are not atomic, retries reorder them, and you must still backfill historical data. CDC-based copying has one source of truth for ordering, the log. <span class="tag opinion">Opinion</span></p>
+</section>
+
+<section id="architecture">
+  <h2>5. Architecture Diagrams and Interactive Models</h2>
+
+  <h3>5.1 Commit path with semi-synchronous replication</h3>
+  <figure class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  participant C as Client
+  participant P as Primary
+  participant R1 as Replica 1
+  participant R2 as Replica 2
+  C->>P: COMMIT
+  P->>P: write and fsync binlog / WAL
+  par stream to replicas
+    P->>R1: transaction events
+    P->>R2: transaction events
+  end
+  R1-->>P: ACK (received and flushed)
+  Note over P: wait count reached, commit becomes visible
+  P-->>C: OK
+  R2-->>P: ACK (later, not waited for)
+  R1->>R1: apply asynchronously
+</pre>
+  <figcaption>Figure 5.1 — Semi-synchronous (or ANY 1 synchronous) commit: the client waits for the fastest replica, not all of them.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> the acknowledgement depends on the primary's own fsync plus one replica round trip, so commit latency is roughly local flush time plus the fastest replica's RTT. Durability: if the primary dies after replying, Replica 1 has the transaction, so promoting it loses nothing. Visibility: Replica 1 has <em>received</em> the change but may not have <em>applied</em> it, so a read-your-writes query sent to Replica 1 immediately can still miss it. Durability and read consistency are different guarantees.</p>
+
+  <h3>5.2 Failover without split brain</h3>
+  <figure class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  participant A as Node A (leader)
+  participant D as etcd (DCS)
+  participant B as Node B (replica)
+  A->>D: renew leader key (TTL 30s)
+  Note over A,D: network partition isolates A from etcd
+  A->>A: renewal fails, demote to read-only before TTL ends
+  D->>D: leader key expires
+  B->>D: acquire leader key (compare-and-set)
+  D-->>B: granted, epoch 8
+  B->>B: promote, new timeline
+  Note over A: partition heals
+  A->>D: read leader key
+  D-->>A: leader is B, epoch 8
+  A->>A: pg_rewind and follow B
+</pre>
+  <figcaption>Figure 5.2 — Lease-based leadership: the old leader fences itself before anyone else can be elected.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> safety rests on the ordering "A stops writing before its lease can expire and B can acquire it". That ordering depends on bounded clock drift between A and etcd and on A actually acting on its own timer even if it is paused; a process frozen by a long GC pause or VM migration can wake up after expiry still believing it leads. Hence the extra layers: a watchdog (Patroni can use the Linux watchdog to reset a node that fails to demote in time) and fencing tokens checked by storage.</p>
+
+  <h3>5.3 A sharded Spring Boot deployment</h3>
+  <figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  U[Clients] --> API["Order service (Spring Boot)"]
+  API --> RT["Shard router (key to logical shard to cluster)"]
+  RT --> M[("Shard map (etcd or config table, cached)")]
+  RT --> S1P[("Cluster 1 primary: logical shards 0-255")]
+  RT --> S2P[("Cluster 2 primary: logical shards 256-511")]
+  S1P --> S1R[("Cluster 1 replicas")]
+  S2P --> S2R[("Cluster 2 replicas")]
+  S1P -. CDC .-> K[Kafka]
+  S2P -. CDC .-> K
+  K --> GI["Global index and search (email to user, full-text)"]
+  K --> WH[("Warehouse for cross-shard analytics")]
+</pre>
+  <figcaption>Figure 5.3 — Logical shards on a few physical clusters, with CDC feeding the cross-shard views.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> requests carry a shard key (tenant ID, user ID); the router maps it to one of 512 logical shards and then, via a cached shard map, to the physical cluster holding that logical shard. Moving a logical shard means copying one schema or set of rows and updating one map entry. Queries that cannot carry the shard key (search, admin reports, uniqueness on email) are served by derived stores fed by CDC rather than by scatter/gather on the OLTP shards.</p>
+
+  <h3>5.4 Interactive: quorums, failures and stale reads</h3>
+  <figure class="diagram">
+    <div class="widget" data-widget="quorum"></div>
+    <figcaption>Figure 5.4 — N/W/R quorum simulator: write and read with replicas going up and down.</figcaption>
+  </figure>
+  <p>Start with N=3, W=2, R=2 and perform a write, then a read: the read and write sets must overlap, so the read returns the latest version. Now take one replica down: both operations still succeed, which is the availability argument for quorums. Take two down: writes and reads both fail, because neither can collect two responses. Next set W=1, R=1 (W + R = N, not greater): write while one replica is down, bring it back, and read repeatedly; some reads hit the replica that missed the write and return a stale value. Finally try W=3, R=1: reads are fast and fresh, but a single replica failure blocks all writes. The widget makes the trade-off concrete: W and R slide availability between reads and writes, and only W + R &gt; N buys overlap.</p>
+
+  <h3>5.5 Interactive: consistent hashing and virtual nodes</h3>
+  <figure class="diagram">
+    <div class="widget" data-widget="consistent-hashing"></div>
+    <figcaption>Figure 5.5 — Hash ring with configurable virtual nodes; observe key movement on node add/remove.</figcaption>
+  </figure>
+  <p>Set one virtual node per server and look at the arc sizes: with few points, arcs vary wildly, so some servers own several times the average share. Increase the vnode count and watch the load distribution flatten. Then add a server and count the keys that move: with consistent hashing it is roughly 1/(N+1) of the keys, taken from many servers when vnodes are high, or all from a single neighbour when vnodes are 1. Compare with mod-N hashing, where adding the fifth server moves around 80% of keys. Removing a server shows the reverse: with many vnodes its keys disperse across the survivors instead of doubling one neighbour's load.</p>
+</section>
+
+<section id="math">
+  <h2>6. The Math: Quorums, Movement, Balance and Lag</h2>
+
+  <h3>6.1 Quorum overlap and availability</h3>
+  <p>Intuition: if a write reaches W of N nodes and a read asks R of N, the two groups must share a node whenever they are too big to fit side by side. Formally, by pigeonhole, any write set and any read set intersect iff \(W + R &gt; N\). A second condition, \(W &gt; N/2\), ensures two concurrent writes overlap, so the conflict is detected at some node.</p>
+  <p>Availability: with independent node failure probability \(p\), a write succeeds if at least \(W\) of \(N\) are up:</p>
+  \[ P_{\text{write}} = \sum_{k=W}^{N} \binom{N}{k}(1-p)^k p^{N-k}. \]
+  <p>For \(N=3, p=0.01\): \(W=2\) gives \(0.99^3 + 3(0.99^2)(0.01) \approx 0.99970\); \(W=3\) gives \(0.99^3 \approx 0.9703\). Requiring all replicas multiplies unavailability by roughly a hundred in this example <span class="tag illus">Illustrative</span>. Failures are not independent in practice (racks, AZs, deploys), which is why replica placement across failure domains matters as much as the arithmetic.</p>
+  <p>Latency: a quorum operation waits for the \(W\)-th fastest of \(N\) responses, an order statistic. With \(N=3, W=2\), one slow replica does not affect latency at all; this "hedging for free" is a large part of why quorum systems have good tail latency.</p>
+
+  <h3>6.2 How much data moves</h3>
+  <ul>
+    <li><strong>mod N to mod (N+1)</strong>: a key stays iff \(h \bmod N = h \bmod (N+1)\). For uniformly distributed hashes the fraction that stays is about \(1/(N+1)\), so the fraction moved is about \(N/(N+1)\): 80% going from 4 to 5, 99% from 99 to 100.</li>
+    <li><strong>Consistent hashing / fixed partitions / jump hash</strong>: optimal movement, an expected \(1/(N+1)\) of keys going to the new node and nothing moving between old nodes.</li>
+  </ul>
+  <p>Back-of-envelope: 20 TB over 10 nodes, add one: mod-N moves about 18 TB, consistent hashing about 1.8 TB. At a throttled 100 MB/s of streaming per node that is the difference between hours and days of elevated I/O <span class="tag illus">Illustrative</span>.</p>
+
+  <h3>6.3 Load balance with virtual nodes</h3>
+  <p>With one point per node on a ring, arc lengths follow (approximately) an exponential distribution; the largest of \(N\) arcs is about \(\ln N\) times the mean, so with 100 nodes the busiest owns around 4.6 times its fair share. With \(V\) virtual nodes each node's share is a sum of \(V\) arcs, whose relative standard deviation shrinks like \(1/\sqrt{V}\). With \(V=100\), expect roughly ±10% spread; with \(V=256\) about ±6%. More vnodes cost memory for the ring, more ranges to repair and stream, and in Cassandra worse availability when several nodes fail together (more vnodes means more distinct replica sets, so any two-node failure is more likely to cover all replicas of some range at RF=3), which is why Cassandra 4.0 lowered the default <code>num_tokens</code> from 256 to 16 together with a smarter token allocation algorithm <span class="tag version">Version-sensitive · checked Nov 2026</span>.</p>
+
+  <h3>6.4 Hot partitions and the celebrity problem</h3>
+  <p>Uniform hashing balances keys, not load. If request frequencies follow a Zipf distribution with exponent near 1 over \(K\) keys, the top key receives about \(1/H_K\) of all traffic, where \(H_K \approx \ln K + 0.577\). For \(K = 10^6\), \(H_K \approx 14.4\), so the single hottest key takes roughly 7% of traffic, no matter how many partitions you have <span class="tag illus">Illustrative</span>. With 100 partitions, its partition carries about 8 times the average load. No hash function fixes this; only splitting the key itself (§12, §13) does.</p>
+
+  <h3>6.5 Replication lag as a queue</h3>
+  <p>A replica is a single-server queue: the leader produces log at rate \(\lambda\) (bytes/s or transactions/s) and the replica applies at rate \(\mu\). If \(\lambda &lt; \mu\), lag stays bounded and recovers after bursts; the time to drain a backlog \(B\) is \(B / (\mu - \lambda)\). If \(\lambda \ge \mu\) for a sustained period (a bulk backfill, an index build, a replica with smaller hardware), lag grows linearly without bound. Example: a 10-minute backfill writes at 1.5 times the replica's apply rate. Backlog after 10 minutes is 0.5 × 10 = 5 "minutes of apply work"; if normal load is 60% of apply capacity, draining takes 5 / 0.4 = 12.5 minutes, so lag peaks around 5 minutes and is back near zero about 22 minutes after the backfill started <span class="tag illus">Illustrative</span>. Throttle backfills on replica lag (as gh-ost and Vitess do), not on primary load.</p>
+
+  <h3>6.6 Capacity: when to shard</h3>
+  <p>A shard count estimate starts from the binding resource: \(S = \max(\text{writes}/w_{\max}, \text{data}/d_{\max}, \ldots) \times \text{headroom}\). If a primary sustains 15k write TPS comfortably and you project 60k at peak with 2x headroom, you need 8 shards for writes; if each shard should stay under 2 TB to keep restore under an hour and you have 10 TB growing 100% a year, you need about 10 now and 20 next year. Create logical shards for a decade (e.g. 512 or 1,024) and map them onto the physical count you need today <span class="tag illus">Illustrative</span>.</p>
+</section>
