@@ -92,8 +92,8 @@ window.BOOK_TOC = [
     chapters: [
       { id: "p7-01-neural-network-fundamentals", planned: true, title: "Neural Networks: Perceptrons, Backpropagation & Optimizers", mins: 100 },
       { id: "p7-02-cnn-rnn-lstm", planned: true, title: "CNNs, RNNs & LSTMs", mins: 80 },
-      { id: "p7-03-attention-transformers-embeddings", planned: true, title: "Attention, Transformers & Embeddings", mins: 100 },
-      { id: "p7-04-gpu-training-evaluation", planned: true, title: "GPU Computing, Model Training & Evaluation", mins: 70 }
+      { id: "p7-03-attention-transformers-embeddings", title: "Attention, Transformers & Embeddings", mins: 100 },
+      { id: "p7-04-gpu-training-evaluation", title: "GPU Computing, Model Training & Evaluation", mins: 70 }
     ]
   },
   {

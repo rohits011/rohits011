@@ -4,20 +4,1228 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>GPU Computing, Model Training &amp; Evaluation — AI-Era Software Engineering</title>
-<meta name="description" content="Planned chapter: not yet written.">
+<meta name="description" content="How GPUs execute deep learning, mixed precision, data pipelines, the production training loop, learning-rate schedules, checkpointing, evaluation, profiling, torch.compile, multi-GPU training and how to budget memory and cost with FLOPs = 6ND.">
 <link rel="stylesheet" href="../assets/css/book.css">
 <script src="../assets/js/theme-init.js"></script>
 </head>
-<body data-chapter="p7-04-gpu-training-evaluation" data-root=".." data-status="planned">
+<body data-chapter="p7-04-gpu-training-evaluation" data-root="..">
 <article class="chapter" id="content">
+
 <header class="chapter-head">
-  <p class="eyebrow">Part 7 — Deep Learning and Neural Networks</p>
+  <p class="eyebrow">Part 7 · Chapter 4</p>
   <h1>GPU Computing, Model Training &amp; Evaluation</h1>
-  <p class="lede">This chapter is planned but not yet written.</p>
+  <p class="lede">A model definition is maybe two hundred lines; turning it into a trained, evaluated, reproducible artifact on expensive hardware is the real engineering. This chapter explains how a GPU actually executes your tensors, why memory bandwidth matters more than FLOPs surprisingly often, how BF16 and FP8 halve and quarter the cost, and how to write a training loop that survives crashes, tells you the truth about its own speed, and produces numbers you can defend. It ends with the arithmetic every AI engineer should be able to do on a whiteboard: how much memory a training run needs, how many GPU-hours it takes, and what it costs.</p>
+  <ul class="chapter-meta">
+    <li><strong>Prerequisites:</strong> <a href="p7-01-neural-network-fundamentals.html">Neural Network Fundamentals</a> (backpropagation, SGD/Adam), <a href="p7-03-attention-transformers-embeddings.html">Attention, Transformers &amp; Embeddings</a> (the model we train here, and the parameter/FLOP counts of its §6), and <a href="p6-05-evaluation-tuning-interpretability.html">Evaluation &amp; Tuning</a> for classical metrics.</li>
+    <li><strong>You will be able to:</strong> explain SIMT execution, Tensor Cores and the GPU memory hierarchy; place a kernel on a roofline and say whether it is compute- or bandwidth-bound; choose between FP32, TF32, FP16, BF16 and FP8 and explain loss scaling; build a data pipeline that keeps a GPU fed; write a training loop with accumulation, clipping, warmup-cosine schedules, early stopping and atomic resumable checkpoints; evaluate models with confidence intervals; make runs reproducible; profile and compile with PyTorch; explain DDP, NCCL all-reduce and FSDP; and estimate memory, time and cost of a training run from first principles.</li>
+  </ul>
 </header>
-<section id="planned">
-  <div class="callout note"><p class="callout-title">Coming later</p><p>The chapter will follow the same 17-section structure as the rest of the book. Until then, use the <a href="references.html">Reference Library</a> for this topic, and see the <a href="roadmap.html">12-month roadmap</a> for where it fits in the study plan.</p></div>
+
+<section id="introduction">
+  <h2>1. Introduction: Training Is a Systems Problem</h2>
+  <p>Training a neural network is, at heart, an extremely regular batch job: read a chunk of data, run a few hundred matrix multiplications forward, run roughly twice as many backward, update the weights, repeat a few hundred thousand times. The maths was covered in earlier chapters. This chapter is about everything that decides whether that job takes 3 hours or 3 days, costs $300 or $30,000, and produces a model whose reported accuracy you can trust.</p>
+  <p>Three ideas carry most of the weight. First, <strong>GPUs are throughput machines whose speed is set by data movement</strong>: an H100 can do roughly 300 floating-point operations in the time it takes to fetch one byte from its main memory, so any operation that does fewer than about 300 FLOPs per byte leaves the arithmetic units idle. Second, <strong>precision is a budget</strong>: storing numbers in 16 or 8 bits instead of 32 halves or quarters memory and traffic and unlocks faster hardware paths, provided you understand range, rounding and where 32 bits are still required. Third, <strong>a training run is a long-running distributed system</strong>: it will crash, it will be preempted, its loss will spike, and its evaluation will be fooled by leakage and noise unless you engineer against all of these from the start.</p>
+  <p>Infrastructure at cluster scale (Kubernetes GPU scheduling, inference serving fleets, multi-node networking and cost management) is the subject of <a href="p10-03-ai-infrastructure-gpus.html">Chapter 10.3</a>. Here we stay at the level of one GPU up to one node of eight, which is where most engineers train and fine-tune.</p>
+
+  <div class="bridge">
+    <h4>Bridging from Java &amp; Spring Boot</h4>
+    <dl>
+      <dt>What you already know</dt><dd>Spring Batch's chunk-oriented processing (read, process, write, commit) with a <code>JobRepository</code> that records progress so a failed job restarts from the last committed chunk. JVM tuning: heap sizing, GC pauses, JIT warm-up, and profiling with JFR or async-profiler to find where time goes. Thread pools, where you size workers so that the CPU is never waiting on I/O. Capacity planning for a service: requests per second × cost per request.</dd>
+      <dt>Why that is not enough</dt><dd>A GPU is not a faster CPU: it runs thousands of threads in lock-step groups, has a tiny fast memory and a large slow one, and is asynchronous with respect to the Python program driving it, so naive timing lies. Memory is not garbage-collected heap you can grow; it is a fixed 80–180 GB that must hold weights, gradients, optimizer state and activations simultaneously, and running out is a hard crash. Numerical formats with 8 bits of mantissa change your results unless you know where precision matters.</dd>
+      <dt>The modern approach</dt><dd>PyTorch with BF16 autocast, fused optimizers and attention kernels, <code>torch.compile</code> for kernel fusion, a <code>DataLoader</code> with worker processes and pinned memory, atomic checkpoints of all state, warmup-plus-cosine learning-rate schedules, and data parallelism (DDP) or sharded data parallelism (FSDP) via NCCL when one GPU is not enough. Training budgets are estimated before launch with FLOPs ≈ 6 × parameters × tokens.</dd>
+      <dt>Where Python and Go fit</dt><dd>Python drives the GPU through PyTorch; the heavy lifting runs in CUDA kernels written in C++/CUDA or generated by Triton. Go and Java show up in the orchestration layer: job schedulers, data-preparation services, experiment trackers, checkpoint uploaders, and the Kubernetes operators that launch training pods. The capacity-planning arithmetic of this chapter belongs in any of them.</dd>
+      <dt>In production</dt><dd>You will be asked "how long will this fine-tune take and what will it cost?", "why is GPU utilisation 35%?", "why did loss go to NaN at step 41,000?", and "is the new model actually better?". Each has an answer you can compute or measure with the tools here.</dd>
+      <dt>Use it when / avoid it when</dt><dd>Use GPUs when the workload is dominated by large, dense linear algebra (deep networks, embeddings at scale). Avoid them for small models and tabular gradient boosting where CPU implementations are competitive, for workloads dominated by Python control flow, and when data movement to and from the GPU would exceed the compute saved. <span class="tag opinion">Opinion</span></dd>
+    </dl>
+  </div>
 </section>
+
+<section id="history">
+  <h2>2. History: From Graphics Cards to AI Factories</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Year</th><th>Development</th><th>Why it matters</th></tr></thead>
+    <tbody>
+      <tr><td>1999</td><td>NVIDIA GeForce 256 marketed as the first "GPU"</td><td>Fixed-function hardware for transforming and lighting triangles: massively parallel by design.</td></tr>
+      <tr><td>2001–2006</td><td>Programmable shaders; "GPGPU" researchers abuse graphics APIs for general computation</td><td>Proof that matrix work runs far faster on graphics hardware.</td></tr>
+      <tr><td>2006–2007</td><td>CUDA announced (2006) and released (2007) with the Tesla architecture</td><td>C-like programming of the GPU; the SIMT model.</td></tr>
+      <tr><td>2009</td><td>Raina, Madhavan &amp; Ng, "Large-scale Deep Unsupervised Learning using Graphics Processors"</td><td>Early demonstration of large speedups for neural networks on GPUs.</td></tr>
+      <tr><td>2012</td><td>AlexNet trained on two GTX 580 GPUs wins ImageNet by a wide margin</td><td>The moment deep learning and GPUs became inseparable.</td></tr>
+      <tr><td>2014</td><td>cuDNN library released</td><td>Vendor-optimised convolution and RNN kernels; frameworks stop hand-writing them.</td></tr>
+      <tr><td>2016–2017</td><td>PyTorch released (2016); Volta V100 introduces Tensor Cores (2017); Micikevicius et al., "Mixed Precision Training" (2017)</td><td>Eager-mode research framework; dedicated matrix-multiply units; FP16 training with loss scaling.</td></tr>
+      <tr><td>2019</td><td>Rajbhandari et al., ZeRO; Shoeybi et al., Megatron-LM</td><td>Sharding optimizer state, gradients and parameters across GPUs; tensor parallelism for large transformers.</td></tr>
+      <tr><td>2020</td><td>Ampere A100: TF32 and BF16 Tensor Cores, 40/80 GB HBM2/HBM2e; Kaplan et al. scaling laws</td><td>BF16 becomes the default training format; compute budgets become predictable.</td></tr>
+      <tr><td>2022</td><td>Hopper H100 with FP8 Transformer Engine; Hoffmann et al. "Chinchilla"; FlashAttention; FP8 formats paper</td><td>8-bit training; compute-optimal tokens-per-parameter; IO-aware kernels.</td></tr>
+      <tr><td>2023</td><td>PyTorch 2.0 with <code>torch.compile</code>; FSDP matures</td><td>Compiler-generated fused kernels without leaving Python.</td></tr>
+      <tr><td>2024</td><td>H200 (141 GB HBM3e) ships; Blackwell B200 announced with FP4 support; Llama 3 405B trained on 16,384 H100s</td><td>Memory capacity and bandwidth race; training jobs measured in tens of thousands of GPUs.</td></tr>
+    </tbody>
+  </table></div>
+  <p>The recurring theme is that hardware gains come in two forms: more arithmetic per second (Tensor Cores, lower precision) and more bytes per second (HBM generations). Arithmetic has grown faster than bandwidth, which is why an increasing share of performance engineering is about not moving data.</p>
+</section>
+
+<section id="fundamentals">
+  <h2>3. Fundamentals</h2>
+
+  <h3>3.1 Latency machines and throughput machines</h3>
+  <p>A server CPU has tens of powerful cores, each with deep out-of-order pipelines, branch predictors and large caches. It is optimised for <em>latency</em>: finish one thread's instruction stream as fast as possible. A GPU has around a hundred or more <em>streaming multiprocessors</em> (SMs), each running thousands of lightweight threads. Individual threads are slow and simple; the GPU wins by having so many that while some wait for memory, others compute. It is optimised for <em>throughput</em>.</p>
+  <p>Analogy: a CPU core is a senior engineer who solves any problem quickly; a GPU is a stadium of junior engineers who must all do the same step at the same time but together process a spreadsheet of a billion cells in seconds. Deep learning is the spreadsheet: a matrix multiplication of two 4,096 × 4,096 matrices is 137 billion floating-point operations, all independent multiply-adds.</p>
+
+  <h3>3.2 SIMT: threads, warps, blocks and SMs</h3>
+  <p>CUDA's execution model is <strong>SIMT</strong>, single instruction, multiple threads. You write a <em>kernel</em>, a function executed by every thread, each using its thread index to pick its data element. Threads are grouped into <strong>blocks</strong> (up to 1,024 threads) that run on one SM and can share fast on-chip memory and synchronise. Blocks form a <strong>grid</strong> covering the whole problem. In hardware, an SM executes threads in <strong>warps</strong> of 32: one instruction is issued for all 32 threads at once.</p>
+  <p>Concrete example: adding two vectors of 10 million floats. Launch 39,063 blocks of 256 threads; thread i computes c[i] = a[i] + b[i]. The 132 SMs of an H100 each hold many blocks at once and interleave their warps; when one warp stalls waiting for memory (hundreds of cycles), the scheduler issues instructions from another warp in the same cycle. That zero-cost switching is how GPUs hide memory latency: with enough warps in flight ("occupancy"), there is always someone ready to compute.</p>
+  <p>Two consequences matter even if you never write CUDA. <strong>Divergence</strong>: if threads of one warp take different branches of an <code>if</code>, the warp executes both paths with half the lanes masked each time, so data-dependent branching is expensive. <strong>Coalescing</strong>: when the 32 threads of a warp read 32 consecutive 4-byte words, the hardware serves it with one 128-byte transaction; scattered addresses need many transactions. Contiguous tensor layouts matter for this reason, and it is why <code>.contiguous()</code> calls exist.</p>
+  <div class="callout java"><p class="callout-title">Java analogy</p><p>A warp is like a <code>Vector API</code> (<code>jdk.incubator.vector</code>) operation stretched to 32 lanes and applied to every thread automatically. Occupancy is like sizing a thread pool for I/O-bound work: you oversubscribe so that while some workers block, others run. The difference is that the GPU's "context switch" costs zero cycles because every warp's registers stay resident.</p></div>
+
+  <h3>3.3 CUDA cores versus Tensor Cores</h3>
+  <p>"CUDA cores" are the scalar arithmetic lanes: each performs one fused multiply-add (FMA, a × b + c, counted as 2 FLOPs) per clock on FP32 or similar. <strong>Tensor Cores</strong>, introduced with Volta in 2017, are dedicated units that perform a small matrix multiply-accumulate (for example a 16 × 8 × 16 tile) per instruction, on low-precision inputs with higher-precision accumulation. The difference is large. For an H100 SXM, NVIDIA's datasheet gives about 67 TFLOP/s for FP32 on the regular cores and about 989 TFLOP/s for dense BF16 on Tensor Cores, nearly 15× more. FP8 Tensor Core throughput is roughly double BF16 again. <span class="tag version">Version-sensitive · checked Nov 2026</span></p>
+  <p>The practical upshot: if your matrix multiplies are not running on Tensor Cores (because inputs are FP32 without TF32 enabled, or shapes are awkward), you are using a small fraction of the chip. Tensor Cores are most efficient when matrix dimensions are multiples of 8 or 16 (or larger powers of two), which is why vocabulary sizes are often padded (GPT-2's 50,257 to 50,304 in nanoGPT, for a reported meaningful speedup).</p>
+
+  <h3>3.4 The memory hierarchy</h3>
+  <p>Data lives in a hierarchy whose levels differ by orders of magnitude in size and speed. Approximate figures for an H100 SXM <span class="tag version">Version-sensitive · checked Nov 2026</span>:</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Level</th><th>Size</th><th>Bandwidth (order of magnitude)</th><th>Scope</th><th>Analogy</th></tr></thead>
+    <tbody>
+      <tr><td>Registers</td><td>256 KB per SM (64K 32-bit registers)</td><td>Highest; operands every cycle</td><td>Per thread</td><td>CPU registers</td></tr>
+      <tr><td>Shared memory / L1 (SRAM)</td><td>Up to 228 KB per SM, ~30 MB total</td><td>Tens of TB/s aggregate</td><td>Per block; programmer-managed</td><td>A hand-managed cache, like a local <code>byte[]</code> buffer</td></tr>
+      <tr><td>L2 cache</td><td>50 MB</td><td>Several TB/s</td><td>Whole GPU</td><td>CPU last-level cache</td></tr>
+      <tr><td>HBM3 ("global memory")</td><td>80 GB</td><td>3.35 TB/s</td><td>Whole GPU</td><td>Main memory / heap</td></tr>
+      <tr><td>NVLink to peer GPUs</td><td>—</td><td>900 GB/s total (both directions)</td><td>GPUs in one node</td><td>Fast LAN inside a rack</td></tr>
+      <tr><td>PCIe Gen5 x16 to host</td><td>Host RAM (TBs)</td><td>~64 GB/s per direction</td><td>CPU ↔ GPU</td><td>Network to another service</td></tr>
+      <tr><td>InfiniBand / RoCE NIC</td><td>—</td><td>400 Gb/s = 50 GB/s per NIC</td><td>Between nodes</td><td>WAN</td></tr>
+    </tbody>
+  </table></div>
+  <p>Kernels that keep data in registers and shared memory and touch HBM once are fast; kernels that bounce intermediate results through HBM are slow. FlashAttention (<a href="p7-03-attention-transformers-embeddings.html">Chapter 7.3</a>) and <code>torch.compile</code>'s fusion are both applications of that single rule. The PCIe row explains another rule: keep data on the GPU; a host-to-device copy is 50× slower than reading HBM.</p>
+
+  <h3>3.5 Compute-bound versus bandwidth-bound, and the roofline</h3>
+  <p>Every kernel does some number of FLOPs and moves some number of bytes between HBM and the chip. Their ratio is its <strong>arithmetic intensity</strong> (FLOPs per byte). The GPU has a peak compute rate P (FLOP/s) and a peak bandwidth B (byte/s). A kernel with intensity I cannot run faster than either limit, so its attainable performance is \( \min(P,\ I \times B) \). The intensity where the two limits meet, \( P / B \), is the <strong>ridge point</strong>.</p>
+  <p>For an H100 SXM, P = 989 TFLOP/s (BF16 dense) and B = 3.35 TB/s, so the ridge is 989 / 3.35 ≈ <strong>295 FLOP/byte</strong>. Three real examples (computed by the script in §7):</p>
+  <ul>
+    <li><strong>Element-wise add</strong> of two BF16 tensors: 1 FLOP per element, 6 bytes moved (read 2 + 2, write 2). I = 1/6. Attainable: 0.167 × 3.35 TB/s ≈ <strong>0.56 TFLOP/s</strong>, about 0.06% of peak. Bandwidth-bound by a factor of 1,770.</li>
+    <li><strong>Batch-1 matrix-vector product</strong> (one token through a 4,096 × 4,096 layer, as in LLM decoding): 2 × 4,096² FLOPs, about 2 × 4,096² bytes of weights read. I ≈ 1. Attainable ≈ <strong>3.3 TFLOP/s</strong>. This is why single-stream LLM decoding is memory-bound: the time per token is roughly (bytes of weights) ÷ bandwidth, 16 GB ÷ 3.35 TB/s ≈ 4.8 ms for an 8B BF16 model, no matter how many FLOPs the GPU has.</li>
+    <li><strong>Large square matmul</strong> 4,096 × 4,096 × 4,096: 2 × 4,096³ = 137 GFLOPs over 3 × 4,096² × 2 bytes = 100 MB. I ≈ 1,365. Compute-bound: attainable is the full 989 TFLOP/s.</li>
+  </ul>
+  <p>Between the two extremes, batching raises intensity: a (B × 4,096) by (4,096 × 4,096) product has I ≈ B for small B. The script's output shows 8 rows give 26.7 TFLOP/s, 64 rows 208, and 512 rows reach the compute roof. This is the deepest reason why inference servers batch requests and why training uses large batches.</p>
+  \[ \text{Attainable FLOP/s} = \min\!\left(P_{\text{peak}},\ I \cdot B_{\text{mem}}\right), \qquad I = \frac{\text{FLOPs}}{\text{bytes moved}}, \qquad I_{\text{ridge}} = \frac{P_{\text{peak}}}{B_{\text{mem}}}. \]
+  <pre class="ascii">
+ TFLOP/s (log)
+  989 |                          ______________________ compute roof (BF16)
+      |                        /   . 4096^3 matmul (I=1365)
+      |                      /     . 512-row matmul (I=410)
+  208 |                 . /  64-row matmul (I=62)
+      |                 /
+   27 |          .    /   8-row matmul (I=8)
+  3.3 |   .    /  batch-1 GEMV (I=1)
+ 0.56 | . /  elementwise add (I=0.17)
+      +-------------------+-----------------------------&gt; FLOP/byte (log)
+                         295 = ridge point (H100 SXM)
+  </pre>
+  <p>Newer GPUs move the ridge: the H200 keeps H100 compute but raises bandwidth to 4.8 TB/s, so its ridge drops to about 206 and memory-bound work (decoding) gets ~43% faster; the B200 raises both, ridge about 281. <span class="tag version">Version-sensitive · checked Nov 2026</span></p>
+
+  <h3>3.6 Number formats: FP32, TF32, FP16, BF16, FP8</h3>
+  <p>A floating-point number has a sign, an <em>exponent</em> (sets the range, how large or small it can be) and a <em>mantissa</em> (sets precision, how many significant digits). Fewer bits mean smaller memory, less traffic and faster Tensor Core paths, at the cost of range or precision.</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Format</th><th>Bits (sign/exp/mantissa)</th><th>Largest value</th><th>Machine epsilon (gap above 1.0)</th><th>Used for</th></tr></thead>
+    <tbody>
+      <tr><td>FP32</td><td>1 / 8 / 23</td><td>≈ 3.4 × 10³⁸</td><td>2⁻²³ ≈ 1.2 × 10⁻⁷</td><td>Master weights, optimizer state, reductions</td></tr>
+      <tr><td>TF32 (Tensor Core mode)</td><td>1 / 8 / 10 (stored as 32 bits)</td><td>≈ 3.4 × 10³⁸</td><td>2⁻¹⁰ ≈ 9.8 × 10⁻⁴</td><td>Speeding up "FP32" matmuls on Ampere+</td></tr>
+      <tr><td>FP16</td><td>1 / 5 / 10</td><td>65,504</td><td>2⁻¹⁰ ≈ 9.8 × 10⁻⁴</td><td>Mixed-precision training before BF16; inference</td></tr>
+      <tr><td>BF16</td><td>1 / 8 / 7</td><td>≈ 3.4 × 10³⁸</td><td>2⁻⁷ ≈ 7.8 × 10⁻³</td><td>Default training format for transformers</td></tr>
+      <tr><td>FP8 E4M3</td><td>1 / 4 / 3</td><td>448</td><td>2⁻³ = 0.125</td><td>Forward activations and weights in FP8 training; inference</td></tr>
+      <tr><td>FP8 E5M2</td><td>1 / 5 / 2</td><td>57,344</td><td>2⁻² = 0.25</td><td>Gradients in FP8 training (needs range more than precision)</td></tr>
+    </tbody>
+  </table></div>
+  <p>Concrete consequences. In BF16, 1 + 0.003 rounds back to exactly 1.0, because the next representable number above 1 is 1.0078. That is why you never accumulate a long sum (or apply tiny weight updates) in BF16: a weight of 1.0 receiving an update of 10⁻⁴ would never change. In FP16, the value 70,000 overflows to infinity, and a gradient of 10⁻⁸ underflows to zero (the smallest FP16 subnormal is about 6 × 10⁻⁸). BF16 has FP32's exponent, so it has the same range: overflow and underflow essentially disappear, at the cost of 3 fewer mantissa bits than FP16. Neural networks tolerate low precision in individual operations well, but they do not tolerate overflow, which is why BF16 won.</p>
+  \[ x = (-1)^{s} \times (1.m_1 m_2 \ldots m_p)_2 \times 2^{\,e - \text{bias}}, \qquad \epsilon_{\text{machine}} = 2^{-p}. \]
+
+  <h3>3.7 Mixed-precision training and loss scaling</h3>
+  <p><strong>Mixed precision</strong> means each operation uses the cheapest format that is safe for it. The standard recipe (Micikevicius et al., 2017, adapted to BF16):</p>
+  <ol>
+    <li>Keep a <strong>master copy of weights in FP32</strong>, and keep optimizer state (Adam's m and v) in FP32.</li>
+    <li>Run matrix multiplications and convolutions in BF16 (or FP16) on Tensor Cores, <strong>accumulating in FP32</strong> inside the Tensor Core.</li>
+    <li>Run precision-sensitive operations in FP32: softmax, layer norm statistics, losses, large reductions. PyTorch's <code>autocast</code> maintains lists of which ops run in which dtype.</li>
+    <li>Apply the update to the FP32 master weights, so tiny updates are not rounded away.</li>
+  </ol>
+  <p><strong>Loss scaling</strong> is needed only for FP16. Gradients of deep networks are often tiny, many below FP16's smallest representable value, so they flush to zero and learning silently stops. The fix: multiply the loss by a large factor S (say 65,536) before backpropagation. By the chain rule every gradient is multiplied by S, lifting it into range: a gradient of 10⁻⁸ becomes 6.6 × 10⁻⁴, comfortably representable. Before the optimizer step, divide gradients by S. <em>Dynamic</em> loss scaling (PyTorch's <code>GradScaler</code>) starts with a large S, halves it and skips the step whenever an infinity or NaN appears, and doubles it after a run of successful steps (2,000 by default). BF16's FP32-sized exponent makes loss scaling unnecessary, one more reason it became the default.</p>
+  \[ \tilde{L} = S \cdot L \;\Rightarrow\; \nabla_\theta \tilde{L} = S \cdot \nabla_\theta L, \qquad \theta \leftarrow \theta - \eta \cdot \operatorname{opt}\!\left(\frac{\nabla_\theta \tilde{L}}{S}\right). \]
+  <p><strong>FP8 training</strong> (Hopper and later) goes further: matmul inputs in FP8 with per-tensor or finer-grained <em>scaling factors</em> chosen from recent maximum absolute values ("delayed scaling"), E4M3 for forward tensors and E5M2 for gradients, accumulation in higher precision. Libraries such as NVIDIA Transformer Engine and torchao manage the scales. FP8 roughly doubles matmul throughput over BF16, but it requires care and testing at your scale; large published runs (for example DeepSeek-V3) report using it successfully with fine-grained scaling. <span class="tag version">Version-sensitive · checked Nov 2026</span></p>
+
+  <h3>3.8 Data-loading pipelines</h3>
+  <p>An H100 doing a forward and backward pass of a small model can consume a batch in tens of milliseconds. If producing that batch (read from disk, decode, tokenise or augment, collate, copy to GPU) takes longer, the GPU idles. The pipeline must be <em>parallel</em> and <em>ahead</em> of the GPU.</p>
+  <p>PyTorch's <code>DataLoader</code> provides the pieces:</p>
+  <ul>
+    <li><strong><code>num_workers</code></strong>: separate processes (not threads, because of the GIL) that call <code>Dataset.__getitem__</code> and collate batches in parallel.</li>
+    <li><strong><code>prefetch_factor</code></strong>: batches each worker prepares in advance (default 2). A bounded queue, exactly like a <code>BlockingQueue</code> between producers and a consumer.</li>
+    <li><strong><code>pin_memory=True</code></strong>: place batches in page-locked host memory, which the GPU's DMA engine can read directly; combined with <code>.to(device, non_blocking=True)</code>, the copy overlaps with computation.</li>
+    <li><strong><code>persistent_workers=True</code></strong>: keep workers alive between epochs instead of re-forking them.</li>
+  </ul>
+  <p>Sizing example <span class="tag illus">Illustrative</span>: an image model trains at 8 steps/s with batch 32, so it needs 256 images/s. JPEG decode plus augmentation costs about 4 ms of CPU per image, so the pipeline needs 256 × 0.004 = 1.02 CPU-seconds per second: at least 2 workers, and 4 for headroom. For LLM pre-training the usual design is the opposite: tokenise once offline into a flat binary file of token IDs (uint16 or uint32), then the dataset is a memory-mapped array from which windows are sliced at almost zero cost. At scale, data is sharded across many files and streamed (WebDataset, MosaicML Streaming, Hugging Face <code>datasets</code> streaming) so that each GPU reads a disjoint subset.</p>
+
+  <h3>3.9 Anatomy of the training loop</h3>
+  <p>Every iteration performs the same five steps:</p>
+  <ol>
+    <li><strong>Fetch</strong> a batch and move it to the GPU.</li>
+    <li><strong>Forward</strong>: compute predictions and the loss, storing activations needed for the backward pass.</li>
+    <li><strong>Backward</strong>: <code>loss.backward()</code> fills <code>.grad</code> for every parameter (about twice the forward's FLOPs).</li>
+    <li><strong>Step</strong>: the optimizer updates parameters from gradients (and its own state).</li>
+    <li><strong>Zero</strong> the gradients (<code>zero_grad(set_to_none=True)</code>), because PyTorch accumulates into <code>.grad</code> by default.</li>
+  </ol>
+  <p>Two standard additions. <strong>Gradient accumulation</strong> simulates a large batch when memory allows only a small one: run k micro-batches, dividing each loss by k, and call the optimizer once. With micro-batch 8 and k = 16 you get the gradient of a 128-example batch using memory for 8. <strong>Gradient clipping</strong> rescales the whole gradient vector when its L2 norm exceeds a threshold (1.0 is the common transformer default): if the norm is 4.0, every gradient is multiplied by 0.25. This caps the damage from an occasional outlier batch and is a primary defence against loss spikes.</p>
+  \[ g \leftarrow g \cdot \min\!\left(1,\ \frac{c}{\|g\|_2}\right). \]
+
+  <h3>3.10 Learning-rate schedules: warmup and cosine decay</h3>
+  <p>The learning rate is the single most important hyperparameter, and it should not be constant. <strong>Warmup</strong>: at the start, weights are random and Adam's second-moment estimates are based on very few gradients, so the effective step size is unreliable; large steps can push the network into a bad region it never recovers from. Ramping the learning rate linearly from near zero over the first few hundred to few thousand steps avoids this. <strong>Decay</strong>: late in training, a smaller learning rate lets the model settle into a minimum instead of bouncing around it. <strong>Cosine decay</strong> lowers the rate along half a cosine curve from the peak to a floor (often 10% of peak).</p>
+  <p>Numbers from the §7 script, with peak 3 × 10⁻⁴, floor 3 × 10⁻⁵, 2,000 warmup steps, 100,000 total: step 0 → 1.5 × 10⁻⁷; step 999 → 1.5 × 10⁻⁴ (halfway up); step 1,999 → 3 × 10⁻⁴ (peak); step 51,000 (halfway through decay) → 1.65 × 10⁻⁴, exactly the midpoint of peak and floor; final step → 3 × 10⁻⁵.</p>
+  \[ \eta(t) = \begin{cases} \eta_{\max} \cdot \dfrac{t+1}{W} &amp; t &lt; W \\[2mm] \eta_{\min} + \tfrac{1}{2}(\eta_{\max} - \eta_{\min})\left(1 + \cos\!\left(\pi \dfrac{t - W}{T - W}\right)\right) &amp; t \ge W \end{cases} \]
+  <p>A popular alternative for long runs is <strong>warmup-stable-decay</strong> (WSD, sometimes called trapezoidal): constant at peak for most of training, then a short, sharp decay. Its advantage is operational: you do not need to know the total step count in advance, and you can branch a decayed checkpoint off the stable phase at any time. For fine-tuning, a short warmup and linear or cosine decay over one to three epochs is typical. <span class="tag opinion">Opinion</span></p>
+
+  <h3>3.11 Checkpointing</h3>
+  <p>A checkpoint is everything required to continue training <em>as if it had never stopped</em>:</p>
+  <ul>
+    <li>model weights (from the un-wrapped model: <code>torch.compile</code> and DDP wrap modules and prefix state-dict keys),</li>
+    <li>optimizer state (Adam's m and v are twice the size of the model in FP32: dropping them and "resuming" is a silent restart from bad moments),</li>
+    <li>LR-scheduler position and the step counter,</li>
+    <li>the gradient scaler state (FP16),</li>
+    <li>RNG states (Python, NumPy, torch CPU and CUDA) and the data-loader position, so that the same data is not seen twice or skipped.</li>
+  </ul>
+  <p>Write it <strong>atomically</strong>: save to a temporary file and <code>os.replace</code> it over the old one, so a crash mid-write never corrupts your only checkpoint (Spring Batch's commit, for files). Keep the last N plus the best by validation. At scale, sharded checkpoint formats (<code>torch.distributed.checkpoint</code>) let each rank write its shard in parallel, and asynchronous checkpointing copies state to host memory and uploads in the background so training continues. Do not confuse this with <strong>activation checkpointing</strong> (also called gradient checkpointing), a memory technique covered in §6.</p>
+
+  <h3>3.12 Early stopping</h3>
+  <p>Training loss keeps falling as the model memorises; validation loss falls, flattens, then rises as it overfits. <strong>Early stopping</strong> evaluates periodically and stops after the validation metric has not improved by at least a small δ for <em>patience</em> evaluations, keeping the best checkpoint. Example: patience 4, evaluations every 250 steps; validation losses 2.10, 1.85, 1.71, 1.66, 1.67, 1.66, 1.68, 1.69 → best is 1.66 at evaluation 4; the next four fail to beat it by δ = 0.001, so training stops after evaluation 8 and the evaluation-4 checkpoint is kept. Early stopping is regularisation: it limits effective model capacity by limiting optimisation time. For large-language-model pre-training on fresh data (each token seen about once) overfitting is rare and runs use a fixed token budget instead; for fine-tuning on small datasets, early stopping is essential.</p>
+
+  <h3>3.13 Evaluation methodology</h3>
+  <p>The evaluation principles of <a href="p6-05-evaluation-tuning-interpretability.html">Chapter 6.5</a> all apply; deep learning adds a few twists.</p>
+  <ul>
+    <li><strong>Three splits</strong>: train (fit weights), validation (choose hyperparameters, early stopping, checkpoints), test (report once). Every decision made by looking at a split turns it into training data for that decision.</li>
+    <li><strong>Leakage</strong>: near-duplicates across splits (the same web page crawled twice, the same patient's scans, the same user's sessions) inflate scores. Split by group (user, document, time), and deduplicate before splitting.</li>
+    <li><strong>Contamination</strong> for LLMs: public benchmarks leak into web-scale training data, so the model may have seen the test questions. Use held-out, private or freshly created evaluation sets, and check n-gram overlap.</li>
+    <li><strong>Perplexity</strong>: for language models the validation cross-entropy L (in nats per token) is reported as perplexity \( e^{L} \): a loss of 2.0 is perplexity 7.39, "as uncertain as choosing uniformly among about 7.4 tokens". Perplexities are only comparable with the same tokenizer.</li>
+    <li><strong>Uncertainty</strong>: a test accuracy is an estimate. With n = 2,000 examples and accuracy 0.80, the 95% interval half-width is about \( 1.96\sqrt{0.8 \times 0.2 / 2000} \approx 0.0175 \): ±1.75 points. Comparing two models on the same test set, use a <em>paired</em> test (paired bootstrap or McNemar), which is more sensitive because it cancels per-example difficulty. Our §7 bootstrap shows a 0.3-point "improvement" whose 95% interval [−0.50, +1.10] includes zero: not a real difference.</li>
+    <li><strong>Variance across seeds</strong>: fine-tuning results can vary by more than a point between random seeds. Report mean and spread over at least 3 seeds when deciding between close configurations.</li>
+  </ul>
+
+  <h3>3.14 Reproducibility</h3>
+  <p>Bit-exact reproducibility on GPUs is harder than in Java, because many CUDA kernels use atomic additions whose order varies between runs, and floating-point addition is not associative ((a + b) + c ≠ a + (b + c) in finite precision). Levels of reproducibility, from cheap to expensive:</p>
+  <ol>
+    <li><strong>Experiment reproducibility</strong> (always): version the code (git SHA), data (snapshot hash), configuration, library versions (lock file, container image digest), hardware type, and seeds. Log them with every run.</li>
+    <li><strong>Statistical reproducibility</strong>: rerunning gives the same result within seed variance. This is what matters for decisions.</li>
+    <li><strong>Bitwise determinism</strong> (for debugging): seed everything; <code>torch.use_deterministic_algorithms(True)</code>; set the environment variable <code>CUBLAS_WORKSPACE_CONFIG=:4096:8</code>; <code>torch.backends.cudnn.benchmark = False</code>; seed DataLoader workers via a <code>generator</code> and <code>worker_init_fn</code>; and keep the same GPU type, driver, library versions and number of GPUs. Expect a slowdown, and errors from ops that have no deterministic implementation.</li>
+  </ol>
+</section>
+
+<section id="internals">
+  <h2>4. Internal Working: What PyTorch and the GPU Actually Do</h2>
+
+  <h3>4.1 Asynchronous execution, streams and why timing lies</h3>
+  <p>When Python executes <code>y = x @ w</code> on a CUDA tensor, PyTorch does not wait for the multiplication. It picks a kernel, enqueues a launch on a <strong>CUDA stream</strong> (an ordered work queue on the GPU) and returns immediately with a tensor whose memory will be filled later. The Python thread races ahead, enqueuing more kernels, while the GPU drains the queue. This is like submitting tasks to an <code>ExecutorService</code> and holding <code>Future</code>s you never call <code>get()</code> on.</p>
+  <p>Three consequences. (1) <code>time.time()</code> around a GPU operation measures only the launch, typically microseconds. To time GPU work, call <code>torch.cuda.synchronize()</code> before reading the clock, or use CUDA events. (2) Anything that needs a value on the host forces a sync: <code>loss.item()</code>, <code>print(tensor)</code>, <code>tensor.cpu()</code>, Python <code>if</code> on a tensor value, <code>.nonzero()</code>. One <code>.item()</code> per step is harmless; one per layer serialises the pipeline. (3) Each launch costs a few microseconds of CPU time. A model with thousands of tiny kernels can be <strong>launch-bound</strong>: the GPU finishes each kernel before the CPU can enqueue the next. CUDA graphs (used by <code>torch.compile(mode="reduce-overhead")</code>) record a whole sequence of launches once and replay it with one call.</p>
+
+  <h3>4.2 The caching allocator</h3>
+  <p><code>cudaMalloc</code> and <code>cudaFree</code> are slow and synchronising, so PyTorch keeps freed blocks in a cache and reuses them. Consequences: <code>nvidia-smi</code> shows memory reserved by the cache, not memory in use, so it always looks nearly full; use <code>torch.cuda.memory_allocated()</code> versus <code>memory_reserved()</code> and <code>torch.cuda.max_memory_allocated()</code> for the peak. Fragmentation can cause out-of-memory errors while free memory exists in pieces too small to use; the error message prints reserved-but-unallocated memory, and setting <code>PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True</code> often helps. <span class="tag version">Version-sensitive · checked Nov 2026</span> <code>torch.cuda.memory._record_memory_history()</code> and the memory visualiser show exactly which tensors make up the peak.</p>
+
+  <h3>4.3 One training step, kernel by kernel</h3>
+  <ol>
+    <li><strong>Host-to-device copy</strong> of the batch from pinned memory, on a copy engine, overlapping with the tail of the previous step.</li>
+    <li><strong>Forward</strong>: for each layer, a handful of kernels: a GEMM (cuBLAS, on Tensor Cores), a bias add, an activation, a normalisation, attention (a fused FlashAttention kernel). Autograd records each op and saves the tensors its backward needs.</li>
+    <li><strong>Loss</strong>: a fused cross-entropy kernel computing log-softmax and negative log-likelihood together in FP32.</li>
+    <li><strong>Backward</strong>: autograd walks the recorded graph in reverse; each forward GEMM yields two backward GEMMs (gradient with respect to the input and with respect to the weight), which is where "backward ≈ 2× forward" comes from.</li>
+    <li><strong>Gradient synchronisation</strong> (multi-GPU): DDP's hooks launch NCCL all-reduces on a separate stream as soon as each bucket of gradients is ready.</li>
+    <li><strong>Clip</strong>: a fused multi-tensor kernel computes the global gradient norm.</li>
+    <li><strong>Optimizer</strong>: <code>fused=True</code> AdamW updates all parameters in a few kernels instead of several per parameter tensor.</li>
+  </ol>
+
+  <h3>4.4 Inside <code>torch.autocast</code></h3>
+  <p>Autocast is a dispatcher-level context: when an op runs inside it, PyTorch consults per-op lists. Ops on the "lower precision" list (matmul, linear, convolution, baddbmm) cast their inputs to BF16/FP16. Ops on the "FP32" list (softmax, log_softmax, layer_norm, cross_entropy, exp, sum and many reductions) cast inputs up to FP32. Others run in whatever type their inputs have. The parameters themselves stay FP32; the casts are cached within the context for reuse during the forward pass. Because the backward pass uses the same dtypes as the forward, you only wrap the forward and loss computation in autocast, never <code>backward()</code> or the optimizer step.</p>
+
+  <h3>4.5 <code>torch.compile</code>: graph capture and kernel fusion</h3>
+  <p>Eager PyTorch launches one or more kernels per op and writes every intermediate to HBM. A sequence such as <code>x * torch.sigmoid(x)</code> followed by a multiply and an add is four bandwidth-bound kernels that each read and write the whole tensor. <code>torch.compile</code> captures the computation and generates fused kernels that read once and write once.</p>
+  <ul>
+    <li><strong>TorchDynamo</strong> hooks Python frame evaluation, traces tensor operations into an FX graph, and installs <em>guards</em> (checks on shapes, dtypes and Python values) so that the compiled code is reused only when they hold.</li>
+    <li>Code it cannot trace (data-dependent Python control flow, unsupported library calls, prints of tensor values) causes a <strong>graph break</strong>: the graph is split and that code runs in eager mode. Find them with <code>TORCH_LOGS="graph_breaks"</code> or <code>torch._dynamo.explain</code>.</li>
+    <li><strong>AOTAutograd</strong> traces the backward pass ahead of time, so it can be optimised too.</li>
+    <li><strong>TorchInductor</strong> lowers the graph, fuses element-wise and reduction ops, and generates <strong>Triton</strong> kernels for GPUs (C++/OpenMP for CPUs), while calling cuBLAS or Triton templates for matmuls.</li>
+    <li>Modes: default; <code>"reduce-overhead"</code> adds CUDA graphs (good for small batches and inference); <code>"max-autotune"</code> benchmarks kernel variants at compile time (slow compile, fastest steady state).</li>
+  </ul>
+  <p>Costs: the first call compiles (seconds to minutes), and changing shapes can trigger recompilation (mark dynamic dimensions or pad to a few bucket sizes). Speedups for transformer training are commonly in the 1.3–2× range but depend heavily on the model; measure rather than assume. <span class="tag illus">Illustrative</span></p>
+
+  <h3>4.6 The PyTorch profiler</h3>
+  <p><code>torch.profiler</code> records CPU-side operator calls and, via NVIDIA's CUPTI, the GPU kernels they launched, with timings, shapes and memory. Exported traces open in Perfetto or TensorBoard as a timeline: one row for the Python thread, one per CUDA stream. Reading it is like reading a JFR flame graph plus a thread timeline. Look for: gaps on the GPU stream (the GPU is idle: data loading, host syncs or launch overhead); many tiny kernels (fusion candidates for <code>torch.compile</code>); <code>aten::copy_</code> or <code>cudaMemcpy</code> in the step (accidental host-device transfers); <code>cudaStreamSynchronize</code> inside the loop (a hidden <code>.item()</code>); and which kernels dominate the "CUDA total" column of <code>prof.key_averages().table(sort_by="cuda_time_total")</code>. Use the <code>schedule(wait, warmup, active)</code> argument so the first, unrepresentative steps (compilation, allocator warm-up) are excluded.</p>
+
+  <h3>4.7 Distributed data parallel (DDP) and NCCL all-reduce</h3>
+  <p>With data parallelism, each of N GPUs holds a full copy of the model, processes a different slice of the global batch, and computes its own gradients. Before the optimizer step, gradients are averaged across GPUs so that every replica applies the identical update and the copies stay in sync. The averaging is an <strong>all-reduce</strong>, implemented by NCCL (NVIDIA Collective Communications Library), which picks ring or tree algorithms over NVLink, PCIe or InfiniBand.</p>
+  <p>The <strong>ring all-reduce</strong> is worth understanding because its cost is nearly independent of N. Arrange GPUs in a ring and split each gradient buffer into N chunks. In the <em>reduce-scatter</em> phase (N − 1 steps), each GPU sends one chunk to its neighbour and adds the chunk it receives; afterwards each GPU holds the full sum of one chunk. In the <em>all-gather</em> phase (N − 1 more steps), the completed chunks circulate until everyone has all of them. Each GPU sends 2(N − 1)/N of the buffer in total, which approaches 2× the buffer size however many GPUs there are.</p>
+  <p>DDP's engineering trick is <strong>overlap</strong>. Gradients become available layer by layer, from the last layer backward. DDP groups parameters into buckets (25 MB by default) and launches the all-reduce for a bucket as soon as all its gradients are ready, while backward continues on earlier layers. If communication is fast enough, it hides almost entirely behind computation.</p>
+
+  <h3>4.8 Sharding: ZeRO and FSDP</h3>
+  <p>DDP replicates everything: with mixed-precision AdamW that is 16 bytes per parameter on every GPU, so a 7B model needs 112 GB per GPU before activations. It does not fit on an 80 GB card, no matter how many cards you have. <strong>ZeRO</strong> (Rajbhandari et al., 2019) observed that this redundancy is unnecessary and removes it in stages:</p>
+  <ul>
+    <li><strong>Stage 1</strong>: shard optimizer states (12 of the 16 bytes) across N GPUs.</li>
+    <li><strong>Stage 2</strong>: also shard gradients (reduce-scatter instead of all-reduce, so each GPU keeps only its shard).</li>
+    <li><strong>Stage 3</strong>: also shard parameters. Before each layer's forward (and backward), all-gather its parameters, compute, then free them.</li>
+  </ul>
+  <p>PyTorch's <strong>FSDP</strong> (Fully Sharded Data Parallel) implements stage-3-style sharding; its current API, FSDP2 (<code>fully_shard</code>), shards each parameter along dimension 0 using DTensor. With 8 GPUs, the 112 GB of state becomes 14 GB per GPU. The price is communication: each step all-gathers parameters twice (forward and backward) and reduce-scatters gradients, about 1.5× DDP's traffic, again overlapped with compute by prefetching the next layer's parameters. Beyond FSDP lie tensor parallelism (split individual matmuls across GPUs, needs NVLink-class bandwidth), pipeline parallelism (split layers across GPUs) and context parallelism (split long sequences): see <a href="p10-03-ai-infrastructure-gpus.html">Chapter 10.3</a>.</p>
+</section>
+
+<section id="architecture">
+  <h2>5. Architecture: Diagrams and an Interactive Optimiser</h2>
+
+  <figure class="diagram">
+<pre class="mermaid">
+flowchart TB
+  subgraph HOST["Host server"]
+    CPU["CPUs and DataLoader worker processes"] --&gt; PIN["pinned host memory"]
+  end
+  PIN -- "PCIe, about 64 GB/s per direction" --&gt; HBM
+  subgraph GPU["One GPU"]
+    HBM["HBM 80 to 180 GB, 3.35 to 8 TB/s"] --&gt; L2["L2 cache, tens of MB"]
+    L2 --&gt; SM1["SM: warp schedulers, CUDA cores, Tensor Cores, registers, shared memory"]
+    L2 --&gt; SM2["SM ..."]
+    L2 --&gt; SMN["SM 132 on H100"]
+  end
+  HBM -- "NVLink, 900 GB/s total" --&gt; PEER["7 peer GPUs in the node"]
+  PEER -- "InfiniBand, 50 GB/s per NIC" --&gt; OTHER["other nodes"]
+</pre>
+  <figcaption>Figure 7.4.1 — The data path from storage to Tensor Cores, with approximate H100-generation bandwidths.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> bandwidth falls by roughly an order of magnitude at each step outward from the SMs: on-chip SRAM, then HBM, then NVLink, then PCIe and the network. Performance engineering is the art of keeping work on the inside of this picture. Data loading crosses PCIe once per batch (cheap if overlapped), gradient synchronisation crosses NVLink every step (cheap inside a node), and cross-node traffic is the most expensive link, which is why sharding strategies are chosen to keep the chattiest communication inside a node.</p>
+
+  <figure class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  participant W as LoaderWorkers
+  participant P as Python
+  participant S as ComputeStream
+  participant N as NcclStream
+  W-&gt;&gt;P: batch k+1 ready in pinned memory
+  P-&gt;&gt;S: enqueue copy, forward and loss kernels for batch k
+  P-&gt;&gt;S: enqueue backward kernels
+  S-&gt;&gt;N: bucket 1 gradients ready
+  N-&gt;&gt;N: all-reduce bucket 1 while backward continues
+  S-&gt;&gt;N: bucket 2 gradients ready
+  N-&gt;&gt;N: all-reduce bucket 2
+  N--&gt;&gt;S: all buckets reduced
+  P-&gt;&gt;S: enqueue clip and fused AdamW step
+  P-&gt;&gt;P: every 50 steps synchronize and log loss
+</pre>
+  <figcaption>Figure 7.4.2 — One data-parallel training step: prefetching, asynchronous launches and gradient all-reduce overlapped with backward.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> four activities proceed concurrently. Worker processes prepare the next batch while the current one computes. The Python thread only enqueues work and rarely waits. The compute stream runs kernels back to back. The communication stream reduces gradient buckets as soon as they exist, so by the time backward finishes, most communication is done. The only deliberate synchronisation is the periodic logging step. A profiler trace of a healthy run looks like this: a dense compute stream with communication tucked underneath.</p>
+
+  <figure class="diagram">
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --&gt; Warmup
+  Warmup --&gt; Training: lr reaches peak
+  Training --&gt; Evaluating: every eval interval
+  Evaluating --&gt; Checkpointing: always save last, save best if improved
+  Checkpointing --&gt; Training: patience not exhausted
+  Checkpointing --&gt; Stopped: patience exhausted or step budget reached
+  Training --&gt; Crashed: node failure, OOM, NaN
+  Crashed --&gt; Resuming: scheduler restarts job
+  Resuming --&gt; Training: load last checkpoint with optimizer and RNG state
+  Stopped --&gt; [*]
+</pre>
+  <figcaption>Figure 7.4.3 — Lifecycle of a resilient training job.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> a training job is a state machine with a failure path built in. Crashes are expected events, not exceptions, and the resume path must restore the full state (weights, optimizer, schedule position, RNG, data position) so the run continues on the same trajectory. This is the same design as a restartable Spring Batch job backed by a <code>JobRepository</code>.</p>
+
+  <figure class="diagram">
+    <div class="widget" data-widget="gradient-descent"></div>
+    <figcaption>Figure 7.4.4 — Gradient descent with adjustable learning rate and momentum.</figcaption>
+  </figure>
+  <p><strong>What to try:</strong> set a large learning rate and watch the iterate overshoot and oscillate or diverge: this is what happens at the start of a transformer run without warmup, when curvature is high and gradient statistics are unreliable. Then use a small rate and observe slow progress: the regime at the end of a cosine schedule, where small steps help settle into the minimum. Add momentum to see faster progress along shallow valleys with some overshoot. A schedule is simply a policy for moving the learning-rate slider during the run.</p>
+</section>
+
+<section id="math">
+  <h2>6. The Mathematics: Roofline, Memory, Compute, Communication, Cost</h2>
+
+  <h3>6.1 Arithmetic intensity of a matrix multiply</h3>
+  <p>For C = AB with A (m × k), B (k × n), in b bytes per element, the work is 2mnk FLOPs and the minimum traffic is reading A and B and writing C:</p>
+  \[ I_{\text{GEMM}} = \frac{2mnk}{b\,(mk + kn + mn)}. \]
+  <p>For square matrices of size s in BF16, this simplifies to \( \frac{2s^3}{6s^2} = s/3 \): intensity grows linearly with size, so big matmuls are compute-bound (s = 4,096 gives 1,365). For a "skinny" product with m rows of activations against a large k × n weight (m ≪ k, n), the weight term dominates traffic and \( I \approx 2mnk / (2kn) = m \): intensity equals the number of tokens processed together. On an H100 you need m ≳ 295 tokens per weight read to be compute-bound. Training batches (thousands of tokens) easily achieve this; batch-1 decoding (m = 1) cannot.</p>
+
+  <h3>6.2 Memory budget for training</h3>
+  <p>Training memory has four components. Per parameter, with BF16 mixed precision and AdamW:</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Item</th><th>Bytes per parameter</th><th>7B model</th></tr></thead>
+    <tbody>
+      <tr><td>BF16 weights (used in forward/backward)</td><td>2</td><td>14 GB</td></tr>
+      <tr><td>BF16 gradients</td><td>2</td><td>14 GB</td></tr>
+      <tr><td>FP32 master weights</td><td>4</td><td>28 GB</td></tr>
+      <tr><td>Adam first moment m (FP32)</td><td>4</td><td>28 GB</td></tr>
+      <tr><td>Adam second moment v (FP32)</td><td>4</td><td>28 GB</td></tr>
+      <tr><td><strong>Total model and optimizer states</strong></td><td><strong>16</strong></td><td><strong>112 GB</strong></td></tr>
+    </tbody>
+  </table></div>
+  <p>The 16-bytes-per-parameter figure is the one used in the ZeRO paper. (PyTorch's autocast keeps FP32 parameters and casts on the fly, so in practice the "BF16 weights" are transient casts and gradients are FP32 = 4 bytes; the total is the same 16 bytes.) Plus <strong>activations</strong>, the tensors saved during forward for backward, which scale with batch size × sequence length. For a GPT-style layer with hidden size h, sequence s, micro-batch b and a heads, Korthikanti et al. (2022) derive about \( sbh(34 + 5as/h) \) bytes per layer in 16-bit precision; the \( 5as^2b \) part is the attention score matrix, which FlashAttention eliminates, leaving about 34·s·b·h.</p>
+  \[ M_{\text{train}} \approx \underbrace{16\,N}_{\text{weights, grads, Adam}} + \underbrace{L \cdot 34\,s\,b\,h}_{\text{activations}} + M_{\text{workspace}}. \]
+  <p>Worked example (from the §7 script): 7B parameters, 32 layers, h = 4,096, s = 4,096, b = 1. States 112 GB; activations 34 × 4,096 × 1 × 4,096 × 32 = 18.3 GB; total ≈ 130 GB. That does not fit on one 80 GB H100, nor on a 141 GB H200 once workspace and fragmentation are added comfortably. Options: shard states with FSDP across 8 GPUs (14 GB each plus activations); <strong>activation checkpointing</strong>, which stores only each layer's input (2·s·b·h bytes, 1.1 GB total here) and recomputes the rest during backward at the cost of one extra forward pass (~33% more compute); an 8-bit optimizer for m and v; or parameter-efficient fine-tuning (LoRA, <a href="p8-03-models-finetuning-quantization.html">Chapter 8.3</a>) that trains only a few million parameters so the 16-byte term applies only to them.</p>
+
+  <h3>6.3 Compute: the 6ND rule</h3>
+  <p>From <a href="p7-03-attention-transformers-embeddings.html">Chapter 7.3 §6</a>: a forward pass costs about 2 FLOPs per parameter per token (one multiply and one add per weight). The backward pass costs about twice the forward, because each weight matrix participates in two products: one for the gradient flowing to the previous layer and one for the gradient of the weight itself. So training costs about 2 + 4 = 6 FLOPs per parameter per token. For N parameters and D training tokens:</p>
+  \[ C_{\text{train}} \approx 6\,N\,D \ \text{FLOPs} \quad (\text{+ about } 33\% \text{ with full activation checkpointing}), \qquad t \approx \frac{6ND}{n_{\text{GPU}} \cdot P_{\text{peak}} \cdot \text{MFU}}. \]
+  <p><strong>MFU</strong> (model FLOPs utilisation) is the fraction of peak the run actually achieves, counting only the 6ND "useful" FLOPs. Well-tuned large dense-transformer runs commonly report MFU in the 30–50% range on H100-class hardware; small models, short sequences and poor data pipelines are lower. <span class="tag illus">Illustrative</span></p>
+  <p><strong>Small worked example.</strong> A 1B-parameter model trained on 20B tokens (about the compute-optimal 20 tokens per parameter suggested by the Chinchilla paper): C = 6 × 10⁹ × 2 × 10¹⁰ = 1.2 × 10²⁰ FLOPs. On 8 H100s at 40% MFU: 8 × 989 × 10¹² × 0.40 = 3.16 × 10¹⁵ FLOP/s, so t = 1.2 × 10²⁰ / 3.16 × 10¹⁵ ≈ 37,900 s ≈ <strong>10.5 hours</strong>, i.e. 84 GPU-hours. At an illustrative $3 per GPU-hour, about <strong>$250</strong>. <span class="tag illus">Illustrative</span></p>
+  <p><strong>Frontier sanity check.</strong> Llama 3 405B was trained on about 15.6 trillion tokens: 6 × 405 × 10⁹ × 15.6 × 10¹² ≈ 3.8 × 10²⁵ FLOPs, matching Meta's reported training compute. On 16,384 H100s at an assumed 40% MFU, that is about 68 days of pure compute, consistent in order of magnitude with a run of a few months including interruptions and other phases. The arithmetic that sizes a $250 experiment also sizes a frontier model.</p>
+
+  <h3>6.4 Communication cost of data parallelism</h3>
+  <p>A ring all-reduce of a buffer of S bytes across N GPUs, each link with bandwidth β per direction, takes about</p>
+  \[ t_{\text{all-reduce}} \approx \frac{2(N-1)}{N} \cdot \frac{S}{\beta} \;+\; 2(N-1)\,\alpha, \]
+  <p>where α is per-message latency (microseconds, negligible for large buffers). Example: 1B parameters of BF16 gradients (S = 2 GB) across 8 GPUs. Inside a node over NVLink (≈ 450 GB/s per direction on H100): 1.75 × 2 GB / 450 GB/s ≈ <strong>7.8 ms</strong>. Across nodes, one 400 Gb/s NIC per GPU (50 GB/s): ≈ <strong>70 ms</strong>. Compare with compute per step: with 0.5M tokens per step and 6 × 10⁹ FLOPs per token at 396 TFLOP/s effective per GPU across 8 GPUs, the step takes 3 × 10¹⁵ / 3.2 × 10¹⁵ ≈ 0.95 s. Communication is 1–7% of that and overlaps with backward, so data parallelism scales well here. Shrink the per-GPU batch or grow the model without growing the batch and the ratio worsens: the classic strong-scaling limit.</p>
+
+  <h3>6.5 How large a batch? Learning-rate scaling</h3>
+  <p>With N data-parallel GPUs the global batch is N × micro-batch × accumulation steps. Changing it changes optimisation: for SGD, a common heuristic is the <em>linear scaling rule</em> (double the batch, double the learning rate, with warmup; Goyal et al. 2017); for Adam, square-root scaling is often closer. Beyond a "critical batch size" larger batches give diminishing returns per token. Treat global batch and learning rate as a pair, and re-tune when you change GPU count rather than keeping the learning rate fixed. <span class="tag opinion">Opinion</span></p>
+
+  <h3>6.6 Checkpoint frequency</h3>
+  <p>Checkpoint too rarely and a crash wastes hours; too often and you spend your time writing checkpoints. Young's approximation gives the optimal interval from the checkpoint write time δ and the mean time between failures M:</p>
+  \[ \tau_{\text{opt}} \approx \sqrt{2\,\delta\,M}. \]
+  <p>Example: Meta reported 419 unexpected interruptions during a 54-day period of Llama 3 405B pre-training, a mean time between failures of 54 × 24 / 419 ≈ 3.1 hours ≈ 11,100 s for the job. If a checkpoint takes 60 s to write, \( \tau \approx \sqrt{2 \times 60 \times 11{,}100} \approx 1{,}150 \) s, about every 19 minutes. On a single GPU with a failure every few weeks, the same formula says every few hours. Asynchronous checkpointing shrinks δ and hence the optimal interval.</p>
+
+  <h3>6.7 Perplexity and confidence intervals</h3>
+  <p>Perplexity \( \text{PPL} = \exp\left(-\frac{1}{T}\sum_t \log p(x_t \mid x_{&lt;t})\right) = e^{L} \). Halving perplexity requires lowering loss by ln 2 ≈ 0.69 nats. For a test-set accuracy p̂ over n independent examples the normal-approximation interval is</p>
+  \[ \hat{p} \pm 1.96\sqrt{\frac{\hat{p}(1-\hat{p})}{n}}, \]
+  <p>so to resolve a 1-point difference at 80% accuracy with a single model's interval you need roughly \( n \approx (1.96/0.01)^2 \times 0.16 \approx 6{,}150 \) examples; paired comparisons need fewer because per-example difficulty cancels.</p>
+</section>
+
+<section id="code">
+  <h2>7. Code: Budgets, a Production Training Loop, Multi-GPU and Evaluation</h2>
+
+  <h3>7.1 A capacity-planning calculator (executed)</h3>
+  <p>Before writing any training code, compute what the run needs. This dependency-free script implements every formula in §6; all numbers quoted in §3.5 and §6 come from its real output below.</p>
+  <pre data-file="budget.py"><code class="language-python">"""budget.py - back-of-envelope calculator for GPU training: roofline, memory, compute, cost.
+Pure Python 3.10+, no dependencies. Hardware numbers are vendor peak (dense) figures."""
+import math
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class GPU:
+    name: str
+    bf16_tflops: float     # dense BF16 Tensor Core peak, TFLOP/s
+    hbm_tbps: float        # HBM bandwidth, TB/s
+    hbm_gb: float          # HBM capacity, GB
+
+H100 = GPU("H100 SXM", 989, 3.35, 80)
+H200 = GPU("H200 SXM", 989, 4.8, 141)
+B200 = GPU("B200", 2250, 8.0, 180)
+
+def ridge(g: GPU) -&gt; float:
+    """Arithmetic intensity (FLOP/byte) where the roofline turns from memory- to compute-bound."""
+    return g.bf16_tflops * 1e12 / (g.hbm_tbps * 1e12)
+
+def attainable_tflops(g: GPU, intensity: float) -&gt; float:
+    return min(g.bf16_tflops, intensity * g.hbm_tbps)
+
+def matmul_intensity(m: int, n: int, k: int, bytes_per=2) -&gt; float:
+    flops = 2 * m * n * k
+    traffic = bytes_per * (m * k + k * n + m * n)        # read A, B; write C (ideal reuse)
+    return flops / traffic
+
+def training_memory_gb(n_params: float, layers: int, hidden: int, seq: int, micro_batch: int,
+                       checkpointing: bool) -&gt; dict:
+    """Mixed-precision AdamW: bf16 weights(2)+bf16 grads(2)+fp32 master(4)+m(4)+v(4) = 16 B/param.
+    Activations (Korthikanti et al. 2022, with FlashAttention so no s^2 term): ~34*s*b*h bytes/layer;
+    with full activation checkpointing keep only each layer's input: 2*s*b*h bytes/layer."""
+    states = 16 * n_params
+    per_layer = (2 if checkpointing else 34) * seq * micro_batch * hidden
+    acts = per_layer * layers
+    return {"weights+grads+optimizer": states / 1e9, "activations": acts / 1e9,
+            "total": (states + acts) / 1e9}
+
+def train_flops(n_params: float, tokens: float) -&gt; float:
+    return 6 * n_params * tokens
+
+def train_days(flops: float, g: GPU, n_gpus: int, mfu: float) -&gt; float:
+    return flops / (n_gpus * g.bf16_tflops * 1e12 * mfu) / 86400
+
+def ring_allreduce_seconds(n_bytes: float, n_gpus: int, link_gbps_per_dir: float) -&gt; float:
+    """Each rank sends (and receives) 2(N-1)/N of the buffer in a ring all-reduce."""
+    return 2 * (n_gpus - 1) / n_gpus * n_bytes / (link_gbps_per_dir * 1e9)
+
+def cosine_lr(step: int, max_lr: float, min_lr: float, warmup: int, total: int) -&gt; float:
+    if step &lt; warmup:
+        return max_lr * (step + 1) / warmup
+    progress = (step - warmup) / max(1, total - warmup)
+    return min_lr + 0.5 * (max_lr - min_lr) * (1 + math.cos(math.pi * min(progress, 1.0)))
+
+if __name__ == "__main__":
+    for g in (H100, H200, B200):
+        print(f"{g.name:9s} ridge point = {ridge(g):6.1f} FLOP/byte")
+    print("elementwise add bf16: AI = 1/6 -&gt;", f"{attainable_tflops(H100, 1/6):.2f} TFLOP/s on H100")
+    for m in (1, 8, 64, 512, 4096):
+        ai = matmul_intensity(m, 4096, 4096)
+        print(f"matmul ({m:4d} x 4096) @ (4096 x 4096): AI = {ai:7.1f}  -&gt; "
+              f"{attainable_tflops(H100, ai):6.1f} TFLOP/s attainable on H100")
+    print("decode floor, 8B bf16 weights on H100:", f"{16e9 / 3.35e12 * 1e3:.2f} ms/token")
+    for ckpt in (False, True):
+        mem = training_memory_gb(7e9, 32, 4096, 4096, 1, ckpt)
+        print("7B, seq 4096, micro-batch 1, checkpointing" if ckpt else "7B, seq 4096, micro-batch 1, no checkpointing",
+              {k: round(v, 1) for k, v in mem.items()})
+    f = train_flops(405e9, 15.6e12)
+    print(f"405B x 15.6T tokens: {f:.2e} FLOPs; 16,384 H100 @ 40% MFU: {train_days(f, H100, 16384, 0.40):.0f} days")
+    f1 = train_flops(1e9, 20e9)
+    d1 = train_days(f1, H100, 8, 0.40)
+    print(f"1B x 20B tokens: {f1:.2e} FLOPs; 8 x H100 @ 40% MFU: {d1 * 24:.1f} h = {d1 * 24 * 8:.0f} GPU-hours")
+    for name, bw in (("NVLink (450 GB/s/dir)", 450), ("400 Gb/s InfiniBand (50 GB/s)", 50)):
+        t = ring_allreduce_seconds(2e9, 8, bw)
+        print(f"all-reduce 2 GB of bf16 grads over 8 GPUs, {name}: {t * 1e3:.1f} ms")
+    for s in (0, 999, 1999, 51000, 99999):
+        print(f"lr(step={s:5d}) = {cosine_lr(s, 3e-4, 3e-5, 2000, 100000):.3e}")</code></pre>
+  <p>Actual output:</p>
+  <pre><code class="language-plaintext">H100 SXM  ridge point =  295.2 FLOP/byte
+H200 SXM  ridge point =  206.0 FLOP/byte
+B200      ridge point =  281.2 FLOP/byte
+elementwise add bf16: AI = 1/6 -&gt; 0.56 TFLOP/s on H100
+matmul (   1 x 4096) @ (4096 x 4096): AI =     1.0  -&gt;    3.3 TFLOP/s attainable on H100
+matmul (   8 x 4096) @ (4096 x 4096): AI =     8.0  -&gt;   26.7 TFLOP/s attainable on H100
+matmul (  64 x 4096) @ (4096 x 4096): AI =    62.1  -&gt;  207.9 TFLOP/s attainable on H100
+matmul ( 512 x 4096) @ (4096 x 4096): AI =   409.6  -&gt;  989.0 TFLOP/s attainable on H100
+matmul (4096 x 4096) @ (4096 x 4096): AI =  1365.3  -&gt;  989.0 TFLOP/s attainable on H100
+decode floor, 8B bf16 weights on H100: 4.78 ms/token
+7B, seq 4096, micro-batch 1, no checkpointing {'weights+grads+optimizer': 112.0, 'activations': 18.3, 'total': 130.3}
+7B, seq 4096, micro-batch 1, checkpointing {'weights+grads+optimizer': 112.0, 'activations': 1.1, 'total': 113.1}
+405B x 15.6T tokens: 3.79e+25 FLOPs; 16,384 H100 @ 40% MFU: 68 days
+1B x 20B tokens: 1.20e+20 FLOPs; 8 x H100 @ 40% MFU: 10.5 h = 84 GPU-hours
+all-reduce 2 GB of bf16 grads over 8 GPUs, NVLink (450 GB/s/dir): 7.8 ms
+all-reduce 2 GB of bf16 grads over 8 GPUs, 400 Gb/s InfiniBand (50 GB/s): 70.0 ms
+lr(step=    0) = 1.500e-07
+lr(step=  999) = 1.500e-04
+lr(step= 1999) = 3.000e-04
+lr(step=51000) = 1.650e-04
+lr(step=99999) = 3.000e-05</code></pre>
+
+  <h3>7.2 The same planner as a Java service helper (executed)</h3>
+  <p>Capacity planning often lives in the platform team's JVM services (a quota service, a cost dashboard, a job admission controller). The arithmetic is identical; records make the plan a value object.</p>
+  <pre data-file="TrainingBudget.java"><code class="language-java">// TrainingBudget.java - the same capacity-planning arithmetic as budget.py, as a Java 21 service helper.
+// Run: java TrainingBudget.java
+public final class TrainingBudget {
+
+    record Gpu(String name, double bf16Tflops, double hbmTBps, double hbmGB) {
+        double ridgeFlopPerByte() { return bf16Tflops / hbmTBps; }
+        double attainableTflops(double intensity) { return Math.min(bf16Tflops, intensity * hbmTBps); }
+    }
+
+    record TrainingPlan(double params, double tokens, Gpu gpu, int gpus, double mfu, double usdPerGpuHour) {
+        double flops()     { return 6 * params * tokens; }                       // C = 6ND
+        double seconds()   { return flops() / (gpus * gpu.bf16Tflops() * 1e12 * mfu); }
+        double gpuHours()  { return seconds() * gpus / 3600; }
+        double costUsd()   { return gpuHours() * usdPerGpuHour; }
+        double stateGB()   { return 16 * params / 1e9; }                         // AdamW mixed precision
+    }
+
+    public static void main(String[] args) {
+        Gpu h100 = new Gpu("H100 SXM", 989, 3.35, 80);
+        System.out.printf("%s ridge = %.1f FLOP/byte, batch-1 decode GEMV attains %.1f TFLOP/s%n",
+                h100.name(), h100.ridgeFlopPerByte(), h100.attainableTflops(1.0));
+
+        // Illustrative price: substitute your negotiated or on-demand rate.
+        TrainingPlan plan = new TrainingPlan(1e9, 20e9, h100, 8, 0.40, 3.00);
+        System.out.printf("1B params x 20B tokens: %.2e FLOPs, %.1f h wall clock, %.0f GPU-h, $%,.0f, %.0f GB states%n",
+                plan.flops(), plan.seconds() / 3600, plan.gpuHours(), plan.costUsd(), plan.stateGB());
+
+        TrainingPlan big = new TrainingPlan(405e9, 15.6e12, h100, 16_384, 0.40, 3.00);
+        System.out.printf("405B params x 15.6T tokens: %.2e FLOPs, %.0f days, %.2e GPU-h%n",
+                big.flops(), big.seconds() / 86_400, big.gpuHours());
+    }
+}</code></pre>
+  <p>Output:</p>
+  <pre><code class="language-plaintext">H100 SXM ridge = 295.2 FLOP/byte, batch-1 decode GEMV attains 3.4 TFLOP/s
+1B params x 20B tokens: 1.20e+20 FLOPs, 10.5 h wall clock, 84 GPU-h, $253, 16 GB states
+405B params x 15.6T tokens: 3.79e+25 FLOPs, 68 days, 2.66e+07 GPU-h</code></pre>
+
+  <h3>7.3 A production-shaped training loop in PyTorch</h3>
+  <p>This script trains the MiniGPT from <a href="p7-03-attention-transformers-embeddings.html">Chapter 7.3 §7.3</a> (save it as <code>mini_gpt.py</code> next to this file) on any text file, and includes every technique from §3: memory-mapped data with worker processes, BF16 autocast with FP16/GradScaler fallback, gradient accumulation, clipping, warmup-cosine schedule, decoupled weight decay that skips norms and biases, periodic evaluation with perplexity, early stopping, atomic full-state checkpoints with exact resume, optional <code>torch.compile</code> and profiler.</p>
+  <div class="callout note"><p class="callout-title">Execution status</p><p>PyTorch was not installable in the environment where this chapter was written, so this script was syntax-checked but not executed here. It uses stable PyTorch 2.x APIs; <code>torch.amp.GradScaler("cuda")</code> needs 2.3+, and <code>weights_only=False</code> is required on 2.6+ because <code>torch.load</code> now defaults to <code>weights_only=True</code>. <span class="tag version">Version-sensitive · checked Nov 2026 against PyTorch 2.10 docs</span></p></div>
+  <pre data-file="train.py"><code class="language-python">"""train.py - a production-shaped single-GPU training loop for the MiniGPT of Chapter 7.3.
+
+Features: memmap token dataset + multi-worker DataLoader, BF16 autocast (FP16 + GradScaler fallback),
+gradient accumulation, clipping, warmup + cosine LR, periodic evaluation, early stopping,
+atomic checkpoints with full resume (model, optimizer, step, RNG), optional torch.compile and profiler.
+
+Usage:
+    python train.py --text input.txt --out runs/exp1               # trains, or resumes if runs/exp1/last.pt exists
+    python train.py --text input.txt --out runs/exp1 --compile --profile
+Requires: torch 2.x, numpy, and mini_gpt.py from Chapter 7.3 in the same directory.
+"""
+import argparse, json, math, os, random, time
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, Dataset
+
+from mini_gpt import Config, MiniGPT
+
+
+def seed_everything(seed: int) -&gt; None:
+    random.seed(seed); np.random.seed(seed); torch.manual_seed(seed); torch.cuda.manual_seed_all(seed)
+
+
+def seed_worker(worker_id: int) -&gt; None:
+    s = torch.initial_seed() % 2**32                  # derived from the DataLoader generator
+    np.random.seed(s); random.seed(s)
+
+
+class TokenWindows(Dataset):
+    """(x, y) windows over a uint16 token file. memmap = zero-copy, page-cache friendly, fork-safe."""
+    def __init__(self, path: Path, block: int):
+        self.path, self.block = path, block
+        self.n = (os.path.getsize(path) // 2 - 1) // block
+        self.data = None                               # opened lazily in each worker process
+
+    def __len__(self) -&gt; int:
+        return self.n
+
+    def __getitem__(self, i: int):
+        if self.data is None:
+            self.data = np.memmap(self.path, dtype=np.uint16, mode="r")
+        s = i * self.block
+        chunk = torch.from_numpy(self.data[s:s + self.block + 1].astype(np.int64))
+        return chunk[:-1], chunk[1:]                   # (T,), (T,) shifted by one
+
+
+def prepare(text_path: Path, out: Path) -&gt; int:
+    vocab_file = out / "vocab.json"
+    if vocab_file.exists():
+        return len(json.loads(vocab_file.read_text()))
+    text = text_path.read_text(encoding="utf-8")
+    chars = sorted(set(text)); stoi = {c: i for i, c in enumerate(chars)}
+    ids = np.array([stoi[c] for c in text], dtype=np.uint16)
+    split = int(0.9 * len(ids))
+    out.mkdir(parents=True, exist_ok=True)
+    ids[:split].tofile(out / "train.bin"); ids[split:].tofile(out / "val.bin")
+    vocab_file.write_text(json.dumps(chars))
+    return len(chars)
+
+
+def lr_at(step: int, a) -&gt; float:
+    if step &lt; a.warmup:
+        return a.lr * (step + 1) / a.warmup
+    progress = min(1.0, (step - a.warmup) / max(1, a.max_steps - a.warmup))
+    return a.min_lr + 0.5 * (a.lr - a.min_lr) * (1 + math.cos(math.pi * progress))
+
+
+def save_checkpoint(path: Path, raw_model, opt, scaler, step: int, best_val: float, bad_evals: int, a) -&gt; None:
+    state = {
+        "model": raw_model.state_dict(), "optimizer": opt.state_dict(), "scaler": scaler.state_dict(),
+        "step": step, "best_val": best_val, "bad_evals": bad_evals, "args": vars(a),
+        "rng": {"python": random.getstate(), "numpy": np.random.get_state(), "torch": torch.get_rng_state(),
+                "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None},
+    }
+    tmp = path.with_suffix(".tmp")
+    torch.save(state, tmp)
+    os.replace(tmp, path)                              # atomic on POSIX: never a half-written file
+
+
+@torch.no_grad()
+def evaluate(model, loader, device, amp_dtype, max_batches: int) -&gt; float:
+    model.eval()
+    losses = []
+    for i, (x, y) in enumerate(loader):
+        if i &gt;= max_batches:
+            break
+        x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
+        with torch.autocast(device_type=device.type, dtype=amp_dtype or torch.float32, enabled=amp_dtype is not None):
+            _, loss = model(x, y)
+        losses.append(loss.item())
+    model.train()
+    return float(np.mean(losses))
+
+
+def main() -&gt; None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--text", type=Path, required=True); p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--block", type=int, default=256); p.add_argument("--batch", type=int, default=32)
+    p.add_argument("--accum", type=int, default=4, help="micro-batches per optimizer step")
+    p.add_argument("--lr", type=float, default=1e-3); p.add_argument("--min_lr", type=float, default=1e-4)
+    p.add_argument("--warmup", type=int, default=200); p.add_argument("--max_steps", type=int, default=5000)
+    p.add_argument("--eval_every", type=int, default=250); p.add_argument("--patience", type=int, default=4)
+    p.add_argument("--workers", type=int, default=4); p.add_argument("--seed", type=int, default=1337)
+    p.add_argument("--compile", action="store_true"); p.add_argument("--profile", action="store_true")
+    a = p.parse_args()
+
+    seed_everything(a.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True   # TF32 for any remaining FP32 matmuls
+        torch.backends.cudnn.allow_tf32 = True
+        amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    else:
+        amp_dtype = None                               # plain FP32 on CPU
+    scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))  # only FP16 needs it
+
+    vocab = prepare(a.text, a.out)
+    train_ds, val_ds = TokenWindows(a.out / "train.bin", a.block), TokenWindows(a.out / "val.bin", a.block)
+    g = torch.Generator(); g.manual_seed(a.seed)
+    common = dict(batch_size=a.batch, num_workers=a.workers, pin_memory=device.type == "cuda",
+                  persistent_workers=a.workers &gt; 0, prefetch_factor=4 if a.workers &gt; 0 else None,
+                  worker_init_fn=seed_worker)
+    train_loader = DataLoader(train_ds, shuffle=True, drop_last=True, generator=g, **common)
+    val_loader = DataLoader(val_ds, shuffle=False, **common)
+
+    raw_model = MiniGPT(Config(vocab_size=vocab, block_size=a.block, d_model=384, n_head=6,
+                               n_layer=6, dropout=0.1)).to(device)
+    decay = [p_ for p_ in raw_model.parameters() if p_.dim() &gt;= 2]       # matrices and embeddings
+    no_decay = [p_ for p_ in raw_model.parameters() if p_.dim() &lt; 2]     # norms and biases
+    opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.1},
+                             {"params": no_decay, "weight_decay": 0.0}],
+                            lr=a.lr, betas=(0.9, 0.95), fused=device.type == "cuda")
+
+    step, best_val, bad_evals = 0, float("inf"), 0
+    last = a.out / "last.pt"
+    if last.exists():                                  # resume exactly where we stopped
+        ck = torch.load(last, map_location=device, weights_only=False)   # trusted file: contains RNG objects
+        raw_model.load_state_dict(ck["model"]); opt.load_state_dict(ck["optimizer"])
+        scaler.load_state_dict(ck["scaler"])
+        step, best_val, bad_evals = ck["step"] + 1, ck["best_val"], ck["bad_evals"]
+        random.setstate(ck["rng"]["python"]); np.random.set_state(ck["rng"]["numpy"])
+        torch.set_rng_state(ck["rng"]["torch"])
+        if ck["rng"]["cuda"] is not None:
+            torch.cuda.set_rng_state_all(ck["rng"]["cuda"])
+        print(f"resumed at step {step}, best val {best_val:.4f}")
+
+    model = torch.compile(raw_model) if a.compile else raw_model       # keep raw_model for state_dict
+
+    prof = None
+    if a.profile:
+        from torch.profiler import ProfilerActivity, profile, schedule, tensorboard_trace_handler
+        acts = [ProfilerActivity.CPU] + ([ProfilerActivity.CUDA] if device.type == "cuda" else [])
+        prof = profile(activities=acts, schedule=schedule(wait=2, warmup=2, active=4, repeat=1),
+                       on_trace_ready=tensorboard_trace_handler(str(a.out / "prof")),
+                       record_shapes=True, profile_memory=True, with_stack=False)
+        prof.start()
+
+    def batches():
+        epoch = 0
+        while True:
+            g.manual_seed(a.seed + epoch)              # reshuffle deterministically per epoch
+            yield from train_loader
+            epoch += 1
+    it = batches()
+
+    tokens_per_step = a.batch * a.block * a.accum
+    t0 = time.perf_counter()
+    while step &lt; a.max_steps:
+        lr = lr_at(step, a)
+        for group in opt.param_groups:
+            group["lr"] = lr
+        for _ in range(a.accum):                       # gradient accumulation
+            x, y = next(it)
+            x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
+            with torch.autocast(device_type=device.type, dtype=amp_dtype or torch.float32,
+                                enabled=amp_dtype is not None):
+                _, loss = model(x, y)
+            scaler.scale(loss / a.accum).backward()
+        scaler.unscale_(opt)                           # so clipping sees true gradient norms
+        gnorm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+        scaler.step(opt); scaler.update()
+        opt.zero_grad(set_to_none=True)
+        if prof is not None:
+            prof.step()
+            if step &gt;= 8:
+                prof.stop(); prof = None
+                print("profiler trace written to", a.out / "prof")
+
+        if step % 50 == 0:
+            if device.type == "cuda":
+                torch.cuda.synchronize()               # honest timing: wait for queued kernels
+            dt = time.perf_counter() - t0; t0 = time.perf_counter()
+            tok_s = tokens_per_step * (50 if step else 1) / dt
+            print(f"step {step:5d} loss {loss.item():.4f} lr {lr:.2e} gnorm {gnorm:.2f} {tok_s:,.0f} tok/s")
+
+        if step % a.eval_every == 0 or step == a.max_steps - 1:
+            val = evaluate(model, val_loader, device, amp_dtype, max_batches=50)
+            print(f"step {step:5d} val loss {val:.4f}  ppl {math.exp(val):.2f}")
+            if val &lt; best_val - 1e-3:
+                best_val, bad_evals = val, 0
+                save_checkpoint(a.out / "best.pt", raw_model, opt, scaler, step, best_val, bad_evals, a)
+            else:
+                bad_evals += 1
+            save_checkpoint(last, raw_model, opt, scaler, step, best_val, bad_evals, a)
+            if bad_evals &gt;= a.patience:
+                print(f"early stopping: no improvement in {a.patience} evaluations")
+                break
+        step += 1
+
+
+if __name__ == "__main__":
+    main()</code></pre>
+  <p>Design notes, in the order they matter in production:</p>
+  <ul>
+    <li><strong>Resume is a first-class path.</strong> Restarting the same command continues from <code>last.pt</code> with optimizer moments, step, early-stopping counters and RNG state restored. The checkpoint is saved from <code>raw_model</code>, so the keys do not carry <code>torch.compile</code>'s <code>_orig_mod.</code> prefix.</li>
+    <li><strong>One sync per 50 steps.</strong> <code>loss.item()</code> and <code>torch.cuda.synchronize()</code> are only called when logging, so the GPU queue stays full, and the reported tokens/s is honest because it waits for queued work before reading the clock.</li>
+    <li><strong>Unscale before clipping.</strong> With FP16, gradients are multiplied by the loss scale; <code>scaler.unscale_</code> restores true magnitudes so the clipping threshold of 1.0 means what it says. With BF16 the scaler is disabled and these calls are no-ops.</li>
+    <li><strong>No weight decay on norms and biases.</strong> Decaying RMSNorm gains toward zero fights the normalisation; the parameter-group split is standard practice.</li>
+    <li><strong><code>betas=(0.9, 0.95)</code></strong> is the common LLM choice (a shorter memory for v than the 0.999 default, which reacts faster to gradient-scale changes and reduces spike risk).</li>
+    <li><strong>Lazy memmap in workers.</strong> The memmap is opened inside each worker on first use rather than in <code>__init__</code>, so forked workers do not share a file handle created in the parent.</li>
+    <li><strong>Security.</strong> <code>weights_only=False</code> unpickles arbitrary objects. Only load checkpoints you produced; for checkpoints from elsewhere use <code>weights_only=True</code> or the safetensors format.</li>
+  </ul>
+  <p>Reading the profiler output: after a <code>--profile</code> run, open <code>runs/exp1/prof</code> with TensorBoard's profiler plugin or load the JSON trace into Perfetto. A well-fed run shows the GPU stream nearly solid; visible gaps at the start of each step point at data loading (raise <code>--workers</code>), and long CPU-side bars between short kernels point at launch overhead (try <code>--compile</code>).</p>
+
+  <h3>7.4 Data-parallel training across GPUs with DDP</h3>
+  <pre data-file="ddp_train.py"><code class="language-python">"""ddp_train.py - data-parallel training across GPUs with DistributedDataParallel and NCCL.
+Launch on one node with 8 GPUs:   torchrun --standalone --nproc_per_node=8 ddp_train.py
+Launch on 2 nodes:                torchrun --nnodes=2 --nproc_per_node=8 --rdzv_backend=c10d \
+                                           --rdzv_endpoint=HOST:29500 ddp_train.py
+"""
+import os
+import torch, torch.distributed as dist, torch.nn as nn, torch.nn.functional as F
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data.distributed import DistributedSampler
+
+
+def main() -&gt; None:
+    dist.init_process_group(backend="nccl")            # torchrun sets RANK, WORLD_SIZE, MASTER_ADDR...
+    local_rank = int(os.environ["LOCAL_RANK"])
+    rank, world = dist.get_rank(), dist.get_world_size()
+    torch.cuda.set_device(local_rank)
+    device = torch.device("cuda", local_rank)
+
+    torch.manual_seed(0)                               # DDP also broadcasts rank 0's weights at wrap time
+    model = nn.Sequential(nn.Linear(1024, 4096), nn.GELU(), nn.Linear(4096, 10)).to(device)
+    model = DDP(model, device_ids=[local_rank], bucket_cap_mb=25)   # grads all-reduced in 25 MB buckets
+
+    X, y = torch.randn(65_536, 1024), torch.randint(0, 10, (65_536,))
+    ds = TensorDataset(X, y)
+    sampler = DistributedSampler(ds, num_replicas=world, rank=rank, shuffle=True, seed=0)
+    loader = DataLoader(ds, batch_size=256, sampler=sampler, num_workers=2, pin_memory=True)
+    # Global batch = 256 * world. If you scale world, revisit the learning rate and warmup.
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+
+    for epoch in range(3):
+        sampler.set_epoch(epoch)                       # different shuffle every epoch, same on all ranks
+        for xb, yb in loader:
+            xb, yb = xb.to(device, non_blocking=True), yb.to(device, non_blocking=True)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                loss = F.cross_entropy(model(xb), yb)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()                            # all-reduce overlaps with backward, bucket by bucket
+            opt.step()
+        t = loss.detach().clone()
+        dist.all_reduce(t, op=dist.ReduceOp.AVG)       # log the mean loss across ranks
+        if rank == 0:
+            print(f"epoch {epoch} loss {t.item():.4f}")
+
+    if rank == 0:
+        torch.save(model.module.state_dict(), "model.pt")   # unwrap .module; save once
+    dist.barrier()
+    dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()</code></pre>
+  <p>Not executed here (requires multiple CUDA GPUs). The essential pieces: <code>torchrun</code> starts one process per GPU and sets <code>RANK</code>, <code>LOCAL_RANK</code> and <code>WORLD_SIZE</code>; <code>DistributedSampler</code> gives each rank a disjoint shard of the data, reshuffled per epoch by <code>set_epoch</code>; <code>DDP</code> broadcasts rank 0's initial weights and all-reduces gradients during <code>backward()</code>; only rank 0 writes checkpoints and logs. With gradient accumulation under DDP, wrap all but the last micro-batch in <code>model.no_sync()</code> to avoid an all-reduce per micro-batch.</p>
+
+  <h3>7.5 Sharding with FSDP2</h3>
+  <pre data-file="fsdp2_snippet.py"><code class="language-python"># Partial snippet: sharding the MiniGPT of Chapter 7.3 with FSDP2 (PyTorch 2.6+ public API).
+# Runs inside the same torchrun/init_process_group setup as ddp_train.py.
+import torch
+from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+
+mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+model = MiniGPT(cfg).to(device)
+for block in model.blocks:                 # shard each transformer block as one unit:
+    fully_shard(block, mp_policy=mp)       # its params are all-gathered just before use, freed after
+fully_shard(model, mp_policy=mp)           # the root picks up embeddings, final norm and head
+opt = torch.optim.AdamW(model.parameters(), lr=3e-4)    # create the optimizer AFTER sharding
+# The training step is unchanged: loss = model(x, y)[1]; loss.backward(); opt.step()</code></pre>
+  <p>This is a partial snippet (it assumes the process-group setup and the <code>cfg</code>/<code>device</code> variables of the scripts above). Sharding per transformer block is the granularity that balances memory (only one block's full parameters exist at a time, plus the prefetched next one) against communication efficiency. <code>reduce_dtype=torch.float32</code> keeps gradient reduction in full precision, a common stability choice. <span class="tag version">Version-sensitive · checked Nov 2026</span>: <code>fully_shard</code> became a public <code>torch.distributed.fsdp</code> API in PyTorch 2.6; older code uses the <code>FullyShardedDataParallel</code> wrapper class.</p>
+
+  <h3>7.6 Is model B really better? A paired bootstrap (executed)</h3>
+  <pre data-file="bootstrap.py"><code class="language-python">"""bootstrap.py - is model B really better than model A on the same test set?
+Paired bootstrap over per-example correctness. Requires numpy."""
+import numpy as np
+
+rng = np.random.default_rng(42)
+n = 2000                                            # test examples
+truth_a = rng.random(n) &lt; 0.81                      # simulated per-example correctness of model A
+truth_b = np.where(rng.random(n) &lt; 0.9, truth_a, rng.random(n) &lt; 0.84)  # B: correlated with A
+acc_a, acc_b = truth_a.mean(), truth_b.mean()
+diffs = []
+for _ in range(10_000):
+    idx = rng.integers(0, n, n)                     # resample examples WITH replacement, paired
+    diffs.append(truth_b[idx].mean() - truth_a[idx].mean())
+lo, hi = np.percentile(diffs, [2.5, 97.5])
+print(f"acc A = {acc_a:.4f}  acc B = {acc_b:.4f}  diff = {acc_b - acc_a:+.4f}")
+print(f"95% CI for diff: [{lo:+.4f}, {hi:+.4f}]  -&gt; {'significant' if lo &gt; 0 or hi &lt; 0 else 'not significant'}")
+se = np.sqrt(acc_a * (1 - acc_a) / n)
+print(f"single-model 95% CI half-width for A: +/-{1.96 * se:.4f}")</code></pre>
+  <p>Actual output:</p>
+  <pre><code class="language-plaintext">acc A = 0.8030  acc B = 0.8060  diff = +0.0030
+95% CI for diff: [-0.0050, +0.0110]  -&gt; not significant
+single-model 95% CI half-width for A: +/-0.0174</code></pre>
+  <p>Model B scores 0.3 points higher, but the 95% interval for the paired difference spans zero, so this test set cannot distinguish them. Note how much narrower the paired interval (±0.8 points) is than a single model's own interval (±1.74 points): pairing removes the noise from which examples happen to be hard. The per-example correctness arrays here are simulated; in practice, they come from your evaluation harness.</p>
+
+  <h3>7.7 Reproducibility switches</h3>
+  <pre data-file="determinism.py"><code class="language-python"># Partial snippet: call at the very top of the training entry point, before CUDA initialises.
+import os, random
+import numpy as np
+import torch
+
+def make_deterministic(seed: int) -&gt; None:
+    os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"   # deterministic cuBLAS reductions
+    random.seed(seed); np.random.seed(seed); torch.manual_seed(seed); torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.benchmark = False                # no autotuned, run-dependent algorithm choice
+    torch.use_deterministic_algorithms(True)              # raise if an op has no deterministic version
+</code></pre>
+  <p>Use this for debugging ("did my change alter results, or is it noise?"), not for production training: it disables some fast kernels.</p>
+</section>
+
+<section id="applications">
+  <h2>8. Applications: How Teams Use This</h2>
+  <ul>
+    <li><strong>Fine-tuning open models</strong> (most common for application teams): a 7B–70B model adapted with LoRA/QLoRA on one to eight GPUs for hours; the memory budget of §6.2 decides between full fine-tuning, LoRA and quantised LoRA (<a href="p8-03-models-finetuning-quantization.html">Chapter 8.3</a>).</li>
+    <li><strong>Training embedding and reranking models</strong> on domain data: contrastive training is batch-size hungry, so memory and data-parallel scaling matter.</li>
+    <li><strong>Classical deep learning</strong> (vision, speech, recommendation): mixed precision, data pipelines and DDP dominate; recommendation models add huge embedding tables sharded across GPUs.</li>
+    <li><strong>Pre-training from scratch</strong>: few teams do it, but those that do run thousands of GPUs where MFU, checkpoint cadence and failure handling are budget items.</li>
+    <li><strong>Capacity planning and procurement</strong>: estimating GPU-hours with 6ND and memory with 16 bytes per parameter before committing to reserved instances.</li>
+    <li><strong>Evaluation infrastructure</strong>: offline evaluation suites that run on every checkpoint, with confidence intervals and regression gates, are part of CI for models.</li>
+  </ul>
+</section>
+
+<section id="case-studies">
+  <h2>9. Case Studies</h2>
+  <h3>9.1 Llama 3: failures as a design input</h3>
+  <p>Meta's Llama 3 paper describes pre-training the 405B model on up to 16,384 H100 GPUs and reports that, during a 54-day snapshot period, there were 466 job interruptions, 47 planned and 419 unexpected, with GPU failures (including NVLink) and HBM3 memory failures the leading categories; the team nevertheless reports more than 90% effective training time. <span class="tag fact">Verified</span> Source: <a href="https://arxiv.org/abs/2407.21783">Llama Team, "The Llama 3 Herd of Models", 2024</a>. Lesson: at scale, failure is a rate, not an event; checkpoint frequency, fast restart and automated diagnosis are throughput features.</p>
+  <h3>9.2 OPT-175B: the training logbook</h3>
+  <p>Meta AI published the day-by-day logbook of training OPT-175B on 992 A100 GPUs, documenting numerous restarts after hardware failures and loss divergences, and manual interventions such as lowering the learning rate and restarting from earlier checkpoints. <span class="tag fact">Verified</span> Sources: <a href="https://arxiv.org/abs/2205.01068">Zhang et al., "OPT: Open Pre-trained Transformer Language Models", 2022</a> and the <a href="https://github.com/facebookresearch/metaseq/tree/main/projects/OPT/chronicles">metaseq OPT chronicles</a>. Lesson: loss spikes and divergence are normal operational events in large runs; keep frequent checkpoints, monitor gradient norms, and plan for rollbacks.</p>
+  <h3>9.3 Mixed precision training</h3>
+  <p>Micikevicius et al. showed that FP16 storage and arithmetic with FP32 master weights and loss scaling matched FP32 accuracy across image classification, detection, speech, translation and language modelling, while roughly halving memory. <span class="tag fact">Verified</span> Source: <a href="https://arxiv.org/abs/1710.03740">"Mixed Precision Training", ICLR 2018</a>. Lesson: precision is an engineering choice with a well-understood recipe, not a gamble.</p>
+  <h3>9.4 ZeRO: memory redundancy as the bottleneck</h3>
+  <p>The ZeRO paper uses the example of a 7.5B-parameter model, which under mixed-precision Adam needs 120 GB of model states (16 bytes per parameter) and therefore cannot be trained with plain data parallelism on 32 GB GPUs, and shows that partitioning those states across data-parallel ranks lets memory per GPU fall with the number of GPUs. <span class="tag fact">Verified</span> Source: <a href="https://arxiv.org/abs/1910.02054">Rajbhandari et al., 2019</a>. Lesson: before buying bigger GPUs, remove redundant copies.</p>
+  <h3>9.5 Chinchilla: spend compute on data, not just parameters</h3>
+  <p>Hoffmann et al. trained over 400 models and concluded that for compute-optimal training, parameters and tokens should scale in roughly equal proportion; their 70B Chinchilla, trained on 1.4 trillion tokens with the same compute budget as the 280B Gopher, outperformed it. <span class="tag fact">Verified</span> Source: <a href="https://arxiv.org/abs/2203.15556">"Training Compute-Optimal Large Language Models", 2022</a>. Lesson: the 6ND budget can be split between N and D; the split is a design decision with a quantitative answer. (Production models are now often trained far beyond the compute-optimal token count, because a smaller model trained longer is cheaper to serve. <span class="tag opinion">Opinion</span>)</p>
+</section>
+
+<section id="tradeoffs-limits">
+  <h2>10. Advantages and Limitations</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Technique</th><th>Advantage</th><th>Limitation / cost</th></tr></thead>
+    <tbody>
+      <tr><td>GPUs (vs CPUs) for training</td><td>10–100× throughput on dense linear algebra</td><td>Expensive, scarce, fixed memory, async programming model, power and cooling</td></tr>
+      <tr><td>BF16 mixed precision</td><td>~2× memory traffic reduction, Tensor Core speed, no loss scaling</td><td>Only 8 bits of significand precision: needs FP32 master weights and reductions</td></tr>
+      <tr><td>FP16 mixed precision</td><td>Works on older GPUs (V100, T4)</td><td>Overflow/underflow; needs dynamic loss scaling; skipped steps</td></tr>
+      <tr><td>FP8 training</td><td>Up to ~2× matmul throughput over BF16</td><td>Scaling-factor management; hardware-specific; more validation needed</td></tr>
+      <tr><td>Activation checkpointing</td><td>Activation memory drops by an order of magnitude</td><td>~33% more compute</td></tr>
+      <tr><td><code>torch.compile</code></td><td>Kernel fusion and fewer launches without rewriting code</td><td>Compile time, recompiles on shape changes, harder debugging, graph breaks</td></tr>
+      <tr><td>DDP</td><td>Simple, near-linear scaling when the model fits</td><td>Every GPU holds full states: does not help models that do not fit</td></tr>
+      <tr><td>FSDP / ZeRO-3</td><td>Memory per GPU falls with GPU count</td><td>~1.5× communication of DDP; more configuration; checkpointing is sharded</td></tr>
+      <tr><td>Bitwise determinism</td><td>Exact reproduction for debugging</td><td>Slower kernels, some ops unsupported, still tied to identical hardware and versions</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section id="tradeoffs">
+  <h2>11. Engineering Trade-offs: Choosing Precision and Parallelism</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Situation</th><th>Recommended choice</th><th>Why</th></tr></thead>
+    <tbody>
+      <tr><td>Ampere or newer GPU, any model</td><td>BF16 autocast + FP32 master weights</td><td>Safe range, no loss scaling, fast Tensor Core path <span class="tag opinion">Opinion</span></td></tr>
+      <tr><td>V100 / T4 (no BF16)</td><td>FP16 autocast + GradScaler</td><td>Only fast 16-bit option on that hardware</td></tr>
+      <tr><td>Large-scale pre-training on Hopper/Blackwell, team has numerics expertise</td><td>FP8 via Transformer Engine or torchao, validated against a BF16 baseline</td><td>Throughput gain is large at scale; risk manageable with monitoring</td></tr>
+      <tr><td>Model + optimizer fit on one GPU</td><td>Single GPU, or DDP for speed</td><td>Least complexity</td></tr>
+      <tr><td>Model fits, optimizer state does not</td><td>FSDP / ZeRO-2/3 within a node, or 8-bit optimizer</td><td>Remove redundancy before adding exotic parallelism</td></tr>
+      <tr><td>Fine-tuning a 7B–70B model on a budget</td><td>LoRA/QLoRA on 1–8 GPUs</td><td>Trains a tiny fraction of parameters, so the 16 bytes/param applies only to them</td></tr>
+      <tr><td>Hundreds of billions of parameters</td><td>FSDP + tensor parallel (in node) + pipeline parallel (across nodes)</td><td>Matches communication intensity to link bandwidth; see Chapter 10.3</td></tr>
+    </tbody>
+  </table></div>
+  <figure class="diagram">
+<pre class="mermaid">
+flowchart TD
+  A["Estimate memory: 16 bytes per param plus activations"] --&gt; B{"Fits on one GPU?"}
+  B -- "yes" --&gt; C{"Training time acceptable?"}
+  C -- "yes" --&gt; D["Single GPU with BF16 and torch.compile"]
+  C -- "no" --&gt; E["DDP across GPUs in one node"]
+  B -- "no" --&gt; F{"Full fine-tuning required?"}
+  F -- "no" --&gt; G["LoRA or QLoRA"]
+  F -- "yes" --&gt; H{"Fits after activation checkpointing?"}
+  H -- "yes" --&gt; C
+  H -- "no" --&gt; I["FSDP within a node, then add nodes"]
+  I --&gt; J{"Still too large or too slow?"}
+  J -- "yes" --&gt; K["Add tensor and pipeline parallelism, see Chapter 10.3"]
+</pre>
+  <figcaption>Figure 7.4.5 — Choosing a training configuration from the memory budget outward.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> start from arithmetic, not from frameworks. If the 16-bytes-per-parameter budget plus activations fits, keep it simple. If it does not, first ask whether you need to update all parameters at all; then try trading compute for memory (activation checkpointing); then shard. Each step down the chart adds communication and operational complexity, so take the first branch that works.</p>
+</section>
+
+<section id="mistakes">
+  <h2>12. Common Mistakes and Production Failures</h2>
+  <ul>
+    <li><strong>Timing without synchronising.</strong> Measuring a step with <code>time.time()</code> and no <code>torch.cuda.synchronize()</code> reports launch time and produces impossible throughput numbers.</li>
+    <li><strong>Hidden host syncs in the loop.</strong> <code>loss.item()</code> every step, logging tensors, Python <code>if</code> on tensor values, or <code>.cpu()</code> calls inside the model stall the GPU queue. The profiler shows <code>cudaStreamSynchronize</code>.</li>
+    <li><strong>GPU starvation by data loading.</strong> <code>num_workers=0</code>, no pinned memory, tokenising on the fly in the main process. Symptom: GPU utilisation oscillating between 0% and 100%.</li>
+    <li><strong>Forgetting <code>model.eval()</code> / <code>torch.no_grad()</code> during evaluation.</strong> Dropout stays active (noisy metrics) and activations are stored (OOM during evaluation).</li>
+    <li><strong>Saving only weights</strong> and "resuming" with a fresh optimizer and schedule: the warmup restarts, Adam's moments are zero, and the loss spikes.</li>
+    <li><strong>Non-atomic checkpoint writes</strong>: a preemption during <code>torch.save</code> leaves a truncated file over the only good checkpoint.</li>
+    <li><strong>Clipping before unscaling</strong> with FP16: the norm includes the loss scale, so clipping triggers on every step and effectively shrinks the learning rate by orders of magnitude.</li>
+    <li><strong>Accumulating loss in BF16</strong> or summing metrics in low precision: values stop changing once the sum is large. Keep reductions and metrics in FP32.</li>
+    <li><strong>Gradient accumulation without dividing the loss</strong> by the number of micro-batches: the effective learning rate is multiplied by k.</li>
+    <li><strong>Different data on DDP ranks not shuffled per epoch</strong> (missing <code>sampler.set_epoch</code>) or, worse, identical data on every rank (no <code>DistributedSampler</code>): N GPUs do the work of one.</li>
+    <li><strong>Treating <code>nvidia-smi</code> "volatile GPU-util" as efficiency.</strong> It measures whether any kernel was running, not how well it used the chip; a memory-bound kernel at 100% "utilisation" may use 2% of FLOPs. Track MFU and tokens/s instead.</li>
+    <li><strong>Selecting on the test set</strong>: early stopping or hyperparameter search on test data, then reporting test accuracy. The number is optimistically biased.</li>
+    <li><strong>Declaring victory on a 0.3-point gain</strong> from one seed on a 2,000-example test set (see §7.6).</li>
+  </ul>
+</section>
+
+<section id="production">
+  <h2>13. Production Concerns</h2>
+  <h3>13.1 Performance</h3>
+  <p>Work through a fixed checklist: BF16 autocast on; TF32 enabled for any FP32 matmuls; fused attention (<code>scaled_dot_product_attention</code>) and fused AdamW; dimensions multiples of 64 (vocabulary padding); enough DataLoader workers with pinned memory; <code>torch.compile</code> tried and measured; batch large enough for high arithmetic intensity; no host syncs in the loop. Measure tokens/s and MFU before and after each change, with the profiler as the arbiter.</p>
+  <h3>13.2 Monitoring a training run</h3>
+  <ul>
+    <li>Training and validation loss, perplexity, and task metrics per checkpoint.</li>
+    <li>Gradient norm (pre-clipping): spikes precede loss divergence; persistent clipping means the learning rate may be too high.</li>
+    <li>Learning rate (to verify the schedule), loss scale (FP16), and fraction of skipped steps.</li>
+    <li>Throughput (tokens/s), MFU, step time distribution, data-loader wait time.</li>
+    <li>GPU memory peak (<code>max_memory_allocated</code>), temperature, ECC errors, NCCL timeouts, Xid errors from the driver.</li>
+  </ul>
+  <h3>13.3 Reliability</h3>
+  <p>Assume failure: atomic checkpoints at the Young interval (§6.6), automatic restart on failure (Kubernetes Job with backoff, Slurm requeue, or TorchElastic via <code>torchrun --max-restarts</code>), health checks that drain bad nodes, and alerting on stalled progress (no step logged in N minutes) rather than only on process death, because NCCL hangs leave processes alive but stuck. Set <code>NCCL</code>/process-group timeouts so hangs become crashes that trigger restarts.</p>
+  <h3>13.4 Cost</h3>
+  <p>Estimate before running (6ND, 16 bytes/param), track GPU-hours per experiment, kill runs early when validation curves are clearly worse than a baseline, use spot/preemptible capacity only with frequent checkpoints, and prefer smaller-scale ablations to choose hyperparameters before the expensive run. Cluster-level cost management is covered in <a href="p10-03-ai-infrastructure-gpus.html">Chapter 10.3</a>.</p>
+  <h3>13.5 Security</h3>
+  <p><code>torch.load</code> on an untrusted file is remote code execution via pickle: use <code>weights_only=True</code> or safetensors for anything downloaded. Treat training data as sensitive (PII, licences); restrict checkpoint buckets, because weights can memorise and leak training data. Pin and scan container images for training jobs as you would any production workload.</p>
+  <h3>13.6 Maintainability</h3>
+  <p>Configuration as code (one YAML or dataclass per run, logged with the run), an experiment tracker (MLflow, Weights &amp; Biases) recording code SHA, data version, environment and metrics, and evaluation suites versioned alongside the model. A training run should be reproducible from its tracked metadata by someone who was not there.</p>
+</section>
+
+<section id="exercises">
+  <h2>14. Exercises</h2>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 1 · Beginner — Place kernels on the roofline</p>
+    <p>On an H200 (989 TFLOP/s BF16 dense, 4.8 TB/s), compute the attainable throughput and say whether each is compute- or bandwidth-bound: (a) a GELU applied to a BF16 tensor (assume 8 FLOPs per element, read and write 2 bytes each); (b) a (16 × 8,192) by (8,192 × 8,192) BF16 matmul; (c) a (2,048 × 8,192) by (8,192 × 8,192) BF16 matmul.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>The ridge is 989 / 4.8 ≈ 206 FLOP/byte.</p>
+      <p>(a) I = 8 / 4 = 2 FLOP/byte. Attainable = 2 × 4.8 = 9.6 TFLOP/s: bandwidth-bound (about 1% of peak). Fusing it into the preceding matmul's epilogue removes its memory traffic entirely, which is what <code>torch.compile</code> and fused kernels do.</p>
+      <p>(b) FLOPs = 2 × 16 × 8,192 × 8,192 = 2.15 × 10⁹. Bytes = 2 × (16 × 8,192 + 8,192² + 16 × 8,192) = 2 × (131,072 + 67,108,864 + 131,072) ≈ 134.7 MB. I ≈ 15.9. Attainable ≈ 15.9 × 4.8 ≈ 76 TFLOP/s: bandwidth-bound. Time is set by reading the 134 MB weight: 134.7 MB / 4.8 TB/s ≈ 28 µs.</p>
+      <p>(c) FLOPs = 2 × 2,048 × 8,192² = 2.75 × 10¹¹. Bytes = 2 × (2,048 × 8,192 × 2 + 8,192²) = 2 × (33.6M + 67.1M) ≈ 201 MB. I ≈ 1,365. Compute-bound: 989 TFLOP/s; time ≈ 0.28 ms.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 2 · Intermediate — Memory budget for full fine-tuning</p>
+    <p>You want to fully fine-tune a 13B-parameter model (40 layers, h = 5,120) with sequence length 4,096, micro-batch 1, BF16 mixed precision, AdamW, FlashAttention. (a) Estimate memory without activation checkpointing. (b) With full activation checkpointing. (c) What is the minimum number of 80 GB GPUs with FSDP (states sharded evenly), assuming activations are per-GPU and 10 GB per GPU of overhead?</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>(a) States: 16 × 13 × 10⁹ = 208 GB. Activations: 34 × 4,096 × 1 × 5,120 × 40 = 28.5 GB. Total ≈ 237 GB.</p>
+      <p>(b) Activations with checkpointing: 2 × 4,096 × 5,120 × 40 = 1.68 GB (plus one layer's full activations during recompute, 34 × 4,096 × 5,120 ≈ 0.71 GB). Total ≈ 210 GB.</p>
+      <p>(c) Per GPU with checkpointing: 208/N + 2.4 + 10 ≤ 80 → 208/N ≤ 67.6 → N ≥ 3.08, so <strong>4 GPUs</strong> (52 GB of states each, ~64 GB total). Without checkpointing: 208/N + 28.5 + 10 ≤ 80 → N ≥ 5.01 → 6 GPUs, so in practice 8 (one node). In practice choose 8 GPUs with checkpointing off if throughput matters, since recomputation costs ~33%, or LoRA on one GPU if full fine-tuning is not required.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 3 · Intermediate — Cost a training run</p>
+    <p>Your team proposes continued pre-training of a 7B model on 200B domain tokens on 64 H100s. Assume 40% MFU and $2.50 per GPU-hour. (a) Total FLOPs. (b) Wall-clock days. (c) Cost. (d) What happens to (b) and (c) if a data-loading bug halves MFU and nobody notices for the whole run?</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>(a) C = 6 × 7 × 10⁹ × 2 × 10¹¹ = 8.4 × 10²¹ FLOPs.</p>
+      <p>(b) Effective throughput = 64 × 989 × 10¹² × 0.40 = 2.53 × 10¹⁶ FLOP/s. t = 8.4 × 10²¹ / 2.53 × 10¹⁶ = 3.32 × 10⁵ s ≈ <strong>3.8 days</strong>.</p>
+      <p>(c) GPU-hours = 64 × 3.32 × 10⁵ / 3,600 ≈ 5,900; cost ≈ <strong>$14,750</strong>. <span class="tag illus">Illustrative</span></p>
+      <p>(d) At 20% MFU both double: 7.7 days and ≈ $29,500. This is why throughput (tokens/s, MFU) is a first-day metric: measure it in the first hour against the plan and stop the run if it is off.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 4 · Intermediate — Debug an FP16 NaN</p>
+    <p>A colleague trains in FP16 on a T4 with <code>GradScaler</code>. After 3,000 steps the loss becomes NaN and stays NaN. The log shows the loss scale has been falling steadily from 65,536 to 1. List the likely causes in order, and how you would confirm each.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>A falling scale means the scaler keeps finding inf/NaN gradients and halving. When it reaches 1 and gradients still overflow, the problem is not underflow but genuine overflow or NaN in the forward pass.</p>
+      <ol>
+        <li><strong>Activation overflow</strong> beyond 65,504 in FP16, typically attention logits or an MLP output growing over training. Confirm with forward hooks logging max absolute activation per layer; fix with BF16 (if hardware allows), keeping that op in FP32, QK-normalisation, or lower learning rate.</li>
+        <li><strong>Learning rate too high / divergence</strong>: the gradient norm log shows growth before the NaN. Lower the peak LR, lengthen warmup, ensure clipping happens after <code>unscale_</code>.</li>
+        <li><strong>Numerically unsafe custom ops</strong>: a hand-written softmax without max-subtraction, <code>log(0)</code>, division by a variance without epsilon. Run with <code>torch.autograd.set_detect_anomaly(True)</code> for a few steps to find the first op producing NaN.</li>
+        <li><strong>Bad data</strong>: a batch with extreme values or empty sequences (fully masked rows give 0/0). Log the batch indices at the failing step and replay them.</li>
+      </ol>
+      <p>Recovery: restart from the last checkpoint before divergence with the fix, not from the NaN checkpoint (which is why you keep several checkpoints).</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 5 · Advanced — Make DDP scale</p>
+    <p>A 3B-parameter model trains with DDP on 8 GPUs in one node at 0.9 s/step. Moving to 4 nodes (32 GPUs, 400 Gb/s per GPU between nodes) with the same per-GPU micro-batch gives 1.6 s/step. Explain the slowdown quantitatively and propose three fixes.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>Gradients: 3B × 2 bytes (BF16) = 6 GB per step. Inside one node over NVLink (~450 GB/s per direction): 2 × 7/8 × 6 GB / 450 GB/s ≈ 23 ms, easily hidden behind backward. Across nodes the ring's slowest links are the 50 GB/s NICs: 2 × 31/32 × 6 GB / 50 GB/s ≈ 233 ms in a flat ring; with NCCL's hierarchical/tree algorithms somewhat better, but still several hundred milliseconds of exposed communication once it exceeds the backward time available for overlap, plus straggler effects with 4× more ranks. That accounts for a large part of the 0.7 s increase. <span class="tag illus">Illustrative</span></p>
+      <p>Fixes: (1) <strong>increase work per communication</strong>: gradient accumulation with <code>no_sync()</code> on all but the last micro-batch, so one all-reduce serves several micro-batches (re-tune the learning rate for the larger global batch); (2) <strong>reduce bytes</strong>: all-reduce in BF16 rather than FP32 if not already, or use FSDP/hybrid sharding (shard within a node, replicate across nodes, <code>HYBRID_SHARD</code>), so the cross-node traffic is only the inter-node replica reduction; (3) <strong>improve overlap and network</strong>: tune DDP bucket size, verify GPUDirect RDMA is active and NCCL is using the InfiniBand transport rather than TCP (check <code>NCCL_DEBUG=INFO</code> logs), and ensure the topology gives each GPU its own NIC.</p>
+    </div></details>
+  </div>
+</section>
+
+<section id="interview">
+  <h2>15. Interview Questions</h2>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> What does it mean for a kernel to be memory-bound, and how do you tell?</summary><div>
+    <p>A kernel is memory-bound when its arithmetic intensity (FLOPs per byte moved to and from HBM) is below the GPU's ridge point (peak FLOP/s divided by bandwidth, about 295 on an H100 for BF16). It then runs at bandwidth × intensity, and adding compute capability would not help; only moving fewer bytes would. Element-wise ops, normalisations, softmax and batch-1 matrix-vector products are memory-bound; large matmuls are compute-bound. To tell: compute the intensity analytically; or in the profiler (Nsight Compute) compare achieved DRAM bandwidth to peak versus achieved FLOP/s to peak. Fixes for memory-bound work are fusion (one read, one write), lower precision (fewer bytes), and batching (more FLOPs per byte of weights).</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> BF16 versus FP16: why did BF16 become the default for training?</summary><div>
+    <p>Both are 16 bits. FP16 has 5 exponent and 10 mantissa bits: more precision, but a maximum of 65,504 and poor representation of very small numbers, so activations can overflow and gradients underflow, requiring dynamic loss scaling and occasionally skipping steps. BF16 has 8 exponent bits, the same range as FP32, and only 7 mantissa bits. Neural network training is robust to low per-operation precision as long as accumulations and master weights are kept in FP32, but it is fragile to overflow. BF16 therefore removes the main failure mode, removes loss scaling, and makes conversion to and from FP32 trivial (truncate the mantissa). FP16 remains relevant on hardware without BF16 support and in some inference settings.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> How much GPU memory does it take to train a 7B model with Adam, and how would you fit it on 80 GB GPUs?</summary><div>
+    <p>With mixed precision and AdamW, model states cost about 16 bytes per parameter: 2 for BF16 weights, 2 for gradients, and 12 for FP32 master weights plus Adam's two moments, so 112 GB. Activations add roughly 34 × sequence × batch × hidden bytes per layer with FlashAttention, about 18 GB for 32 layers at 4,096 tokens and micro-batch 1. That is ~130 GB, too much for one 80 GB GPU. Options, in order of preference depending on goal: if full fine-tuning is not required, LoRA (only adapter parameters carry optimizer state); shard states with FSDP/ZeRO-3 across 8 GPUs (14 GB each); activation checkpointing to cut activations to ~1 GB at 33% more compute; 8-bit or paged optimizers; CPU offload of optimizer state as a last resort since PCIe is slow.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> Derive the 6ND rule and say when it is inaccurate.</summary><div>
+    <p>Each parameter participates in one multiply-add per token in the forward pass, 2 FLOPs. In backward, each weight matrix is used for two products, one propagating the gradient to the layer input and one computing the weight gradient, so 4 FLOPs. Total 6 per parameter per token, hence 6ND for D tokens. It ignores attention-score FLOPs that grow with context length (non-negligible when sequence length is comparable to a few times the hidden size, e.g. long-context training), activation recomputation (adds ~2ND with full checkpointing), embedding lookups (no FLOPs although the parameters count), and for mixture-of-experts models N must be the active parameters per token, not the total. It is a budget for useful work; real time divides by achieved MFU.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> Explain DDP versus FSDP and when you would choose each.</summary><div>
+    <p>DDP replicates the full model, gradients and optimizer state on every GPU, splits the data, and all-reduces gradients during backward with bucketed overlap. It is simple and communication-efficient (about 2× gradient size per step per GPU regardless of GPU count) but requires the full training state to fit on each GPU. FSDP shards parameters, gradients and optimizer state across GPUs; before each block's forward and backward it all-gathers that block's parameters and frees them afterwards, and gradients are reduce-scattered. Memory per GPU falls roughly linearly with GPU count, at about 1.5× DDP's communication, which must overlap with compute. Choose DDP when the state fits and you want speed; FSDP when it does not, typically for models above a few billion parameters with full fine-tuning or pre-training. Hybrid sharding (shard inside a node, replicate across nodes) combines FSDP's memory savings with DDP-like cross-node traffic.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Coding</span> Write the core of a mixed-precision training step with gradient accumulation and clipping.</summary><div>
+<pre><code class="language-python">scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)    # no-op for BF16
+for step in range(max_steps):
+    for g in opt.param_groups:
+        g["lr"] = lr_at(step)
+    for micro in range(accum):
+        x, y = next(batches)
+        x, y = x.cuda(non_blocking=True), y.cuda(non_blocking=True)
+        with torch.autocast("cuda", dtype=torch.float16 if use_fp16 else torch.bfloat16):
+            loss = loss_fn(model(x), y) / accum         # average over micro-batches
+        scaler.scale(loss).backward()                   # grads accumulate in .grad
+    scaler.unscale_(opt)                                # true gradient magnitudes
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    scaler.step(opt)                                    # skips the step if grads have inf/NaN
+    scaler.update()
+    opt.zero_grad(set_to_none=True)
+</code></pre>
+    <p>Points to make: autocast wraps only forward and loss; dividing by <code>accum</code>; unscale before clipping; <code>set_to_none=True</code> saves a memset and memory; under DDP, wrap all but the last micro-batch in <code>model.no_sync()</code>.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> GPU utilisation on your training job hovers around 40% and the job is slower than planned. Walk through your investigation.</summary><div>
+    <p>First, measure properly: tokens/s and MFU from synchronised timings, since nvidia-smi utilisation is coarse. Then take a profiler trace with a schedule that skips warm-up steps. Look for (1) GPU idle gaps at the start of each step: data-loader starvation, confirmed by timing <code>next(iterator)</code>; fix with more workers, pinned memory, pre-tokenised memmap data, faster storage. (2) <code>cudaStreamSynchronize</code> or memcpy inside the step: hidden host syncs (<code>.item()</code>, logging, CPU tensors created inside forward). (3) Many tiny kernels with gaps between them: launch-bound; try <code>torch.compile</code>, larger batches, CUDA graphs. (4) Long element-wise kernels relative to matmuls: memory-bound ops to fuse. (5) In multi-GPU runs, exposed NCCL time after backward: communication not overlapped; check bucket sizes, interconnect, use accumulation. Fix the largest gap first, re-measure, repeat. Also check basics: BF16 actually enabled, TF32 enabled, dimensions aligned to multiples of 8/64.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> At step 41,000 of a long run, loss spikes from 2.1 to 7 and then slowly recovers to 2.4. What happened and what do you do?</summary><div>
+    <p>A loss spike: typically a large gradient from a bad or unusual batch combined with an optimizer state (Adam's v) that underestimates gradient variance, producing an oversized update; often preceded by growing gradient norm or attention-logit magnitudes. Response: check the gradient-norm and loss-scale logs around the spike, identify the batch (log data indices), and inspect it for corrupted or degenerate data. Operationally, roll back to a checkpoint a few hundred steps before the spike and resume, optionally skipping the offending batches and/or lowering the learning rate; this is what large training logbooks such as OPT's describe. Preventive measures: gradient clipping, lower β₂ (0.95), longer warmup, QK-normalisation or logit capping, z-loss on output logits, data filtering, and automated spike detection that triggers rollback. Keeping several checkpoints rather than only the latest is what makes rollback possible.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> How do you make a training run reproducible, and why is bitwise reproducibility hard on GPUs?</summary><div>
+    <p>Record everything that defines the run: code commit, data snapshot, config, container image digest, library versions, GPU type and count, seeds. That gives experiment reproducibility, and with multiple seeds, statistical reproducibility, which is what decisions need. Bitwise reproducibility is hard because floating-point addition is not associative and many GPU kernels (atomics in reductions, autotuned cuDNN algorithm choice, split-K matmuls) do not fix the order of operations, and because different GPU counts change reduction order in all-reduce. To get it for debugging: seed Python/NumPy/torch and DataLoader workers, set <code>torch.use_deterministic_algorithms(True)</code>, <code>CUBLAS_WORKSPACE_CONFIG=:4096:8</code>, disable <code>cudnn.benchmark</code>, and keep hardware and versions fixed, accepting a slowdown.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> A new model beats the current one by 0.6 points of accuracy on your 3,000-example test set. Product wants to ship. What do you check?</summary><div>
+    <p>Whether the difference is real and whether the evaluation is valid. Statistically: a single model's 95% interval at ~85% accuracy with n = 3,000 is about ±1.3 points, so compare the two models with a paired bootstrap or McNemar's test on per-example correctness, and check variance across training seeds; 0.6 points may be noise. Validity: was the test set used for checkpoint selection or hyperparameter tuning (then it is a validation set and the estimate is biased)? Any leakage or duplicates between train and test? Does the test distribution match production traffic, and do segment-level metrics (important customers, languages, rare classes) improve or regress? Then check operational metrics: latency, memory, cost per request, calibration. Finally, confirm with an online A/B test or shadow deployment before full rollout.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> What does <code>torch.compile</code> do, and when would you not use it?</summary><div>
+    <p>TorchDynamo captures PyTorch operations from Python bytecode into graphs, guarded by checks on shapes and types; AOTAutograd traces the backward; TorchInductor fuses element-wise and reduction ops and generates Triton GPU kernels, reducing memory traffic and kernel launches; optional CUDA graphs remove launch overhead. It typically speeds training and inference without code changes. Avoid or postpone it when compile time dominates (short jobs, rapid iteration in notebooks), when input shapes vary wildly (recompilation storms unless you mark dynamic dimensions or bucket), when the model is dominated by graph breaks (custom Python logic, unsupported third-party ops), or when debugging numerical issues, where eager mode gives clearer stack traces. Always measure: compile is an optimisation to validate, not a default to assume.</p>
+  </div></details>
+</section>
+
+<section id="knowledge-check">
+  <h2>16. Knowledge Check</h2>
+  <ul class="takeaways">
+    <li>GPUs hide latency with thousands of threads in 32-wide warps; Tensor Cores deliver an order of magnitude more FLOP/s than scalar cores, but only for low-precision matmuls.</li>
+    <li>Arithmetic intensity versus the ridge point (≈ 295 FLOP/byte on H100 BF16) tells you whether work is compute- or bandwidth-bound; batching and fusion raise intensity.</li>
+    <li>BF16 has FP32's range and 8 bits of precision; mixed precision keeps master weights, optimizer state and reductions in FP32. FP16 needs dynamic loss scaling.</li>
+    <li>A training step must not wait on data or host syncs; time it with synchronisation, profile it with a schedule.</li>
+    <li>Warmup then cosine (or WSD) decay; clip gradients; accumulate to emulate large batches; early-stop fine-tuning on validation, never test.</li>
+    <li>Checkpoints must capture weights, optimizer, schedule, scaler, RNG and data position, written atomically, at roughly √(2 × write time × MTBF).</li>
+    <li>Training memory ≈ 16 bytes/param + activations; compute ≈ 6ND FLOPs; time ≈ 6ND / (GPUs × peak × MFU).</li>
+    <li>DDP replicates and all-reduces gradients (≈ 2× gradient bytes per GPU per step); FSDP shards everything at ~1.5× the communication.</li>
+  </ul>
+
+  <div class="quiz" data-answer="b">
+    <p class="q">A kernel performs 4 FLOPs per byte of HBM traffic on a GPU with 1,000 TFLOP/s peak and 4 TB/s bandwidth. What limits it, and at what throughput?</p>
+    <ol>
+      <li data-k="a">Compute; 1,000 TFLOP/s</li>
+      <li data-k="b">Bandwidth; 16 TFLOP/s</li>
+      <li data-k="c">Bandwidth; 250 TFLOP/s</li>
+      <li data-k="d">Compute; 4 TFLOP/s</li>
+    </ol>
+    <div class="explain">The ridge is 1,000 / 4 = 250 FLOP/byte. With I = 4 the kernel is bandwidth-bound at 4 × 4 TB/s = 16 TFLOP/s.</div>
+  </div>
+
+  <div class="quiz" data-answer="c">
+    <p class="q">Why does BF16 training usually not need loss scaling while FP16 does?</p>
+    <ol>
+      <li data-k="a">BF16 has more mantissa bits than FP16</li>
+      <li data-k="b">BF16 gradients are computed in FP32</li>
+      <li data-k="c">BF16 has 8 exponent bits, the same range as FP32, so small gradients do not underflow</li>
+      <li data-k="d">BF16 is only used for the forward pass</li>
+    </ol>
+    <div class="explain">Loss scaling exists to lift tiny gradients above FP16's small-number limit. BF16 shares FP32's exponent range; it actually has fewer mantissa bits (7) than FP16 (10).</div>
+  </div>
+
+  <div class="quiz" data-answer="d">
+    <p class="q">Roughly how much memory do weights, gradients and AdamW states need for a 3B-parameter model in standard mixed-precision training?</p>
+    <ol>
+      <li data-k="a">6 GB</li>
+      <li data-k="b">12 GB</li>
+      <li data-k="c">24 GB</li>
+      <li data-k="d">48 GB</li>
+    </ol>
+    <div class="explain">16 bytes per parameter × 3 × 10⁹ = 48 GB, before activations.</div>
+  </div>
+
+  <div class="quiz" data-answer="a">
+    <p class="q">Approximately how many FLOPs does it take to train a 2B-parameter model on 100B tokens?</p>
+    <ol>
+      <li data-k="a">1.2 × 10²¹</li>
+      <li data-k="b">2 × 10²⁰</li>
+      <li data-k="c">6 × 10¹⁹</li>
+      <li data-k="d">1.2 × 10²³</li>
+    </ol>
+    <div class="explain">6 × 2 × 10⁹ × 10¹¹ = 1.2 × 10²¹.</div>
+  </div>
+
+  <div class="quiz" data-answer="b">
+    <p class="q">You measure a training step with <code>time.time()</code> before and after, without synchronising, and get 2 ms for a model you expected to take 300 ms. Most likely explanation?</p>
+    <ol>
+      <li data-k="a">torch.compile made it 150× faster</li>
+      <li data-k="b">CUDA execution is asynchronous; you measured kernel launch time, not execution</li>
+      <li data-k="c">The GPU cached the result of the previous step</li>
+      <li data-k="d">Mixed precision skipped the backward pass</li>
+    </ol>
+    <div class="explain">Kernel launches return immediately. Call <code>torch.cuda.synchronize()</code> before reading the clock, or use CUDA events.</div>
+  </div>
+
+  <div class="quiz" data-answer="c">
+    <p class="q">Which item is NOT required in a checkpoint for an exact resume?</p>
+    <ol>
+      <li data-k="a">Optimizer state (Adam moments)</li>
+      <li data-k="b">Learning-rate schedule position / step</li>
+      <li data-k="c">The activations of the last batch</li>
+      <li data-k="d">RNG states</li>
+    </ol>
+    <div class="explain">Activations are recomputed by the next forward pass. Optimizer, step and RNG state are all needed to continue on the same trajectory.</div>
+  </div>
+
+  <div class="quiz" data-answer="d">
+    <p class="q">In a ring all-reduce over N GPUs, how much data does each GPU send for a buffer of size S?</p>
+    <ol>
+      <li data-k="a">S / N</li>
+      <li data-k="b">S</li>
+      <li data-k="c">N × S</li>
+      <li data-k="d">2(N − 1)/N × S</li>
+    </ol>
+    <div class="explain">Reduce-scatter and all-gather each move (N − 1)/N of the buffer per GPU, totalling 2(N − 1)/N × S, which approaches 2S independently of N.</div>
+  </div>
+</section>
+
+<section id="further-reading">
+  <h2>17. Further Reading</h2>
+  <ul class="refs">
+    <li><span class="ref-kind">Docs</span> <a href="https://docs.nvidia.com/cuda/cuda-c-programming-guide/">NVIDIA CUDA C++ Programming Guide</a> — SIMT model, memory hierarchy</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://docs.nvidia.com/deeplearning/performance/index.html">NVIDIA Deep Learning Performance Guide</a> — matmul shapes, Tensor Cores, arithmetic intensity</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://pytorch.org/docs/stable/amp.html">PyTorch Automatic Mixed Precision</a> and <a href="https://pytorch.org/docs/stable/notes/randomness.html">Reproducibility notes</a></li>
+    <li><span class="ref-kind">Docs</span> <a href="https://pytorch.org/tutorials/intermediate/torch_compile_tutorial.html">torch.compile tutorial</a> and <a href="https://pytorch.org/tutorials/recipes/recipes/profiler_recipe.html">PyTorch profiler recipe</a></li>
+    <li><span class="ref-kind">Docs</span> <a href="https://pytorch.org/tutorials/intermediate/ddp_tutorial.html">Getting Started with Distributed Data Parallel</a> and <a href="https://pytorch.org/tutorials/intermediate/FSDP_tutorial.html">FSDP tutorial</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/1710.03740">Micikevicius et al., "Mixed Precision Training" (2017)</a> and <a href="https://arxiv.org/abs/2209.05433">"FP8 Formats for Deep Learning" (2022)</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/1910.02054">Rajbhandari et al., "ZeRO: Memory Optimizations Toward Training Trillion Parameter Models" (2019)</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/2205.05198">Korthikanti et al., "Reducing Activation Recomputation in Large Transformer Models" (2022)</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/2001.08361">Kaplan et al., "Scaling Laws for Neural Language Models" (2020)</a> and <a href="https://arxiv.org/abs/2203.15556">Hoffmann et al., "Training Compute-Optimal Large Language Models" (2022)</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/1706.02677">Goyal et al., "Accurate, Large Minibatch SGD: Training ImageNet in 1 Hour" (2017)</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://dl.acm.org/doi/10.1145/1498765.1498785">Williams, Waterman &amp; Patterson, "Roofline: An Insightful Visual Performance Model for Multicore Architectures", CACM 2009</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/2407.21783">Llama Team, "The Llama 3 Herd of Models" (2024)</a> — infrastructure, parallelism and reliability sections</li>
+    <li><span class="ref-kind">Book</span> <a href="https://d2l.ai/chapter_computational-performance/index.html">Dive into Deep Learning, ch. 13: Computational Performance</a></li>
+    <li><span class="ref-kind">Blog</span> <a href="https://horace.io/brrr_intro.html">Horace He, "Making Deep Learning Go Brrrr From First Principles"</a></li>
+    <li><span class="ref-kind">Book</span> <a href="https://jax-ml.github.io/scaling-book/">"How to Scale Your Model" (Google DeepMind, JAX scaling book)</a> — rooflines, sharding and communication at scale</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://www.nvidia.com/en-us/data-center/h100/">NVIDIA H100</a>, <a href="https://www.nvidia.com/en-us/data-center/h200/">H200</a> and <a href="https://www.nvidia.com/en-us/data-center/dgx-b200/">DGX B200</a> product pages — current specifications</li>
+  </ul>
+  <p>Next: <a href="p8-01-llm-foundations.html">Part 8</a> applies these foundations to large language models; <a href="p10-03-ai-infrastructure-gpus.html">Chapter 10.3</a> scales them to clusters, Kubernetes GPU scheduling, inference optimisation and cost management.</p>
+</section>
+
 </article>
 <script src="../assets/js/toc.js"></script>
 <script src="../assets/js/widgets.js"></script>
