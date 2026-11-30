@@ -4,20 +4,2164 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Capstone: Secure Microservices Architecture — AI-Era Software Engineering</title>
-<meta name="description" content="Planned chapter: not yet written.">
+<meta name="description" content="Capstone: build a zero-trust microservices platform with OIDC at the edge, RFC 8693 token exchange, mesh mTLS with SPIFFE identities, OPA policies, Vault dynamic database credentials, signed images with SBOM and provenance enforced at admission, tamper-evident audit logs, a STRIDE threat model and security testing in CI.">
 <link rel="stylesheet" href="../assets/css/book.css">
 <script src="../assets/js/theme-init.js"></script>
 </head>
-<body data-chapter="p13-05-secure-microservices" data-root=".." data-status="planned">
+<body data-chapter="p13-05-secure-microservices" data-root="..">
 <article class="chapter" id="content">
+
 <header class="chapter-head">
-  <p class="eyebrow">Part 13 — Advanced Engineering Capstone Projects</p>
+  <p class="eyebrow">Part 13 · Chapter 5 · Capstone</p>
   <h1>Capstone: Secure Microservices Architecture</h1>
-  <p class="lede">This chapter is planned but not yet written.</p>
+  <p class="lede">You will build a payments platform in which no request is trusted because of where it comes from. Every hop proves who the user is, which service is acting for them and which workload is calling. Every decision is made by a reviewed policy, every secret expires within hours, every image in the cluster is signed by your pipeline, and every security-relevant action leaves a tamper-evident record. The chapter turns the security chapters of this book into one system you could defend in front of an auditor and an attacker.</p>
+  <ul class="chapter-meta">
+    <li><strong>Prerequisites:</strong> <a href="p11-01-security-foundations-owasp.html">security foundations and OWASP</a>, <a href="p11-02-identity-oauth-oidc-jwt.html">OAuth 2.0, OIDC and JWT</a>, <a href="p11-03-appsec-vulnerabilities.html">application vulnerabilities</a>, <a href="p11-04-crypto-cloud-supply-chain.html">cryptography, cloud and supply-chain security</a>, <a href="p12-02-docker-kubernetes-helm.html">Docker, Kubernetes and Helm</a>, <a href="p12-03-cicd-gitops-terraform.html">CI/CD and GitOps</a>, <a href="p2-08-microservices-resilience.html">microservices and resilience</a>.</li>
+    <li><strong>You will be able to:</strong> design a zero-trust request path from browser to database; implement RFC 8693 token exchange in Spring Security 7 with Keycloak; verify delegated tokens and workload identity in Go; enforce mTLS and service-to-service allow-lists with Istio; write and test OPA policies; issue and rotate dynamic database credentials with Vault; sign images, attach SBOM and provenance and reject anything unsigned at admission; build a tamper-evident audit log; produce a STRIDE threat model; and wire security tests into CI.</li>
+  </ul>
 </header>
-<section id="planned">
-  <div class="callout note"><p class="callout-title">Coming later</p><p>The chapter will follow the same 17-section structure as the rest of the book. Until then, use the <a href="references.html">Reference Library</a> for this topic, and see the <a href="roadmap.html">12-month roadmap</a> for where it fits in the study plan.</p></div>
+
+<section id="introduction">
+  <h2>1. Introduction: Assume the Network Is Hostile</h2>
+  <p>The company in this capstone is <strong>Meridian Payments</strong> <span class="tag illus">Illustrative</span>, a regulated payments provider. Customers and their delegates (an accountant, a finance employee) move money from accounts through a web app and an API. Behind the edge are four services: <code>accounts-service</code> and <code>payments-service</code> (Spring Boot), <code>ledger-service</code> (Go, the double-entry book of record) and <code>notification-service</code> (Python). They run on Kubernetes, talk over HTTP and Kafka, and store data in PostgreSQL.</p>
+  <p>The previous architecture was typical: a gateway validated the user's token, and behind it services trusted each other because they were "inside". One compromised dependency in the notification service, the security review found, could have called the ledger directly and posted money, because the ledger accepted any request from the cluster network. That is the problem zero trust addresses. The principles, as NIST SP 800-207 frames them, are that no implicit trust is granted based on network location, that every access is authenticated and authorised per request, and that access is least-privilege and continuously evaluated.</p>
+  <p>In practice that means seven controls, each of which gets a section of code in this chapter:</p>
+  <ol>
+    <li><strong>User identity at the edge:</strong> OIDC with Keycloak (or the authorization server now inside Spring Security 7), short-lived access tokens with a specific audience, step-up MFA for risky actions.</li>
+    <li><strong>Delegated identity between services:</strong> RFC 8693 token exchange. The ledger receives a token that says "user u-1, acting through payments-service, may post", valid for minutes and useless anywhere else.</li>
+    <li><strong>Workload identity and encryption:</strong> mutual TLS between every pod via a service mesh, with SPIFFE identities and an explicit allow-list of which workload may call which.</li>
+    <li><strong>Fine-grained authorisation:</strong> policies as code in OPA (with Cedar as an alternative), tested like any other code, deciding "may this user pay 5,000 EUR from this account now?".</li>
+    <li><strong>Secrets that expire:</strong> Vault issues each pod its own database user, valid for an hour, rotated without restarts.</li>
+    <li><strong>Supply-chain integrity:</strong> SBOM, Sigstore signatures and SLSA provenance on every image, and an admission controller that rejects anything else.</li>
+    <li><strong>Accountability:</strong> structured, tamper-evident audit logs that answer "who did what, through which service, with which token".</li>
+  </ol>
+
+  <div class="bridge">
+    <h4>Bridging from Java &amp; Spring Boot</h4>
+    <dl>
+      <dt>What you already know</dt><dd>You have configured <code>spring-boot-starter-oauth2-resource-server</code> with an issuer URI, written <code>@PreAuthorize</code> expressions, propagated a bearer token to a downstream call with an interceptor, stored database passwords in Kubernetes Secrets or a config server, built images with Jib or a Dockerfile, and run OWASP Dependency-Check in a pipeline.</dd>
+      <dt>Why that is not enough</dt><dd>Forwarding the user's token to every downstream service means any service that receives it can replay it against any other service that accepts the same audience: a stolen token is a skeleton key. <code>@PreAuthorize("hasRole('ADMIN')")</code> cannot express "owner or delegate, below the limit, with MFA in the last five minutes" in a way that risk teams can review. A database password in a Kubernetes Secret is long-lived, shared by all pods and readable by anyone with namespace access. And signing nothing means the cluster will run whatever image a compromised CI runner pushes.</dd>
+      <dt>The modern approach</dt><dd>Narrow tokens per hop with token exchange; bind service calls to workload identities with mTLS; externalise authorisation to a policy engine with tests and decision logs; replace static secrets with dynamic ones; prove image provenance cryptographically and enforce it at admission; and record security events in an append-only, verifiable log.</dd>
+      <dt>Where Python and Go fit</dt><dd>The ledger is Go: a small, auditable service with few dependencies, verifying tokens with <code>go-oidc</code> and writing a hash-chained audit log. OPA itself is written in Go. The notification service is Python, and the same mesh, token and policy rules apply to it unchanged, which is one of the main arguments for putting these controls in infrastructure and shared libraries rather than in each codebase.</dd>
+      <dt>In production</dt><dd>You operate Keycloak (clustered, with its own database), Istio, OPA sidecars with signed policy bundles, a Vault cluster with Kubernetes auth, a registry with signatures and attestations, Kyverno for admission control, a log pipeline into object-locked storage, and a CI system with SAST, dependency, secret, container and policy scanning.</dd>
+      <dt>Use it when / avoid it when</dt><dd>Use the full design for regulated data, money movement, multi-team platforms and anything an attacker would target. For a small internal tool with one service, the edge OIDC, short-lived secrets and signed images are still cheap and worthwhile, but a mesh, token exchange and a policy engine add more operational weight than risk reduction.</dd>
+    </dl>
+  </div>
 </section>
+
+<section id="history">
+  <h2>2. History: From Perimeters to Zero Trust and Signed Supply Chains</h2>
+  <p><strong>Perimeters and Kerberos.</strong> Enterprise security in the 1990s was a castle: firewalls at the edge, trust inside. Kerberos (MIT, 1980s) already had the right ideas for distributed systems: tickets with lifetimes, mutual authentication and delegation. But most applications relied on the network boundary instead. The perimeter model failed as laptops, cloud services and partners blurred the inside and outside.</p>
+  <p><strong>Zero trust.</strong> John Kindervag at Forrester named "zero trust" around 2010. Google described its internal implementation, BeyondCorp, in a 2014 USENIX <em>;login:</em> article: access decisions based on device and user identity, not network location. NIST published SP 800-207, <em>Zero Trust Architecture</em>, in August 2020, which gave the industry common vocabulary: policy decision points, policy enforcement points and per-request evaluation.</p>
+  <p><strong>Tokens and delegation.</strong> OAuth 2.0 (RFC 6749, 2012) standardised delegated authorisation, JWT (RFC 7519, 2015) a compact signed token format, and OpenID Connect 1.0 (2014) identity on top of OAuth. RFC 8693, OAuth 2.0 Token Exchange (January 2020), defined how a service exchanges one token for another, including the <code>act</code> claim for delegation chains. RFC 9068 (2021) profiled JWT access tokens. Keycloak made standard token exchange officially supported in release 26.2 in 2025 <span class="tag version">Version-sensitive · checked Nov 2026</span>. In Spring, the authorization server project began in 2020 and was merged into Spring Security 7 <span class="tag version">Version-sensitive · checked Nov 2026</span>.</p>
+  <p><strong>Workload identity and meshes.</strong> SPIFFE (Secure Production Identity Framework For Everyone) started in 2017 to give every workload a cryptographic identity of the form <code>spiffe://trust-domain/path</code>, and its reference implementation SPIRE followed. Istio 1.0 (2018) and Linkerd brought automatic mTLS between pods. Istio's ambient mode (sidecar-less) became generally available in 2024.</p>
+  <p><strong>Policy as code.</strong> Open Policy Agent started in 2016 and graduated in the CNCF in 2021. OPA 1.0 (December 2024) made the <code>if</code> and <code>contains</code> keywords mandatory in Rego. AWS open-sourced the Cedar policy language in 2023, designed for fast, analysable authorisation decisions.</p>
+  <p><strong>Secrets.</strong> HashiCorp released Vault in 2015. Its dynamic secrets (credentials created on demand with a lease) changed the question from "how do we protect this password?" to "why does a long-lived password exist at all?".</p>
+  <p><strong>Software supply chain.</strong> The SolarWinds compromise (disclosed December 2020) and the Codecov bash uploader incident (2021) showed attackers targeting build systems instead of production. US Executive Order 14028 (May 2021) pushed SBOMs into procurement. Sigstore launched in 2021 for keyless signing backed by OIDC identities and a transparency log. Google and the OpenSSF published SLSA (Supply-chain Levels for Software Artifacts) in 2021; SLSA 1.0 followed in 2023, and SLSA 1.2 is current <span class="tag version">Version-sensitive · checked Nov 2026</span>. Log4Shell (December 2021) made "which of our services contain this library?" a question that only an SBOM inventory could answer quickly.</p>
+  <p><strong>Threat modelling.</strong> Loren Kohnfelder and Praerit Garg at Microsoft introduced STRIDE in 1999: Spoofing, Tampering, Repudiation, Information disclosure, Denial of service and Elevation of privilege. It remains the most practical checklist for walking a data-flow diagram, and the OWASP Top 10:2025 <span class="tag version">Version-sensitive · checked Nov 2026</span> remains the most practical list of what goes wrong in web applications.</p>
+</section>
+
+<section id="fundamentals">
+  <h2>3. Fundamentals: Requirements and the Building Blocks</h2>
+  <h3>3.1 Functional requirements</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>ID</th><th>Requirement</th></tr></thead>
+    <tbody>
+      <tr><td>FR-1</td><td>Customers sign in with OIDC (authorization code with PKCE) and MFA; API clients use client credentials with private-key JWT authentication</td></tr>
+      <tr><td>FR-2</td><td>Owners and authorised delegates create payments from accounts; payments above a threshold require MFA within the last five minutes (step-up)</td></tr>
+      <tr><td>FR-3</td><td>The ledger accepts postings only from <code>payments-service</code>, only on behalf of a user, only with the <code>ledger:post</code> scope</td></tr>
+      <tr><td>FR-4</td><td>Risk can change limits and rules without a code deployment, through a reviewed policy change</td></tr>
+      <tr><td>FR-5</td><td>Security and compliance can answer, for any posting: which user, which service chain, which token, which policy decision, when</td></tr>
+      <tr><td>FR-6</td><td>Engineers can see, for any running image, its source commit, build workflow, SBOM and vulnerabilities</td></tr>
+    </tbody>
+  </table></div>
+  <h3>3.2 Non-functional and security requirements</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>ID</th><th>Requirement</th></tr></thead>
+    <tbody>
+      <tr><td>SR-1</td><td>No plaintext traffic inside the cluster; mTLS STRICT in all application namespaces</td></tr>
+      <tr><td>SR-2</td><td>Default-deny network and mesh authorisation; every allowed service-to-service call is listed in Git</td></tr>
+      <tr><td>SR-3</td><td>Access tokens live at most 5 minutes; exchanged tokens at most 2 minutes; refresh tokens rotate and are sender-constrained for public clients</td></tr>
+      <tr><td>SR-4</td><td>No static database passwords in any manifest, image or environment variable; credentials expire within 24 hours</td></tr>
+      <tr><td>SR-5</td><td>Only images signed by the release workflow of an approved repository, with an SBOM attestation, run in production namespaces</td></tr>
+      <tr><td>SR-6</td><td>Audit records are append-only, tamper-evident and retained 7 years; an edit or deletion is detectable</td></tr>
+      <tr><td>SR-7</td><td>Authorisation decisions add under 2 ms p99; token exchange adds under 20 ms p99 on a cache miss</td></tr>
+      <tr><td>SR-8</td><td>Critical and high vulnerabilities in reachable code block release; secrets in commits block merge</td></tr>
+    </tbody>
+  </table></div>
+
+  <h3>3.3 Success metrics</h3>
+  <ul>
+    <li>Share of service-to-service calls carrying exchanged (audience-specific) tokens: target 100%, measured from mesh telemetry and token audiences.</li>
+    <li>Mean credential age in production (database users, API keys): target under 12 hours.</li>
+    <li>Admission rejections of unsigned images in production: zero after rollout, because the pipeline never produces them. Any rejection is an incident.</li>
+    <li>Time to answer "where are we running library X version Y?": under 10 minutes from the SBOM index.</li>
+    <li>Mean time from vulnerability disclosure to patched production for criticals: under 72 hours.</li>
+    <li>Threat model coverage: every service and data flow has STRIDE entries reviewed in the last 6 months.</li>
+  </ul>
+
+  <h3>3.4 Three identities on every request</h3>
+  <p>The core idea of this design is that each internal request carries three separately verified identities:</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Identity</th><th>Answers</th><th>Carried by</th><th>Verified by</th></tr></thead>
+    <tbody>
+      <tr><td><strong>User</strong></td><td>On whose behalf?</td><td><code>sub</code> in a JWT access token</td><td>Signature, issuer, audience, expiry</td></tr>
+      <tr><td><strong>Acting client</strong></td><td>Which service is asking for the user?</td><td><code>act</code> claim (and <code>azp</code>) of an exchanged token</td><td>Receiving service checks the allowed actor list</td></tr>
+      <tr><td><strong>Workload</strong></td><td>Which running pod sent the bytes?</td><td>X.509 SVID in mTLS, SPIFFE id <code>spiffe://cluster.local/ns/payments/sa/payments-service</code></td><td>Mesh (authorisation policy) and, as a second check, the application</td></tr>
+    </tbody>
+  </table></div>
+  <p>A stolen token without the workload's private key fails the mTLS check. A compromised workload without a user's token can only call what its own identity allows, and only with its own client credentials. Defeating the design requires compromising both the token and the workload, and even then the token is narrow and short-lived.</p>
+
+  <h3>3.5 Token exchange in one paragraph</h3>
+  <p>In RFC 8693, a client (here <code>payments-service</code>) calls the token endpoint with <code>grant_type=urn:ietf:params:oauth:grant-type:token-exchange</code>, a <code>subject_token</code> (the user's access token it received), a <code>subject_token_type</code>, and the target (<code>audience=ledger-service</code>, <code>scope=ledger:post</code>). It authenticates as itself. The authorisation server checks that the client may exchange that token for that audience, and returns a new token whose <code>sub</code> is still the user, whose <code>aud</code> is the ledger, whose scope is reduced, and which records the actor. Keycloak's standard token exchange works within a realm, requires a confidential client with token exchange enabled, and requires the subject token to have been issued to (have an audience including) the requesting client <span class="tag version">Version-sensitive · checked Nov 2026</span>. The details of OAuth flows are in <a href="p11-02-identity-oauth-oidc-jwt.html">Chapter 11.2</a>.</p>
+
+  <h3>3.6 mTLS and SPIFFE</h3>
+  <p>In a mesh, each pod gets a short-lived X.509 certificate whose URI SAN is its SPIFFE id, derived from its namespace and Kubernetes service account. The sidecar proxies (or ztunnel in ambient mode) perform the TLS handshake in both directions, so the application speaks plain HTTP to localhost while the network carries mTLS. Two Istio resources matter: <code>PeerAuthentication</code> with mode <code>STRICT</code> refuses plaintext, and <code>AuthorizationPolicy</code> allows requests only from listed principals (SPIFFE ids), methods and paths. Certificates rotate automatically, by default every day or so <span class="tag version">Version-sensitive · checked Nov 2026</span>, which removes certificate management from application teams.</p>
+
+  <h3>3.7 Policy decision and enforcement points</h3>
+  <p>Zero-trust vocabulary separates the <strong>policy enforcement point</strong> (PEP), which intercepts a request and asks, from the <strong>policy decision point</strong> (PDP), which answers. Here the PEPs are the Spring Security filter chain (coarse: authenticated, right scope), the Istio sidecar (which workload may call) and the service code that calls OPA (fine-grained: this user, this account, this amount). The PDP is an OPA sidecar evaluating Rego policies loaded from a signed bundle. OPA returns a structured decision with reasons, and logs every decision with an id that the audit event references.</p>
+
+  <h3>3.8 Dynamic secrets</h3>
+  <p>Vault's database secrets engine holds an administrative connection to PostgreSQL. When a pod requests <code>database/creds/payments-rw</code>, Vault creates a new database role with a random password, grants it a predefined set of privileges, and returns it with a lease (for example one hour, renewable to 24 hours). When the lease expires or is revoked, Vault drops the role. The pod authenticates to Vault with its Kubernetes service account token, so there is no bootstrap secret. If a credential leaks, it works for at most hours, and it identifies which pod it was issued to.</p>
+
+  <h3>3.9 Supply-chain artefacts</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Artefact</th><th>Answers</th><th>Produced by</th><th>Stored as</th></tr></thead>
+    <tbody>
+      <tr><td>SBOM (CycloneDX)</td><td>What is inside this image?</td><td>Build plugin (Maven CycloneDX) and image scanner (Syft)</td><td>Signed attestation attached to the image digest</td></tr>
+      <tr><td>Signature</td><td>Did our pipeline produce this exact digest?</td><td><code>cosign sign</code> with a keyless certificate from the CI OIDC identity</td><td>OCI artefact in the registry plus a Rekor transparency log entry</td></tr>
+      <tr><td>Provenance (SLSA)</td><td>Which source, workflow and inputs built it?</td><td>The build platform (GitHub artifact attestations)</td><td>Signed in-toto attestation</td></tr>
+      <tr><td>Vulnerability report</td><td>Which known CVEs affect it?</td><td>Grype or Trivy against the SBOM</td><td>Attestation or scanner database, re-evaluated daily</td></tr>
+    </tbody>
+  </table></div>
+  <p>Signing proves who built an artefact, not that it is safe. Provenance tells you how it was built, so you can require "built by our hosted runner from the main branch of an approved repository". The admission policy turns those facts into a gate. The concepts are covered in <a href="p11-04-crypto-cloud-supply-chain.html">Chapter 11.4</a>.</p>
+</section>
+
+<section id="internals">
+  <h2>4. Internals: Key Flows</h2>
+  <h3>4.1 A payment, end to end</h3>
+  <figure class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant B as Browser
+  participant KC as Keycloak
+  participant GW as Edge gateway
+  participant PAY as payments-service
+  participant POL as OPA sidecar
+  participant LED as ledger-service
+  participant DB as Postgres
+  B->>KC: authorization code + PKCE, MFA
+  KC-->>B: access token aud=payments-service, 5 min
+  B->>GW: POST /payments with Bearer token
+  GW->>GW: verify JWT, rate limit, WAF rules
+  GW->>PAY: forward over mTLS
+  PAY->>PAY: verify iss, aud, exp, scope payments:write
+  PAY->>DB: load account as Vault-issued role
+  PAY->>POL: decision(subject, account, amount)
+  POL-->>PAY: allow, reasons, decision id
+  PAY->>KC: token exchange, subject_token=user token, audience=ledger-service
+  KC-->>PAY: token aud=ledger-service, scope ledger:post, act=payments-service, 2 min
+  PAY->>LED: POST /v1/postings over mTLS with exchanged token
+  LED->>LED: verify token, actor allow-list, peer SPIFFE id
+  LED->>LED: append hash-chained audit record
+  LED-->>PAY: 201 posted
+  PAY-->>B: 201 PENDING
+</pre>
+  <figcaption>Figure 13.5.1 — Creating a payment: user authentication, edge checks, policy decision, token exchange and a delegated call to the ledger with mesh identity.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> the user's token is only ever accepted by <code>payments-service</code> (its audience). It never reaches the ledger. The ledger receives a different token, minted for it alone, which still identifies the user but also records that <code>payments-service</code> is acting. Every arrow between services is mTLS, so the ledger can additionally check that the bytes came from the payments workload. The policy decision happens before any side effect, and its id is in the audit trail.</p>
+
+  <h3>4.2 Edge authentication</h3>
+  <p>Browsers use the authorization code flow with PKCE. For a single-page app, the safest pattern is a backend-for-frontend that keeps tokens server-side and gives the browser an HTTP-only, <code>SameSite=Strict</code> session cookie; the gateway translates the session to a bearer token. API clients use client credentials with <code>private_key_jwt</code> authentication, so no shared secret crosses the wire. The edge gateway (Spring Cloud Gateway or an Envoy-based ingress) verifies tokens, applies rate limits per client and per user, strips any inbound headers that internal services treat as trusted, and enforces request size and content-type limits. It does not make business authorisation decisions; it cannot know who owns account <code>acc-1</code>.</p>
+  <p>Keycloak realm settings that matter: access token lifespan 5 minutes, refresh token rotation, PKCE required for public clients, an audience mapper per API client so tokens are issued for one audience, MFA via WebAuthn or TOTP, and an <code>acr</code> claim that reflects the authentication level so policies can require step-up.</p>
+
+  <h3>4.3 Token exchange in Spring Security 7</h3>
+  <p>Spring Security's OAuth2 client supports the token-exchange grant through <code>TokenExchangeOAuth2AuthorizedClientProvider</code>. You register a client (<code>ledger</code>) with grant type <code>urn:ietf:params:oauth:grant-type:token-exchange</code>, tell the provider how to resolve the subject token (the validated <code>Jwt</code> of the current request), and add an <code>OAuth2ClientHttpRequestInterceptor</code> to the <code>RestClient</code> that calls the ledger. The authorised-client service caches the exchanged token per principal until shortly before expiry, so a user making five payments in a minute causes one exchange, not five. The code is in Section 7.3.</p>
+
+  <h3>4.4 Workload authorisation in the mesh</h3>
+  <p>Namespaces <code>payments</code>, <code>accounts</code>, <code>ledger</code> and <code>notify</code> each have a default-deny <code>AuthorizationPolicy</code> (an <code>ALLOW</code> policy with no rules matches nothing, so all requests are denied) plus explicit allow policies. The ledger allows <code>POST /v1/postings</code> only from the principal <code>cluster.local/ns/payments/sa/payments-service</code>. The notification service has no rule allowing it to reach the ledger at all, so the scenario from the introduction is blocked at the proxy before it reaches application code. Kubernetes <code>NetworkPolicy</code> objects provide a second, L3/L4 layer that works even if a pod somehow bypassed its sidecar.</p>
+
+  <h3>4.5 Fine-grained authorisation with OPA</h3>
+  <p><code>payments-service</code> builds an input document with the subject (id, roles, authentication level and time), the action, the resource (account owner, delegates, status, currency) and the payment, and posts it to the OPA sidecar on localhost. The policy answers with <code>{allow, reasons, stepUpRequired}</code>. Three properties matter. The service <strong>fails closed</strong>: a timeout, an error or an undefined result is a deny. The policy's <strong>limits are data</strong>, loaded from a signed bundle that risk can change through a reviewed pull request. And the response contains <strong>reasons</strong> that go to the audit log but not to the client: the client receives the same 404 for "no such account" and "not your account", which prevents enumeration.</p>
+  <p>Why not <code>@PreAuthorize</code>? Method security is excellent for coarse role checks. But the payment rule combines ownership from the database, delegation with a role, limits per currency, account status and authentication recency. As SpEL, it would be scattered across services and untestable by the risk team. As Rego it is one file with unit tests, a decision log and the same semantics in Java, Go and Python.</p>
+
+  <h3>4.6 Dynamic credentials and rotation</h3>
+  <figure class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant POD as payments pod
+  participant V as Vault
+  participant K8S as Kubernetes API
+  participant PG as Postgres
+  POD->>V: login with service account JWT, role payments-service
+  V->>K8S: TokenReview of the JWT
+  K8S-->>V: valid, sa payments-service in ns payments
+  V-->>POD: Vault token, policy payments-service, TTL 1h
+  POD->>V: read database/creds/payments-rw
+  V->>PG: CREATE ROLE v-payments-x WITH LOGIN ... IN ROLE payments_app
+  V-->>POD: username, password, lease 1h
+  POD->>PG: connect with the dynamic role
+  POD->>V: renew lease before expiry, up to max TTL 24h
+  V->>PG: at max TTL, revoke and DROP ROLE
+  POD->>V: request new credentials, swap them in the pool
+</pre>
+  <figcaption>Figure 13.5.2 — Vault Kubernetes authentication and the database secrets engine: per-pod, expiring database users.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> the pod proves who it is with the service account token Kubernetes mounts (a projected, audience-bound token), and Vault confirms it with a TokenReview. No bootstrap secret exists anywhere. Each pod gets its own database role, which appears in PostgreSQL's <code>pg_stat_activity</code> and logs, so a suspicious query can be traced to a pod. The application swaps credentials in the connection pool when Vault issues new ones, without a restart (Section 7.5).</p>
+
+  <h3>4.7 From commit to running pod</h3>
+  <figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  DEV["Commit, signed"] --> PR["Pull request: SAST, SCA, secrets, IaC, policy tests"]
+  PR --> MAIN["Merge to main"]
+  MAIN --> BUILD["Release workflow on hosted runner"]
+  BUILD --> IMG["Image pushed by digest"]
+  BUILD --> SBOM["SBOM: CycloneDX"]
+  BUILD --> SCAN["Scan: no reachable critical or high"]
+  IMG --> SIGN["cosign keyless sign, Rekor entry"]
+  SBOM --> ATT["cosign attest SBOM"]
+  BUILD --> PROV["SLSA provenance attestation"]
+  SIGN --> GITOPS["GitOps PR bumps digest"]
+  ATT --> GITOPS
+  PROV --> GITOPS
+  GITOPS --> ARGO["Argo CD sync"]
+  ARGO --> ADM{"Kyverno admission: signature and SBOM attestation from release workflow?"}
+  ADM -->|yes| RUN["Pod runs"]
+  ADM -->|no| REJ["Rejected and alerted"]
+</pre>
+  <figcaption>Figure 13.5.3 — The supply chain: checks before merge, signed artefacts at build, and verification at admission.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> the only identity that can produce an admissible image is the release workflow on the main branch of an approved repository, because the keyless signing certificate encodes that workflow identity and the admission policy requires it. A developer laptop, a fork or a compromised third-party action running in a different workflow cannot produce a matching signature. Deployment references images by digest, so a tag cannot be moved under a running deployment.</p>
+
+  <h3>4.8 Audit logging</h3>
+  <p>Audit events are not application logs. They have a fixed schema (time, actor, delegation chain, peer workload, action, resource, outcome, decision id, token id, request key), they never contain tokens or secrets, and they are written before the response is returned: if an audit write fails, the action fails. Services emit them as JSON lines with a dedicated logger or file, a log agent ships them to a Kafka topic with no delete permissions for services, and a consumer writes them to object storage with a compliance-mode retention lock. The ledger additionally chains records with SHA-256 so deletion or modification of any record is detectable, and periodically signs the head hash with a Vault transit key that the ledger can use but not export.</p>
+</section>
+
+<section id="architecture">
+  <h2>5. Architecture</h2>
+  <h3>5.1 Trust zones and components</h3>
+  <figure class="diagram">
+<pre class="mermaid">
+flowchart TB
+  subgraph INTERNET["Internet"]
+    USER["Browser / API client"]
+  end
+  subgraph EDGEZ["Edge zone"]
+    WAF["CDN and WAF"]
+    GW["Edge gateway"]
+    KC["Keycloak (OIDC, token exchange)"]
+  end
+  subgraph MESH["Mesh: mTLS STRICT, default deny"]
+    ACC["accounts-service"]
+    PAY["payments-service + OPA sidecar"]
+    LED["ledger-service (Go)"]
+    NOT["notification-service (Python)"]
+    KAFKA[("Kafka")]
+  end
+  subgraph DATA["Data zone"]
+    PDB[("payments DB")]
+    LDB[("ledger DB")]
+  end
+  subgraph PLATFORM["Platform zone"]
+    VAULT["Vault"]
+    BUNDLE["Policy bundle server (signed)"]
+    REG["Registry: images, signatures, attestations"]
+    KYV["Kyverno admission"]
+    AUD[("Audit store: object lock")]
+  end
+  USER --> WAF --> GW
+  USER --> KC
+  GW --> PAY
+  GW --> ACC
+  PAY --> LED
+  PAY --> KC
+  PAY --> PDB
+  LED --> LDB
+  LED --> KAFKA
+  KAFKA --> NOT
+  PAY --> VAULT
+  LED --> VAULT
+  PAY --> BUNDLE
+  KYV --> REG
+  PAY --> AUD
+  LED --> AUD
+</pre>
+  <figcaption>Figure 13.5.4 — Trust zones. Arrows are the only allowed flows; each is listed in mesh and network policy.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> the notification service consumes ledger events from Kafka but has no path to the ledger's HTTP API, which removes the attack from the introduction. The platform zone holds the services that make the guarantees (Vault, bundle server, registry, admission, audit store); they have the strictest access, separate administrators and their own audit trails. The edge zone is the only place reachable from the internet.</p>
+
+  <h3>5.2 Policy layers</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Layer</th><th>Enforced by</th><th>Question answered</th><th>Defined in</th></tr></thead>
+    <tbody>
+      <tr><td>L3/L4 network</td><td>Kubernetes NetworkPolicy (CNI)</td><td>May this pod open a connection to that pod and port?</td><td><code>deploy/k8s/*/netpol.yaml</code></td></tr>
+      <tr><td>Workload identity</td><td>Istio PeerAuthentication + AuthorizationPolicy</td><td>Is the peer authenticated, and may this workload call this path?</td><td><code>deploy/mesh/*.yaml</code></td></tr>
+      <tr><td>Token</td><td>Spring Security / go-oidc</td><td>Is the token valid, for me, with the right scope and actor?</td><td>Service config</td></tr>
+      <tr><td>Business authorisation</td><td>OPA (Rego)</td><td>May this user do this to this resource now?</td><td><code>policies/</code> bundle</td></tr>
+      <tr><td>Data</td><td>PostgreSQL grants, row-level security where needed</td><td>May this database role touch this table?</td><td>Migrations</td></tr>
+      <tr><td>Admission</td><td>Kyverno</td><td>May this image and pod spec run here?</td><td><code>deploy/admission/*.yaml</code></td></tr>
+    </tbody>
+  </table></div>
+
+  <h3>5.3 Technology selection</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Concern</th><th>Choice</th><th>Alternatives</th><th>Why</th></tr></thead>
+    <tbody>
+      <tr><td>Identity provider</td><td>Keycloak 26.x</td><td>Spring Authorization Server (in Spring Security 7), Okta, Entra ID, Auth0</td><td>Self-hosted for data residency, standard token exchange, WebAuthn, mature admin; Spring's server is a good choice when you want the IdP as code in your own Spring app <span class="tag version">Version-sensitive · checked Nov 2026</span></td></tr>
+      <tr><td>Service mesh</td><td>Istio (sidecar mode)</td><td>Istio ambient, Linkerd, Cilium service mesh, SPIRE without a mesh</td><td>Mature AuthorizationPolicy, SPIFFE ids, XFCC header for apps; ambient reduces overhead and is a reasonable later migration</td></tr>
+      <tr><td>Policy engine</td><td>OPA 1.x sidecar</td><td>Cedar, OpenFGA, SpiceDB, in-code checks</td><td>Language-neutral, bundles with signing, decision logs, strong testing; relationship-heavy domains (shared documents) fit OpenFGA/SpiceDB better</td></tr>
+      <tr><td>Secrets</td><td>Vault (or OpenBao)</td><td>Cloud secret managers, External Secrets Operator</td><td>Dynamic database credentials, transit signing, Kubernetes auth</td></tr>
+      <tr><td>Signing</td><td>Sigstore cosign, keyless</td><td>cosign with KMS keys, Notary v2 (Notation)</td><td>No long-lived signing key to protect; identity bound to CI workflow; transparency log</td></tr>
+      <tr><td>Admission</td><td>Kyverno</td><td>Sigstore policy-controller, OPA Gatekeeper, Connaisseur</td><td>Native image verification with keyless attestors and attestations, plus pod security rules in one tool</td></tr>
+      <tr><td>Audit storage</td><td>Kafka then object storage with compliance-mode object lock</td><td>SIEM only, database tables</td><td>Immutability enforced by storage, cheap retention for years; SIEM receives a copy for detection</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section id="math">
+  <h2>6. Math: Exposure Windows, Latency Budgets and Risk</h2>
+  <h3>6.1 Token lifetime and exposure</h3>
+  <p>Intuition: a stolen bearer token is useful until it expires, so the expected damage scales with its lifetime and with how many places accept it. If a token of lifetime \( T \) is stolen at a uniformly random moment of its life, the expected remaining validity is \( T/2 \). With \( A \) audiences accepting it, the attack surface is roughly proportional to \( A \cdot T/2 \).</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Design</th><th>\( T \)</th><th>\( A \)</th><th>\( A \cdot T/2 \)</th></tr></thead>
+    <tbody>
+      <tr><td>One 60-minute token forwarded to 4 services</td><td>60 min</td><td>4</td><td>120 service-minutes</td></tr>
+      <tr><td>5-minute user token, 2-minute exchanged tokens per audience</td><td>5 and 2 min</td><td>1 each</td><td>2.5 + 1 = 3.5 service-minutes</td></tr>
+    </tbody>
+  </table></div>
+  <p>That is a reduction of more than 30× <span class="tag illus">Illustrative</span>, before counting mTLS, which makes a stolen token useless from outside the mesh. Sender-constrained tokens (DPoP, RFC 9449, or certificate-bound tokens, RFC 8705) reduce it further for clients outside the mesh.</p>
+
+  <h3>6.2 Latency budget for security</h3>
+  <p>Each control costs time. A rough per-request budget for the payment path <span class="tag illus">Illustrative</span>:</p>
+  <ul>
+    <li>JWT signature verification with a cached JWKS: tens of microseconds per token for ES256 or RS256 verification on a modern core.</li>
+    <li>mTLS: the handshake is amortised over long-lived connections between proxies; per request, each sidecar hop adds on the order of a millisecond or less at p50.</li>
+    <li>OPA decision on localhost: well under a millisecond of evaluation for a policy this size, plus a loopback HTTP call.</li>
+    <li>Token exchange: one network round trip to the IdP plus signing, typically 5–20 ms, paid only on a cache miss.</li>
+  </ul>
+  <p>The token exchange cost is amortised by caching. If a user makes \( k \) ledger-bound calls within the exchanged token's lifetime, the average cost per call is \( c_{ex} / k \). The load on the IdP is</p>
+  \[ \lambda_{IdP} = \lambda_{calls} \times (1 - h), \qquad h \approx 1 - \frac{1}{k} \]
+  <p>With 400 ledger-bound calls per second and \( k = 4 \), Keycloak handles about 100 exchanges per second at peak: a modest load for a clustered deployment, but one that needs capacity planning and its own SLO, because the IdP is now on the payment path.</p>
+
+  <h3>6.3 Credential age</h3>
+  <p>With leases of default TTL \( t \) renewed up to a maximum \( t_{max} \), a credential's age when observed at a random time is uniform on \( [0, t_{max}] \), so the mean age is \( t_{max}/2 \). With \( t_{max} = 24 \) h, mean age is 12 h, which meets the success metric exactly. Compare a static password rotated quarterly: mean age about 45 days. Vault load is also predictable: \( P \) pods renewing every \( t/2 \) generate \( 2P/t \) renewals per unit time. 300 pods with one-hour leases create 600 renewals an hour, trivial for Vault, but database role creation at pod start bursts during a rolling deployment, so the database's connection and role limits need headroom.</p>
+
+  <h3>6.4 Risk scoring for the threat model</h3>
+  <p>The STRIDE table in Section 7 ranks threats with a simple score: likelihood \( L \in \{1,2,3\} \) times impact \( I \in \{1,2,3\} \), giving 1–9. It is deliberately coarse. Its purpose is ordering work, not precise prediction, and teams argue less about a 3-point scale than about probabilities. A threat scoring 6 or more needs a control before launch; 3–4 needs an owner and a date; 1–2 is accepted and documented <span class="tag opinion">Opinion</span>.</p>
+
+  <h3>6.5 Hash chain guarantees</h3>
+  <p>Each audit record stores \( h_i = \mathrm{SHA256}(i \,\|\, h_{i-1} \,\|\, e_i) \). Modifying record \( j \) changes \( h_j \); to hide it, an attacker must recompute every \( h_i \) for \( i \ge j \). That is cheap, so the chain alone only detects tampering by someone who cannot rewrite the whole log. Signing the head \( h_n \) every minute with a key the attacker cannot reach (Vault transit, or a KMS) and storing the signed heads separately closes that gap: a rewritten log no longer matches any signed head. Finding a different record with the same hash would require a SHA-256 second preimage, which is computationally infeasible.</p>
+</section>
+
+<section id="code">
+  <h2>7. Code: Source Tree and Key Implementations</h2>
+  <p>Verification status: the Spring Boot service compiles against Spring Boot 4.1.3, Spring Security 7 and Spring Cloud 2026.0.0 with Java 21. The Go service builds and its tests pass with Go 1.24 and <code>go-oidc</code> v3.15. The Rego policy passes <code>opa test</code>, <code>opa check --strict</code> and <code>opa fmt</code> with OPA 1.4. Keycloak, Istio, Vault, Kyverno, Cedar and workflow files are complete and follow current documentation, but they were not deployed for this chapter <span class="tag version">Version-sensitive · checked Nov 2026</span>.</p>
+  <h3>7.1 Source tree</h3>
+<pre class="ascii">
+meridian/
+├── payments-service/              Spring Boot 4: resource server, token exchange, OPA client, Vault DB creds
+│   ├── pom.xml
+│   ├── src/main/java/com/example/payments/
+│   │   ├── SecurityConfig.java          audience + scope checks
+│   │   ├── TokenExchangeConfig.java     RFC 8693 client and ledger RestClient
+│   │   ├── PolicyClient.java            OPA decisions, fail closed
+│   │   ├── PaymentController.java       the protected operation
+│   │   ├── VaultDataSourceConfig.java   dynamic credentials, rotation without restart
+│   │   └── AuditEvents.java             structured audit events
+│   └── src/main/resources/application.yml
+├── ledger-service/                Go 1.24
+│   ├── cmd/ledger/main.go
+│   └── internal/{authn,audit}/          token + actor + SPIFFE checks, hash-chained audit log
+├── policies/payments/             authz.rego, authz_test.rego, data.json (limits)
+├── deploy/
+│   ├── keycloak/                  realm export (clients, mappers, token exchange)
+│   ├── mesh/                      PeerAuthentication, AuthorizationPolicies
+│   ├── k8s/                       Deployments, NetworkPolicies, ServiceAccounts
+│   ├── vault/                     policies (HCL) and setup script
+│   └── admission/                 Kyverno policies
+├── db/                            migrations, application role grants
+├── threat-model/                  data-flow diagram, STRIDE register
+└── .github/workflows/             security.yml (PR), release.yml (build, SBOM, sign, attest)
+</pre>
+
+  <h3>7.2 Resource server and the protected operation</h3>
+<pre data-file="payments-service/pom.xml"><code class="language-xml">&lt;?xml version="1.0" encoding="UTF-8"?&gt;
+&lt;project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd"&gt;
+  &lt;modelVersion&gt;4.0.0&lt;/modelVersion&gt;
+  &lt;parent&gt;
+    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-boot-starter-parent&lt;/artifactId&gt;
+    &lt;version&gt;4.1.3&lt;/version&gt;
+  &lt;/parent&gt;
+  &lt;groupId&gt;com.example&lt;/groupId&gt;
+  &lt;artifactId&gt;payments-service&lt;/artifactId&gt;
+  &lt;version&gt;1.0.0&lt;/version&gt;
+  &lt;properties&gt;
+    &lt;java.version&gt;21&lt;/java.version&gt;
+    &lt;spring-cloud.version&gt;2026.0.0&lt;/spring-cloud.version&gt;
+  &lt;/properties&gt;
+  &lt;dependencyManagement&gt;
+    &lt;dependencies&gt;
+      &lt;dependency&gt;
+        &lt;groupId&gt;org.springframework.cloud&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-cloud-dependencies&lt;/artifactId&gt;
+        &lt;version&gt;${spring-cloud.version}&lt;/version&gt;
+        &lt;type&gt;pom&lt;/type&gt;
+        &lt;scope&gt;import&lt;/scope&gt;
+      &lt;/dependency&gt;
+    &lt;/dependencies&gt;
+  &lt;/dependencyManagement&gt;
+  &lt;dependencies&gt;
+    &lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-web&lt;/artifactId&gt;&lt;/dependency&gt;
+    &lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-oauth2-resource-server&lt;/artifactId&gt;&lt;/dependency&gt;
+    &lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-oauth2-client&lt;/artifactId&gt;&lt;/dependency&gt;
+    &lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-jdbc&lt;/artifactId&gt;&lt;/dependency&gt;
+    &lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-validation&lt;/artifactId&gt;&lt;/dependency&gt;
+    &lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-actuator&lt;/artifactId&gt;&lt;/dependency&gt;
+    &lt;dependency&gt;&lt;groupId&gt;org.springframework.cloud&lt;/groupId&gt;&lt;artifactId&gt;spring-cloud-starter-vault-config&lt;/artifactId&gt;&lt;/dependency&gt;
+    &lt;dependency&gt;&lt;groupId&gt;org.springframework.cloud&lt;/groupId&gt;&lt;artifactId&gt;spring-cloud-vault-config-databases&lt;/artifactId&gt;&lt;/dependency&gt;
+    &lt;dependency&gt;&lt;groupId&gt;org.postgresql&lt;/groupId&gt;&lt;artifactId&gt;postgresql&lt;/artifactId&gt;&lt;scope&gt;runtime&lt;/scope&gt;&lt;/dependency&gt;
+    &lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-test&lt;/artifactId&gt;&lt;scope&gt;test&lt;/scope&gt;&lt;/dependency&gt;
+  &lt;/dependencies&gt;
+  &lt;build&gt;
+    &lt;plugins&gt;
+      &lt;plugin&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-maven-plugin&lt;/artifactId&gt;&lt;/plugin&gt;
+      &lt;plugin&gt;
+        &lt;groupId&gt;org.cyclonedx&lt;/groupId&gt;
+        &lt;artifactId&gt;cyclonedx-maven-plugin&lt;/artifactId&gt;
+        &lt;version&gt;2.9.1&lt;/version&gt;
+        &lt;executions&gt;&lt;execution&gt;&lt;phase&gt;package&lt;/phase&gt;&lt;goals&gt;&lt;goal&gt;makeAggregateBom&lt;/goal&gt;&lt;/goals&gt;&lt;/execution&gt;&lt;/executions&gt;
+      &lt;/plugin&gt;
+    &lt;/plugins&gt;
+  &lt;/build&gt;
+&lt;/project&gt;</code></pre>
+<pre data-file="payments-service/…/SecurityConfig.java"><code class="language-java">package com.example.payments;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpMethod;
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.web.SecurityFilterChain;
+
+/**
+ * Resource server for tokens whose audience is payments-service (checked via
+ * spring.security.oauth2.resourceserver.jwt.audiences). Coarse checks here, fine-grained
+ * decisions in OPA (PolicyClient).
+ */
+@Configuration
+@EnableMethodSecurity
+class SecurityConfig {
+
+    @Bean
+    SecurityFilterChain api(HttpSecurity http) throws Exception {
+        http
+            .authorizeHttpRequests(auth -&gt; auth
+                .requestMatchers("/actuator/health/**").permitAll()
+                .requestMatchers(HttpMethod.POST, "/payments").hasAuthority("SCOPE_payments:write")
+                .requestMatchers(HttpMethod.GET, "/payments/**").hasAuthority("SCOPE_payments:read")
+                .anyRequest().denyAll())
+            .oauth2ResourceServer(rs -&gt; rs.jwt(jwt -&gt; {}))
+            .sessionManagement(s -&gt; s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .csrf(csrf -&gt; csrf.disable());
+        return http.build();
+    }
+}</code></pre>
+<pre data-file="payments-service/…/PaymentController.java"><code class="language-java">package com.example.payments;
+
+import java.math.BigDecimal;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.DecimalMin;
+import jakarta.validation.constraints.Digits;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Pattern;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.client.RestClient;
+import org.springframework.web.server.ResponseStatusException;
+
+@RestController
+class PaymentController {
+    record PaymentRequest(@NotBlank String sourceAccountId,
+                          @Pattern(regexp = "[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}") String beneficiaryIban,
+                          @DecimalMin("0.01") @Digits(integer = 12, fraction = 2) BigDecimal amount,
+                          @Pattern(regexp = "[A-Z]{3}") String currency) {}
+
+    private final JdbcClient jdbc;
+    private final PolicyClient policy;
+    private final RestClient ledger;
+    private final AuditEvents audit;
+
+    PaymentController(JdbcClient jdbc, PolicyClient policy, RestClient ledgerClient, AuditEvents audit) {
+        this.jdbc = jdbc;
+        this.policy = policy;
+        this.ledger = ledgerClient;
+        this.audit = audit;
+    }
+
+    @PostMapping("/payments")
+    @Transactional
+    ResponseEntity&lt;Map&lt;String, Object&gt;&gt; create(@AuthenticationPrincipal Jwt user,
+                                               @RequestHeader("Idempotency-Key") UUID idempotencyKey,
+                                               @Valid @RequestBody PaymentRequest req) {
+        AccountRow source = jdbc.sql("""
+                SELECT a.id, a.owner_id, a.status, a.currency,
+                       COALESCE(array_agg(d.user_id) FILTER (WHERE d.user_id IS NOT NULL), '{}') AS delegates
+                FROM account a LEFT JOIN account_delegate d ON d.account_id = a.id
+                WHERE a.id = :id GROUP BY a.id
+                """)
+            .param("id", req.sourceAccountId())
+            .query((rs, i) -&gt; new AccountRow(rs.getString("id"), rs.getString("owner_id"),
+                    List.of((String[]) rs.getArray("delegates").getArray()),
+                    rs.getString("status"), rs.getString("currency")))
+            .optional()
+            // Same response for "missing" and "not yours": no account enumeration.
+            .orElseThrow(() -&gt; new ResponseStatusException(HttpStatus.NOT_FOUND));
+
+        PolicyClient.Decision d = policy.authorizePayment(user, source, req.amount(), req.currency());
+        audit.decision(user, "payment.create", source.id(), d, idempotencyKey);
+        if (d.stepUpRequired()) {
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "step-up authentication required");
+        }
+        if (!d.allow()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+        }
+
+        int inserted = jdbc.sql("""
+                INSERT INTO payment (id, idempotency_key, source_account_id, beneficiary_iban, amount, currency, created_by, status)
+                VALUES (:id, :key, :src, :iban, :amt, :cur, :by, 'PENDING')
+                ON CONFLICT (created_by, idempotency_key) DO NOTHING
+                """)
+            .param("id", UUID.randomUUID()).param("key", idempotencyKey).param("src", source.id())
+            .param("iban", req.beneficiaryIban()).param("amt", req.amount()).param("cur", req.currency())
+            .param("by", user.getSubject())
+            .update();
+        if (inserted == 0) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", "duplicate idempotency key"));
+        }
+        // The exchanged token (aud=ledger-service, scope=ledger:post, act=payments-service) is added
+        // by the OAuth2ClientHttpRequestInterceptor configured on this RestClient.
+        Map&lt;?, ?&gt; posting = ledger.post().uri("/v1/postings")
+            .header("Idempotency-Key", idempotencyKey.toString())
+            .body(Map.of("account", source.id(), "amount", req.amount().negate(), "currency", req.currency()))
+            .retrieve().body(Map.class);
+        audit.action(user, "payment.create", source.id(), "posted", idempotencyKey);
+        return ResponseEntity.status(HttpStatus.CREATED).body(Map.of("status", "PENDING", "posting", posting));
+    }
+}</code></pre>
+<pre data-file="payments-service/…/AccountRow.java"><code class="language-java">package com.example.payments;
+
+import java.util.List;
+
+record AccountRow(String id, String ownerId, List&lt;String&gt; delegates, String status, String currency) {}</code></pre>
+  <p>Three choices in the controller are security decisions. The response for a missing account and for someone else's account is the same 404, which avoids leaking which account ids exist (OWASP's broken access control and enumeration concerns). The idempotency key is unique per creator, so a replayed request cannot create a second payment. And the audit event for the policy decision is written whether the decision is allow or deny: denials are often the most interesting events for detection.</p>
+
+  <h3>7.3 Token exchange</h3>
+<pre data-file="payments-service/…/TokenExchangeConfig.java"><code class="language-java">package com.example.payments;
+
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.oauth2.client.AuthorizedClientServiceOAuth2AuthorizedClientManager;
+import org.springframework.security.oauth2.client.OAuth2AuthorizedClientManager;
+import org.springframework.security.oauth2.client.OAuth2AuthorizedClientService;
+import org.springframework.security.oauth2.client.TokenExchangeOAuth2AuthorizedClientProvider;
+import org.springframework.security.oauth2.client.registration.ClientRegistrationRepository;
+import org.springframework.security.oauth2.client.web.client.OAuth2ClientHttpRequestInterceptor;
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
+import org.springframework.web.client.RestClient;
+
+/**
+ * RFC 8693 token exchange: the user's token (aud=payments-service) is exchanged at the
+ * IdP for a short-lived token with aud=ledger-service and only the ledger:post scope.
+ * The ledger sees who the user is (sub) and who is acting for them (act).
+ */
+@Configuration
+class TokenExchangeConfig {
+
+    @Bean
+    OAuth2AuthorizedClientManager tokenExchangeClientManager(ClientRegistrationRepository registrations,
+                                                             OAuth2AuthorizedClientService clients) {
+        var provider = new TokenExchangeOAuth2AuthorizedClientProvider();
+        // Subject token = the caller's validated access token, never a token read from a header by hand.
+        provider.setSubjectTokenResolver(context -&gt; {
+            Authentication principal = context.getPrincipal();
+            return principal instanceof JwtAuthenticationToken jwt ? jwt.getToken() : null;
+        });
+        var manager = new AuthorizedClientServiceOAuth2AuthorizedClientManager(registrations, clients);
+        manager.setAuthorizedClientProvider(provider);
+        return manager;
+    }
+
+    @Bean
+    RestClient ledgerClient(RestClient.Builder builder, OAuth2AuthorizedClientManager tokenExchangeClientManager,
+                            @Value("${payments.ledger-url}") String ledgerUrl) {
+        var oauth2 = new OAuth2ClientHttpRequestInterceptor(tokenExchangeClientManager);
+        oauth2.setClientRegistrationIdResolver(request -&gt; "ledger");
+        return builder.baseUrl(ledgerUrl).requestInterceptor(oauth2).build();
+    }
+}</code></pre>
+<pre data-file="payments-service/src/main/resources/application.yml"><code class="language-yaml">spring:
+  application:
+    name: payments-service
+  config:
+    import: "vault://"
+  cloud:
+    vault:
+      uri: https://vault.vault.svc:8200
+      kv:
+        enabled: true                              # secret/payments-service -&gt; properties
+      authentication: KUBERNETES
+      kubernetes:
+        role: payments-service                     # bound to the payments-service ServiceAccount
+      database:
+        enabled: false                             # VaultDataSourceConfig requests and rotates database/creds/payments-rw
+  datasource:
+    url: jdbc:postgresql://payments-db.payments.svc:5432/payments?sslmode=verify-full
+    # username/password come from Vault at runtime (VaultDataSourceConfig)
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: https://id.meridian.example/realms/meridian
+          audiences: payments-service
+      client:
+        registration:
+          ledger:
+            provider: keycloak
+            client-id: payments-service
+            client-secret: ${payments.ledger-client-secret}   # from Vault KV secret/payments-service
+            client-authentication-method: client_secret_basic
+            authorization-grant-type: urn:ietf:params:oauth:grant-type:token-exchange
+            scope: ledger:post
+        provider:
+          keycloak:
+            issuer-uri: https://id.meridian.example/realms/meridian
+payments:
+  ledger-url: http://ledger-service.ledger.svc:8080
+  opa-url: http://127.0.0.1:8181
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus</code></pre>
+  <p>The <code>ledger</code> registration authenticates <code>payments-service</code> to Keycloak with a client secret fetched from Vault's KV store at start-up. Stronger options are <code>private_key_jwt</code> (a signing key instead of a shared secret) or mTLS client authentication (RFC 8705); both need extra configuration of the token request client, so start with the secret from Vault and harden in a later milestone. The Keycloak side:</p>
+<pre data-file="deploy/keycloak/clients-excerpt.json"><code class="language-json">{
+  "clients": [
+    {
+      "clientId": "web-bff",
+      "publicClient": false,
+      "standardFlowEnabled": true,
+      "attributes": {"pkce.code.challenge.method": "S256", "access.token.lifespan": "300"},
+      "protocolMappers": [
+        {"name": "aud-payments", "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
+         "config": {"included.client.audience": "payments-service", "access.token.claim": "true"}}
+      ]
+    },
+    {
+      "clientId": "payments-service",
+      "publicClient": false,
+      "serviceAccountsEnabled": true,
+      "standardFlowEnabled": false,
+      "attributes": {"standard.token.exchange.enabled": "true", "access.token.lifespan": "120"}
+    },
+    {
+      "clientId": "ledger-service",
+      "bearerOnly": true,
+      "defaultClientScopes": ["ledger:post"]
+    }
+  ]
+}</code></pre>
+  <p>This is an excerpt of a realm export, not a complete file. Attribute names for token exchange and lifespans differ between Keycloak versions, so treat them as a guide and confirm them in your version's admin console <span class="tag version">Version-sensitive · checked Nov 2026</span>. The essential settings are: the user's token has <code>payments-service</code> in its audience (the mapper), <code>payments-service</code> is a confidential client with standard token exchange enabled, and the <code>ledger:post</code> scope is available for the ledger audience. Keycloak's standard exchange records the requesting client in the new token; in other IdPs, check whether they emit RFC 8693's <code>act</code> claim or only <code>azp</code>, and adapt the ledger's actor check.</p>
+
+  <h3>7.4 Fine-grained authorisation: OPA and Cedar</h3>
+<pre data-file="policies/payments/authz.rego"><code class="language-plaintext"># Fine-grained authorization for payments-service.
+# Query: POST /v1/data/payments/authz/decision  with {"input": {...}}
+package payments.authz
+
+# Limits live in data (a signed bundle), not in code, so risk can change them without a deploy.
+default limits := {"EUR": {"single": 10000, "step_up_above": 1000}}
+
+limits := data.payments.limits if data.payments.limits
+
+default allow := false
+
+allow if {
+	input.action == "payment.create"
+	account_usable
+	may_act_on_account
+	currency_matches
+	within_single_limit
+	not step_up_required
+}
+
+account_usable if input.resource.status == "ACTIVE"
+
+may_act_on_account if input.resource.owner_id == input.subject.id
+
+may_act_on_account if {
+	input.subject.id in input.resource.delegates
+	"payments_delegate" in input.subject.roles
+}
+
+currency_matches if input.payment.currency == input.resource.currency
+
+within_single_limit if input.payment.amount &lt;= limits[input.payment.currency].single
+
+# Larger payments need a recent strong authentication (acr "2" = MFA, within 5 minutes).
+step_up_required if {
+	input.payment.amount &gt; limits[input.payment.currency].step_up_above
+	not recent_strong_auth
+}
+
+recent_strong_auth if {
+	input.subject.acr == "2"
+	input.now - input.subject.auth_time &lt;= 300
+}
+
+reasons contains "account is not active" if not account_usable
+
+reasons contains "not owner or delegate" if not may_act_on_account
+
+reasons contains "currency mismatch" if not currency_matches
+
+reasons contains "amount above single-payment limit" if not within_single_limit
+
+reasons contains "recent MFA required" if step_up_required
+
+default step_up := false
+
+step_up if step_up_required
+
+# The single document the service reads. Undefined input still yields a full deny decision.
+decision := {
+	"allow": allow,
+	"reasons": [r | some r in reasons],
+	"stepUpRequired": step_up,
+}</code></pre>
+<pre data-file="policies/payments/authz_test.rego"><code class="language-plaintext">package payments.authz_test
+
+import data.payments.authz
+
+base := {
+	"subject": {"id": "u-1", "roles": ["customer"], "acr": "2", "auth_time": 1000},
+	"action": "payment.create",
+	"resource": {"type": "account", "id": "acc-1", "owner_id": "u-1", "delegates": [], "status": "ACTIVE", "currency": "EUR"},
+	"payment": {"amount": 250, "currency": "EUR"},
+	"now": 1100,
+}
+
+test_owner_small_payment_allowed if {
+	authz.allow with input as base
+}
+
+test_stranger_denied if {
+	not authz.allow with input as object.union(base, {"subject": {"id": "u-2", "roles": ["customer"], "acr": "2", "auth_time": 1000}})
+}
+
+test_delegate_needs_role if {
+	inp := object.union(base, {
+		"subject": {"id": "u-3", "roles": ["customer"], "acr": "2", "auth_time": 1000},
+		"resource": object.union(base.resource, {"delegates": ["u-3"]}),
+	})
+	not authz.allow with input as inp
+	authz.allow with input as object.union(inp, {"subject": object.union(inp.subject, {"roles": ["payments_delegate"]})})
+}
+
+test_large_payment_needs_recent_mfa if {
+	inp := object.union(base, {"payment": {"amount": 5000, "currency": "EUR"}, "now": 2000})
+	d := authz.decision with input as inp
+	d.allow == false
+	d.stepUpRequired == true
+	"recent MFA required" in d.reasons
+}
+
+test_over_limit_denied_with_reason if {
+	d := authz.decision with input as object.union(base, {"payment": {"amount": 20000, "currency": "EUR"}})
+	not d.allow
+	"amount above single-payment limit" in d.reasons
+}
+
+test_frozen_account_denied if {
+	not authz.allow with input as object.union(base, {"resource": object.union(base.resource, {"status": "FROZEN"})})
+}
+
+test_limits_from_bundle_data if {
+	not authz.allow with input as base with data.payments.limits as {"EUR": {"single": 100, "step_up_above": 50}}
+}</code></pre>
+<pre class="ascii">
+$ opa test -v policies/payments
+data.payments.authz_test.test_owner_small_payment_allowed: PASS
+data.payments.authz_test.test_stranger_denied: PASS
+data.payments.authz_test.test_delegate_needs_role: PASS
+data.payments.authz_test.test_large_payment_needs_recent_mfa: PASS
+data.payments.authz_test.test_over_limit_denied_with_reason: PASS
+data.payments.authz_test.test_frozen_account_denied: PASS
+data.payments.authz_test.test_limits_from_bundle_data: PASS
+PASS: 7/7
+</pre>
+<pre data-file="payments-service/…/PolicyClient.java"><code class="language-java">package com.example.payments;
+
+import java.math.BigDecimal;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.stereotype.Component;
+import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientException;
+
+/**
+ * Asks the local OPA sidecar for a decision. Fails closed: any error, timeout or
+ * malformed answer is a deny.
+ */
+@Component
+class PolicyClient {
+    private static final Logger log = LoggerFactory.getLogger(PolicyClient.class);
+
+    record Decision(boolean allow, List&lt;String&gt; reasons, boolean stepUpRequired) {
+        static Decision deny(String reason) {
+            return new Decision(false, List.of(reason), false);
+        }
+    }
+
+    private record OpaResponse(Decision result, String decision_id) {}
+
+    private final RestClient opa;
+
+    PolicyClient(RestClient.Builder builder, @Value("${payments.opa-url:http://127.0.0.1:8181}") String url) {
+        var factory = new JdkClientHttpRequestFactory();
+        factory.setReadTimeout(Duration.ofMillis(200));   // local sidecar; p99 is low single-digit ms
+        this.opa = builder.baseUrl(url).requestFactory(factory).build();
+    }
+
+    Decision authorizePayment(Jwt user, AccountRow source, BigDecimal amount, String currency) {
+        Map&lt;String, Object&gt; input = Map.of(
+            "subject", Map.of(
+                "id", user.getSubject(),
+                "roles", rolesOf(user),
+                "acr", String.valueOf(user.getClaims().getOrDefault("acr", "0")),
+                "auth_time", authTime(user)),
+            "action", "payment.create",
+            "resource", Map.of(
+                "type", "account",
+                "id", source.id(),
+                "owner_id", source.ownerId(),
+                "delegates", source.delegates(),
+                "status", source.status(),
+                "currency", source.currency()),
+            "payment", Map.of("amount", amount, "currency", currency),
+            "now", Instant.now().getEpochSecond());
+        try {
+            OpaResponse r = opa.post().uri("/v1/data/payments/authz/decision")
+                .body(Map.of("input", input))
+                .retrieve().body(OpaResponse.class);
+            if (r == null || r.result() == null) {
+                return Decision.deny("policy returned no decision");   // undefined = deny
+            }
+            log.debug("opa decision {} allow={}", r.decision_id(), r.result().allow());
+            return r.result();
+        } catch (RestClientException e) {
+            log.warn("policy engine unavailable, denying: {}", e.getMessage());
+            return Decision.deny("policy engine unavailable");
+        }
+    }
+
+    private static List&lt;String&gt; rolesOf(Jwt jwt) {
+        Object realm = jwt.getClaims().get("realm_access");
+        if (realm instanceof Map&lt;?, ?&gt; m &amp;&amp; m.get("roles") instanceof List&lt;?&gt; roles) {
+            return roles.stream().map(String::valueOf).toList();
+        }
+        return List.of();
+    }
+
+    private static long authTime(Jwt jwt) {
+        Object t = jwt.getClaims().get("auth_time");
+        return t instanceof Number n ? n.longValue() : 0L;
+    }
+}</code></pre>
+<pre data-file="deploy/k8s/payments/opa-config.yaml"><code class="language-yaml"># OPA sidecar configuration: pull a signed bundle, verify it, log every decision.
+services:
+  bundles:
+    url: https://policy-bundles.platform.svc.cluster.local
+bundles:
+  payments:
+    service: bundles
+    resource: bundles/payments.tar.gz
+    polling: {min_delay_seconds: 30, max_delay_seconds: 60}
+    signing:
+      keyid: payments-policy-2026       # bundles not signed by this key are rejected
+keys:
+  payments-policy-2026:
+    algorithm: ES256
+    key: |
+      -----BEGIN PUBLIC KEY-----
+      REPLACE_WITH_POLICY_SIGNING_PUBLIC_KEY
+      -----END PUBLIC KEY-----
+decision_logs:
+  console: true                         # shipped with audit logs; mask sensitive input fields
+  mask_decision: /system/log/mask
+default_decision: /payments/authz/decision</code></pre>
+  <p>The same rule in Cedar, for comparison <span class="tag illus">Illustrative</span> (not run for this chapter). Cedar's design trades some of Rego's flexibility for analysability: policies are <code>permit</code>/<code>forbid</code> statements over typed entities, a <code>forbid</code> always wins, and tools can prove properties such as "no policy permits a frozen account to pay".</p>
+<pre data-file="policies/payments.cedar"><code class="language-plaintext">// Amounts are in minor units (cents) to avoid decimals.
+permit (
+  principal,
+  action == Action::"payment.create",
+  resource is Account
+)
+when {
+  resource.currency == context.currency &amp;&amp;
+  (resource.owner == principal ||
+     (resource.delegates.contains(principal) &amp;&amp; principal.roles.contains("payments_delegate"))) &amp;&amp;
+  context.amountMinor &lt;= 1000000 &amp;&amp;
+  (context.amountMinor &lt;= 100000 || (context.acr == "2" &amp;&amp; context.authAgeSeconds &lt;= 300))
+};
+
+forbid (principal, action, resource is Account)
+when { resource.status != "ACTIVE" };</code></pre>
+
+  <h3>7.5 Dynamic database credentials with Vault</h3>
+<pre data-file="deploy/vault/payments-service.hcl"><code class="language-hcl"># Vault policy attached to the payments-service Kubernetes role.
+path "database/creds/payments-rw" {
+  capabilities = ["read"]
+}
+path "secret/data/payments-service" {
+  capabilities = ["read"]
+}
+path "sys/leases/renew" {
+  capabilities = ["update"]
+}</code></pre>
+<pre data-file="deploy/vault/setup.sh"><code class="language-bash">#!/usr/bin/env bash
+# Run once per environment by the platform team (or apply the same with Terraform).
+set -euo pipefail
+
+vault auth enable -path=kubernetes kubernetes || true
+vault write auth/kubernetes/config kubernetes_host="https://kubernetes.default.svc"
+
+vault policy write payments-service payments-service.hcl
+vault write auth/kubernetes/role/payments-service \
+    bound_service_account_names=payments-service \
+    bound_service_account_namespaces=payments \
+    audience=vault \
+    token_policies=payments-service \
+    token_ttl=1h token_max_ttl=24h
+
+vault secrets enable -path=database database || true
+vault write database/config/payments \
+    plugin_name=postgresql-database-plugin \
+    connection_url="postgresql://{{username}}:{{password}}@payments-db.payments.svc:5432/payments?sslmode=verify-full" \
+    username="vault_admin" password="${VAULT_DB_BOOTSTRAP_PASSWORD}" \
+    allowed_roles="payments-rw"
+vault write -force database/rotate-root/payments     # only Vault knows the admin password now
+
+vault write database/roles/payments-rw \
+    db_name=payments \
+    creation_statements="CREATE ROLE \"{{name}}\" WITH LOGIN PASSWORD '{{password}}' VALID UNTIL '{{expiration}}' IN ROLE payments_app;" \
+    revocation_statements="REASSIGN OWNED BY \"{{name}}\" TO payments_owner; DROP OWNED BY \"{{name}}\"; DROP ROLE IF EXISTS \"{{name}}\";" \
+    default_ttl=1h max_ttl=24h</code></pre>
+<pre data-file="db/V2__app_roles.sql"><code class="language-sql">-- payments_owner owns the schema (used by migrations only); payments_app is what Vault's
+-- dynamic roles inherit. No dynamic role can create tables or touch other schemas.
+CREATE ROLE payments_owner NOLOGIN;
+CREATE ROLE payments_app NOLOGIN;
+GRANT USAGE ON SCHEMA payments TO payments_app;
+GRANT SELECT ON payments.account, payments.account_delegate TO payments_app;
+GRANT SELECT, INSERT, UPDATE ON payments.payment TO payments_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE payments_owner IN SCHEMA payments
+  GRANT SELECT ON TABLES TO payments_app;
+-- No DELETE anywhere: payments are corrected by compensating records, never removed.</code></pre>
+<pre data-file="payments-service/…/VaultDataSourceConfig.java"><code class="language-java">package com.example.payments;
+
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+import com.zaxxer.hikari.HikariDataSource;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.vault.core.lease.SecretLeaseContainer;
+import org.springframework.vault.core.lease.domain.RequestedSecret;
+import org.springframework.vault.core.lease.event.SecretLeaseCreatedEvent;
+
+/**
+ * Dynamic Postgres credentials from Vault's database secrets engine, rotated without a
+ * restart. Each credential is a short-lived database role created by Vault; when the
+ * lease reaches its max TTL, Vault issues a new one, we hand it to Hikari and retire
+ * connections that were opened with the old one.
+ */
+@Configuration
+class VaultDataSourceConfig {
+    private static final Logger log = LoggerFactory.getLogger(VaultDataSourceConfig.class);
+
+    @Bean
+    HikariDataSource dataSource(SecretLeaseContainer leases,
+                                @Value("${spring.datasource.url}") String url,
+                                @Value("${payments.vault-db-path:database/creds/payments-rw}") String path)
+            throws InterruptedException {
+        HikariDataSource ds = new HikariDataSource();
+        ds.setJdbcUrl(url);
+        ds.setMaximumPoolSize(20);
+        ds.setMaxLifetime(30 * 60 * 1000L);   // shorter than the lease TTL
+
+        CountDownLatch first = new CountDownLatch(1);
+        RequestedSecret secret = RequestedSecret.rotating(path);
+        leases.addLeaseListener(event -&gt; {
+            if (event.getSource() == secret &amp;&amp; event instanceof SecretLeaseCreatedEvent created) {
+                Map&lt;String, Object&gt; creds = created.getSecrets();
+                // Username and password are the two settings Hikari allows to change at runtime.
+                ds.getHikariConfigMXBean().setUsername((String) creds.get("username"));
+                ds.getHikariConfigMXBean().setPassword((String) creds.get("password"));
+                if (first.getCount() == 0 &amp;&amp; ds.getHikariPoolMXBean() != null) {
+                    ds.getHikariPoolMXBean().softEvictConnections();
+                    log.info("database credentials rotated, lease {}", created.getLease().getLeaseId());
+                }
+                first.countDown();
+            }
+        });
+        leases.addRequestedSecret(secret);
+        if (!first.await(30, TimeUnit.SECONDS)) {
+            throw new IllegalStateException("no database credentials from Vault within 30 s");
+        }
+        return ds;
+    }
+}</code></pre>
+  <p><code>RequestedSecret.rotating</code> tells Spring Vault's lease container to renew the lease and, when it reaches its maximum TTL, to request a fresh credential, which raises a new <code>SecretLeaseCreatedEvent</code>. HikariCP allows the username and password to change at runtime through its configuration MXBean, and <code>softEvictConnections</code> retires idle connections immediately and active ones when they are returned, so the pool converges on the new credential without dropping in-flight work. Connections live at most 30 minutes, well inside the one-hour lease. Vault's revocation statement reassigns anything the dynamic role owns before dropping it, which prevents the classic "role cannot be dropped because objects depend on it" failure.</p>
+
+  <h3>7.6 The ledger: verifying delegated, workload-bound calls in Go</h3>
+<pre data-file="ledger-service/internal/authn/authn.go"><code class="language-go">// Package authn verifies exchanged access tokens and the calling workload's identity.
+package authn
+
+import (
+	"context"
+	"net/http"
+	"slices"
+	"strings"
+
+	"github.com/coreos/go-oidc/v3/oidc"
+)
+
+// Principal is the verified caller: an end user acting through one or more services.
+type Principal struct {
+	Subject string   // the end user
+	Via     []string // delegation chain from nested act claims, nearest first
+	Scopes  []string
+	Peer    string   // SPIFFE id of the calling workload, from the mesh
+	TokenID string
+}
+
+type ctxKey struct{}
+
+// FromContext returns the Principal stored by Middleware.
+func FromContext(ctx context.Context) (Principal, bool) {
+	p, ok := ctx.Value(ctxKey{}).(Principal)
+	return p, ok
+}
+
+type actClaim struct {
+	Sub string    `json:"sub"`
+	Act *actClaim `json:"act,omitempty"`
+}
+
+type claims struct {
+	Scope string    `json:"scope"`
+	Act   *actClaim `json:"act,omitempty"`
+	JTI   string    `json:"jti"`
+}
+
+// Policy for one route: required scope, which services may act for the user, and
+// which workload identities may call. Both checks must pass.
+type Policy struct {
+	Scope        string
+	AllowedActor []string // client ids allowed as the nearest actor, e.g. "payments-service"
+	AllowedPeers []string // e.g. "spiffe://cluster.local/ns/payments/sa/payments-service"
+}
+
+// Verifier wraps an OIDC verifier configured for this service's audience.
+type Verifier struct{ v *oidc.IDTokenVerifier }
+
+// NewVerifier discovers the issuer's keys and checks iss, aud, exp and signature.
+func NewVerifier(ctx context.Context, issuer, audience string) (*Verifier, error) {
+	provider, err := oidc.NewProvider(ctx, issuer)
+	if err != nil {
+		return nil, err
+	}
+	// ClientID is the expected "aud". Access tokens from Keycloak are JWTs, so the
+	// same verifier works; SkipClientIDCheck stays false on purpose.
+	return &amp;Verifier{v: provider.Verifier(&amp;oidc.Config{ClientID: audience})}, nil
+}
+
+// Middleware rejects requests that fail any check with 401/403 and no detail.
+func (vf *Verifier) Middleware(p Policy, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		tok, err := vf.v.Verify(r.Context(), raw)
+		if err != nil {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var c claims
+		if err := tok.Claims(&amp;c); err != nil {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		pr := Principal{Subject: tok.Subject, Scopes: strings.Fields(c.Scope), TokenID: c.JTI,
+			Peer: PeerSPIFFE(r.Header.Get("X-Forwarded-Client-Cert"))}
+		for a := c.Act; a != nil; a = a.Act {
+			pr.Via = append(pr.Via, a.Sub)
+		}
+		switch {
+		case !slices.Contains(pr.Scopes, p.Scope):
+			http.Error(w, "forbidden", http.StatusForbidden)
+		case len(pr.Via) == 0 || !slices.Contains(p.AllowedActor, pr.Via[0]):
+			http.Error(w, "forbidden", http.StatusForbidden) // must be a delegated token
+		case !slices.Contains(p.AllowedPeers, pr.Peer):
+			http.Error(w, "forbidden", http.StatusForbidden) // token replayed from elsewhere
+		default:
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, pr)))
+		}
+	})
+}
+
+// PeerSPIFFE extracts the URI (SPIFFE id) of the client certificate from the XFCC header
+// that the sidecar sets on inbound mTLS requests. With several elements, the last one was
+// added by our own sidecar and is the only one we trust.
+func PeerSPIFFE(xfcc string) string {
+	if xfcc == "" {
+		return ""
+	}
+	elems := strings.Split(xfcc, ",")
+	for _, kv := range strings.Split(elems[len(elems)-1], ";") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(kv), "URI="); ok {
+			return strings.Trim(v, `"`)
+		}
+	}
+	return ""
+}</code></pre>
+  <p>The XFCC check is defence in depth, not the primary control: the Istio <code>AuthorizationPolicy</code> in Section 7.8 already refuses requests from other principals before they reach the process. The application check protects against a misconfigured policy and makes the peer identity available for audit. The header is trustworthy only because the ledger's own sidecar sets it on inbound mTLS connections; the code reads the last element, the one appended by that sidecar, and the ledger port is not reachable except through the sidecar <span class="tag version">Version-sensitive · checked Nov 2026</span>.</p>
+<pre data-file="ledger-service/internal/audit/chain.go"><code class="language-go">// Package audit writes a tamper-evident, append-only audit log.
+//
+// Each record carries the SHA-256 hash of the previous record, so deleting or editing
+// any record breaks every hash after it. The head hash is periodically signed by a key
+// held outside the service (Vault transit) and stored separately, so an attacker who
+// can rewrite the whole file still cannot forge a signed head.
+package audit
+
+import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"time"
+)
+
+// Event is what services record. Never put tokens, secrets or full account numbers here.
+type Event struct {
+	Time     time.Time         `json:"time"`
+	Actor    string            `json:"actor"`              // end user (sub)
+	Via      []string          `json:"via,omitempty"`      // delegation chain from the act claim
+	Peer     string            `json:"peer,omitempty"`     // SPIFFE id of the calling workload
+	Action   string            `json:"action"`
+	Resource string            `json:"resource"`
+	Outcome  string            `json:"outcome"`            // allow, deny, error, done
+	Details  map[string]string `json:"details,omitempty"`
+}
+
+// Record is an Event plus chain fields, serialised as one JSON line.
+type Record struct {
+	Seq      uint64 `json:"seq"`
+	PrevHash string `json:"prev"`
+	Event    Event  `json:"event"`
+	Hash     string `json:"hash"`
+}
+
+// Chain appends records to w. It is safe for concurrent use.
+type Chain struct {
+	mu   sync.Mutex
+	w    io.Writer
+	seq  uint64
+	head string
+}
+
+// NewChain continues a chain from a known sequence number and head hash ("" for a new log).
+func NewChain(w io.Writer, seq uint64, head string) *Chain {
+	if head == "" {
+		head = genesis
+	}
+	return &amp;Chain{w: w, seq: seq, head: head}
+}
+
+const genesis = "0000000000000000000000000000000000000000000000000000000000000000"
+
+func hashOf(seq uint64, prev string, e Event) (string, error) {
+	body, err := json.Marshal(struct {
+		Seq  uint64 `json:"seq"`
+		Prev string `json:"prev"`
+		E    Event  `json:"event"`
+	}{seq, prev, e})
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// Append writes one record and returns its hash.
+func (c *Chain) Append(e Event) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e.Time.IsZero() {
+		e.Time = time.Now().UTC()
+	}
+	seq := c.seq + 1
+	h, err := hashOf(seq, c.head, e)
+	if err != nil {
+		return "", err
+	}
+	line, err := json.Marshal(Record{Seq: seq, PrevHash: c.head, Event: e, Hash: h})
+	if err != nil {
+		return "", err
+	}
+	if _, err := c.w.Write(append(line, '\n')); err != nil {
+		return "", fmt.Errorf("audit write failed: %w", err) // caller must fail the request
+	}
+	c.seq, c.head = seq, h
+	return h, nil
+}
+
+// Head returns the current sequence number and hash, for signing and anchoring.
+func (c *Chain) Head() (uint64, string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.seq, c.head
+}
+
+// ErrTampered reports the first record whose chain or hash does not verify.
+var ErrTampered = errors.New("audit log tampered")
+
+// Verify reads a log and checks every link. It returns the final sequence and head.
+func Verify(r io.Reader) (uint64, string, error) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	prev, seq := genesis, uint64(0)
+	for sc.Scan() {
+		var rec Record
+		if err := json.Unmarshal(sc.Bytes(), &amp;rec); err != nil {
+			return seq, prev, fmt.Errorf("%w: unreadable record after seq %d", ErrTampered, seq)
+		}
+		if rec.Seq != seq+1 || rec.PrevHash != prev {
+			return seq, prev, fmt.Errorf("%w: broken link at seq %d", ErrTampered, rec.Seq)
+		}
+		h, err := hashOf(rec.Seq, rec.PrevHash, rec.Event)
+		if err != nil || h != rec.Hash {
+			return seq, prev, fmt.Errorf("%w: hash mismatch at seq %d", ErrTampered, rec.Seq)
+		}
+		seq, prev = rec.Seq, rec.Hash
+	}
+	return seq, prev, sc.Err()
+}</code></pre>
+<pre data-file="ledger-service/internal/audit/chain_test.go"><code class="language-go">package audit
+
+import (
+	"bytes"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestChainDetectsTampering(t *testing.T) {
+	var buf bytes.Buffer
+	c := NewChain(&amp;buf, 0, "")
+	for _, out := range []string{"allow", "deny", "allow"} {
+		if _, err := c.Append(Event{Time: time.Unix(1, 0).UTC(), Actor: "u-1", Action: "posting.create",
+			Resource: "acc-9", Outcome: out}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seq, head, err := Verify(bytes.NewReader(buf.Bytes()))
+	if err != nil || seq != 3 {
+		t.Fatalf("clean log should verify: seq=%d err=%v", seq, err)
+	}
+	if _, h := c.Head(); h != head {
+		t.Fatalf("head mismatch")
+	}
+
+	edited := strings.Replace(buf.String(), `"outcome":"deny"`, `"outcome":"allow"`, 1)
+	if _, _, err := Verify(strings.NewReader(edited)); !errors.Is(err, ErrTampered) {
+		t.Fatalf("edit not detected: %v", err)
+	}
+
+	lines := strings.SplitAfter(buf.String(), "\n")
+	deleted := lines[0] + lines[2]
+	if _, _, err := Verify(strings.NewReader(deleted)); !errors.Is(err, ErrTampered) {
+		t.Fatalf("deletion not detected: %v", err)
+	}
+}</code></pre>
+<pre data-file="ledger-service/cmd/ledger/main.go"><code class="language-go">package main
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"example.com/meridian/ledger/internal/audit"
+	"example.com/meridian/ledger/internal/authn"
+)
+
+type postingRequest struct {
+	Account  string `json:"account"`
+	Amount   string `json:"amount"` // decimal string; never float for money
+	Currency string `json:"currency"`
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+
+	verifier, err := authn.NewVerifier(ctx, os.Getenv("OIDC_ISSUER"), "ledger-service")
+	if err != nil {
+		log.Error("oidc discovery failed", "err", err)
+		os.Exit(1)
+	}
+	// Audit lines go to a dedicated file shipped by a log agent to an object-locked bucket.
+	f, err := os.OpenFile("/var/log/audit/ledger.jsonl", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		log.Error("audit log unavailable", "err", err)
+		os.Exit(1)
+	}
+	defer f.Close()
+	chain := audit.NewChain(f, 0, "") // production: resume seq/head from the last signed checkpoint
+
+	postings := verifier.Middleware(authn.Policy{
+		Scope:        "ledger:post",
+		AllowedActor: []string{"payments-service"},
+		AllowedPeers: []string{"spiffe://cluster.local/ns/payments/sa/payments-service"},
+	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, _ := authn.FromContext(r.Context())
+		var req postingRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&amp;req); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		// ... validate, then write the double-entry posting in one DB transaction ...
+		if _, err := chain.Append(audit.Event{Actor: p.Subject, Via: p.Via, Peer: p.Peer,
+			Action: "posting.create", Resource: req.Account, Outcome: "done",
+			Details: map[string]string{"currency": req.Currency, "token_id": p.TokenID,
+				"idempotency_key": r.Header.Get("Idempotency-Key")}}); err != nil {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable) // no audit, no posting
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "posted"})
+	}))
+
+	mux := http.NewServeMux()
+	mux.Handle("POST /v1/postings", postings)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+
+	srv := &amp;http.Server{Addr: ":8080", Handler: mux, ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second}
+	go func() {
+		&lt;-ctx.Done()
+		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdown)
+	}()
+	log.Info("ledger-service listening", "addr", srv.Addr)
+	if err := srv.ListenAndServe(); err != nil &amp;&amp; err != http.ErrServerClosed {
+		log.Error("server failed", "err", err)
+		os.Exit(1)
+	}
+}</code></pre>
+<pre data-file="payments-service/…/AuditEvents.java"><code class="language-java">package com.example.payments;
+
+import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.UUID;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.stereotype.Component;
+
+import tools.jackson.databind.json.JsonMapper;
+
+/**
+ * Security audit events go to a dedicated logger whose appender writes JSON lines to
+ * stdout with an "audit" marker. The log pipeline routes them to an append-only topic
+ * and an object-locked bucket. Never log tokens, secrets or full account numbers.
+ */
+@Component
+class AuditEvents {
+    private static final Logger AUDIT = LoggerFactory.getLogger("AUDIT");
+    private static final JsonMapper JSON = JsonMapper.builder().build();
+
+    void decision(Jwt user, String action, String resourceId, PolicyClient.Decision d, UUID requestKey) {
+        emit(user, action, resourceId, d.allow() ? "allow" : "deny", Map.of("reasons", d.reasons()), requestKey);
+    }
+
+    void action(Jwt user, String action, String resourceId, String outcome, UUID requestKey) {
+        emit(user, action, resourceId, outcome, Map.of(), requestKey);
+    }
+
+    private void emit(Jwt user, String action, String resourceId, String outcome,
+                      Map&lt;String, Object&gt; details, UUID requestKey) {
+        Map&lt;String, Object&gt; e = new LinkedHashMap&lt;&gt;();
+        e.put("type", "audit");
+        e.put("time", Instant.now().toString());
+        e.put("service", "payments-service");
+        e.put("actor", user.getSubject());
+        e.put("client", user.getClaimAsString("azp"));
+        e.put("session", user.getClaimAsString("sid"));
+        e.put("action", action);
+        e.put("resource", resourceId);
+        e.put("outcome", outcome);
+        e.put("request_key", requestKey.toString());
+        e.put("token_id", user.getId());
+        e.put("details", details);
+        AUDIT.info(JSON.writeValueAsString(e));
+    }
+}</code></pre>
+<pre class="ascii">
+$ go vet ./... &amp;&amp; go test ./...
+ok   example.com/meridian/ledger/internal/audit   0.002s
+ok   example.com/meridian/ledger/internal/authn   0.003s
+</pre>
+
+  <h3>7.7 Hardened containers and Kubernetes objects</h3>
+<pre data-file="payments-service/Dockerfile"><code class="language-dockerfile"># syntax=docker/dockerfile:1
+FROM eclipse-temurin:21-jdk AS build
+WORKDIR /src
+COPY . .
+RUN ./mvnw -B -q package -DskipTests \
+ &amp;&amp; java -Djarmode=tools -jar target/payments-service-1.0.0.jar extract --layers --launcher --destination /layers
+
+# Distroless: no shell, no package manager; runs as non-root (uid 65532).
+FROM gcr.io/distroless/java21-debian12:nonroot
+WORKDIR /app
+COPY --from=build /layers/dependencies/ ./
+COPY --from=build /layers/spring-boot-loader/ ./
+COPY --from=build /layers/snapshot-dependencies/ ./
+COPY --from=build /layers/application/ ./
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "org.springframework.boot.loader.launch.JarLauncher"]</code></pre>
+<pre data-file="ledger-service/Dockerfile"><code class="language-dockerfile"># syntax=docker/dockerfile:1
+FROM golang:1.24 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/ledger ./cmd/ledger
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/ledger /ledger
+USER 65532:65532
+ENTRYPOINT ["/ledger"]</code></pre>
+<pre data-file="deploy/k8s/payments/deployment.yaml"><code class="language-yaml">apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: payments-service
+  namespace: payments
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payments-service
+  namespace: payments
+spec:
+  replicas: 3
+  selector: {matchLabels: {app: payments-service}}
+  template:
+    metadata:
+      labels: {app: payments-service, version: v1}
+    spec:
+      serviceAccountName: payments-service
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: app
+          image: ghcr.io/meridian/payments-service@sha256:REPLACE_WITH_DIGEST   # digest, never a tag
+          ports: [{containerPort: 8080}]
+          env:
+            - {name: SPRING_CLOUD_VAULT_KUBERNETES_SERVICE_ACCOUNT_TOKEN_FILE, value: /var/run/secrets/vault/token}
+          volumeMounts:
+            - {name: vault-token, mountPath: /var/run/secrets/vault, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+          resources:
+            requests: {cpu: 500m, memory: 768Mi}
+            limits: {memory: 1Gi}
+          readinessProbe: {httpGet: {path: /actuator/health/readiness, port: 8080}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+        - name: opa
+          image: openpolicyagent/opa@sha256:REPLACE_WITH_DIGEST
+          args: ["run", "--server", "--addr=127.0.0.1:8181", "--config-file=/config/opa-config.yaml",
+                 "--disable-telemetry"]
+          volumeMounts: [{name: opa-config, mountPath: /config, readOnly: true}]
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+      volumes:
+        - name: vault-token                 # short-lived, audience-bound token only Vault accepts
+          projected:
+            sources:
+              - serviceAccountToken: {path: token, audience: vault, expirationSeconds: 600}
+        - name: opa-config
+          configMap: {name: payments-opa-config}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: payments
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: payments-service
+  namespace: payments
+spec:
+  podSelector: {matchLabels: {app: payments-service}}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: edge}}}]
+      ports: [{port: 8080}]
+  egress:
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ledger}}}]
+      ports: [{port: 8080}]
+    - to: [{podSelector: {matchLabels: {app: payments-db}}}]
+      ports: [{port: 5432}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault}}}]
+      ports: [{port: 8200}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: keycloak}}}]
+      ports: [{port: 8443}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: platform}}}]
+      ports: [{port: 443}]                  # policy bundle server
+    - to: [{namespaceSelector: {}, podSelector: {matchLabels: {k8s-app: kube-dns}}}]
+      ports: [{port: 53, protocol: UDP}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: istio-system}}}]
+      ports: [{port: 15012}]                # istiod: certificates and config</code></pre>
+
+  <h3>7.8 Mesh: mTLS and service-to-service allow-lists</h3>
+<pre data-file="deploy/mesh/ledger.yaml"><code class="language-yaml">apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: istio-system            # mesh-wide: no plaintext anywhere
+spec:
+  mtls: {mode: STRICT}
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: deny-by-default
+  namespace: ledger
+spec: {}                              # ALLOW policy with no rules: matches nothing, so all is denied
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: ledger-postings
+  namespace: ledger
+spec:
+  selector: {matchLabels: {app: ledger-service}}
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals: ["cluster.local/ns/payments/sa/payments-service"]
+      to:
+        - operation:
+            methods: ["POST"]
+            paths: ["/v1/postings"]
+    - from:
+        - source:
+            principals: ["cluster.local/ns/istio-system/sa/istio-ingressgateway-service-account"]
+      to:
+        - operation: {methods: ["GET"], paths: ["/healthz"]}
+---
+apiVersion: security.istio.io/v1
+kind: RequestAuthentication              # the mesh also validates JWTs: a second token check
+metadata:
+  name: ledger-jwt
+  namespace: ledger
+spec:
+  selector: {matchLabels: {app: ledger-service}}
+  jwtRules:
+    - issuer: https://id.meridian.example/realms/meridian
+      jwksUri: https://id.meridian.example/realms/meridian/protocol/openid-connect/certs
+      audiences: ["ledger-service"]
+      forwardOriginalToken: true</code></pre>
+
+  <h3>7.9 Admission: only signed, attested images run</h3>
+<pre data-file="deploy/admission/verify-images.yaml"><code class="language-yaml">apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: meridian-verify-images
+spec:
+  webhookTimeoutSeconds: 30
+  background: false
+  rules:
+    - name: only-meridian-registry
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaces: [payments, accounts, ledger, notify]
+      validate:
+        failureAction: Enforce
+        message: "Images must come from ghcr.io/meridian and be referenced by digest."
+        pattern:
+          spec:
+            containers:
+              - image: "ghcr.io/meridian/*@sha256:*"
+    - name: signed-by-release-workflow
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaces: [payments, accounts, ledger, notify]
+      verifyImages:
+        - imageReferences: ["ghcr.io/meridian/*"]
+          failureAction: Enforce
+          mutateDigest: false
+          verifyDigest: true
+          required: true
+          attestors:
+            - entries:
+                - keyless:
+                    issuer: https://token.actions.githubusercontent.com
+                    subjectRegExp: '^https://github\.com/meridian/[a-z-]+/\.github/workflows/release\.yml@refs/heads/main$'
+                    rekor: {url: https://rekor.sigstore.dev}
+          attestations:
+            - type: https://cyclonedx.org/bom
+              attestors:
+                - entries:
+                    - keyless:
+                        issuer: https://token.actions.githubusercontent.com
+                        subjectRegExp: '^https://github\.com/meridian/[a-z-]+/\.github/workflows/release\.yml@refs/heads/main$'
+                        rekor: {url: https://rekor.sigstore.dev}
+              conditions:
+                - all:
+                    - key: "{{ components[].name | length(@) }}"
+                      operator: GreaterThan
+                      value: 0</code></pre>
+  <p>The first rule restricts registries and requires digests. The second verifies a keyless Sigstore signature whose certificate subject is the release workflow on <code>main</code> of a Meridian repository, issued by GitHub's OIDC provider and recorded in the Rekor log, and requires a CycloneDX SBOM attestation from the same identity. The OPA sidecar image (from Docker Hub) needs its own rule, verifying the OPA project's published signatures or, more simply, a mirrored copy re-signed by your pipeline after scanning. Field names such as <code>failureAction</code> and <code>subjectRegExp</code> have changed across Kyverno releases, and Kyverno also offers a newer <code>ImageValidatingPolicy</code> type, so check against your version <span class="tag version">Version-sensitive · checked Nov 2026</span>. Before enforcing, run in <code>Audit</code> mode for a week and fix every reported image.</p>
+
+  <h3>7.10 Release pipeline: build, SBOM, scan, sign, attest</h3>
+<pre data-file=".github/workflows/release.yml"><code class="language-yaml">name: release
+on:
+  push:
+    branches: [main]
+permissions: {contents: read}
+jobs:
+  image:
+    runs-on: ubuntu-24.04              # hosted runner: an isolated, ephemeral build (SLSA Build L3 needs this)
+    permissions:
+      contents: read
+      packages: write                  # push to ghcr.io
+      id-token: write                  # OIDC token for keyless signing
+      attestations: write              # GitHub artifact attestations (provenance)
+    env:
+      IMAGE: ghcr.io/meridian/payments-service
+    steps:
+      # Pin every third-party action to a full commit SHA in practice; tags shown for readability.
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with: {distribution: temurin, java-version: "21", cache: maven}
+      - run: ./mvnw -B verify          # unit + integration tests, CycloneDX SBOM of dependencies
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with: {registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}"}
+      - id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+      - name: SBOM of the image
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
+          format: cyclonedx-json
+          output-file: image.cdx.json
+      - name: Vulnerability gate
+        uses: anchore/scan-action@v6
+        with: {sbom: image.cdx.json, fail-build: true, severity-cutoff: high}
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign and attest (keyless)
+        env: {REF: "${{ env.IMAGE }}@${{ steps.push.outputs.digest }}"}
+        run: |
+          cosign sign --yes "$REF"
+          cosign attest --yes --type cyclonedx --predicate image.cdx.json "$REF"
+      - name: SLSA provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+      - name: Propose deployment (GitOps)
+        run: ./scripts/open-gitops-pr.sh "${{ env.IMAGE }}@${{ steps.push.outputs.digest }}"
+        env: {GH_TOKEN: "${{ secrets.GITOPS_BOT_TOKEN }}"}</code></pre>
+  <p>Anyone can verify what the cluster verifies:</p>
+<pre><code class="language-bash">cosign verify ghcr.io/meridian/payments-service@sha256:… \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github\.com/meridian/payments-service/\.github/workflows/release\.yml@refs/heads/main$'
+
+gh attestation verify oci://ghcr.io/meridian/payments-service@sha256:… --owner meridian</code></pre>
+
+  <h3>7.11 Security testing in CI</h3>
+<pre data-file=".github/workflows/security.yml"><code class="language-yaml">name: security
+on: [pull_request]
+permissions: {contents: read, security-events: write}
+jobs:
+  secrets:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with: {fetch-depth: 0}
+      - uses: gitleaks/gitleaks-action@v2       # fails on committed secrets
+        env: {GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"}
+  sast:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: github/codeql-action/init@v3
+        with: {languages: "java-kotlin, go", queries: security-extended}
+      - uses: github/codeql-action/autobuild@v3
+      - uses: github/codeql-action/analyze@v3
+  dependencies:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: google/osv-scanner-action/osv-scanner-action@v2
+        with: {scan-args: "--recursive ./"}
+  iac-and-manifests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: aquasecurity/trivy-action@0.33.1
+        with: {scan-type: config, scan-ref: deploy, severity: "HIGH,CRITICAL", exit-code: "1"}
+      - name: Kyverno policies against the manifests (shift admission left)
+        run: kyverno apply deploy/admission/ --resource deploy/k8s/ --policy-report
+  policy-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: open-policy-agent/setup-opa@v2
+      - run: opa fmt --fail policies/ &amp;&amp; opa check --strict policies/ &amp;&amp; opa test -v policies/
+  authz-integration:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with: {distribution: temurin, java-version: "21", cache: maven}
+      # Testcontainers: Keycloak with the realm export, Postgres, OPA with the policies.
+      # Tests: wrong audience -> 401, missing scope -> 403, stranger -> 404, replayed
+      # idempotency key -> 409, ledger token used at payments -> 401, user token at ledger -> 401.
+      - run: ./mvnw -B -pl payments-service verify -Pauthz-it
+  dast:
+    runs-on: ubuntu-24.04
+    needs: [authz-integration]
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker compose -f deploy/ephemeral/compose.yml up -d --wait
+      - uses: zaproxy/action-api-scan@v0.9.0
+        with: {target: "http://localhost:8080/v3/api-docs", format: openapi, fail_action: true}</code></pre>
+  <p>The tests that matter most are the <strong>negative authorisation tests</strong> in <code>authz-integration</code>: a matrix of tokens (wrong issuer, wrong audience, expired, missing scope, exchanged token for another audience, user token presented to the ledger) against every endpoint, asserting 401 or 403 and never 200. Broken access control has topped the OWASP Top 10 since 2021 and remains first in the 2025 edition <span class="tag version">Version-sensitive · checked Nov 2026</span>, and scanners rarely find it. Only tests that know your authorisation model do. Generate the matrix from the OpenAPI document so a new endpoint without tests fails the build.</p>
+
+  <h3>7.12 The threat model (STRIDE register)</h3>
+  <p>The register lives in Git next to the code (<code>threat-model/register.yaml</code>), is reviewed when a data flow changes, and is summarised here. L = likelihood, I = impact, each 1–3.</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>#</th><th>Element</th><th>STRIDE</th><th>Threat</th><th>L×I</th><th>Controls</th></tr></thead>
+    <tbody>
+      <tr><td>T1</td><td>Browser → edge</td><td>S</td><td>Stolen session or token replayed by an attacker</td><td>2×3=6</td><td>5-min tokens, BFF with HTTP-only cookie, refresh rotation, DPoP for public API clients, anomaly detection on token use</td></tr>
+      <tr><td>T2</td><td>payments → ledger</td><td>S, E</td><td>Compromised internal service (e.g. notifications) calls ledger</td><td>2×3=6</td><td>Mesh AuthorizationPolicy (principal allow-list), NetworkPolicy, exchanged token with actor allow-list</td></tr>
+      <tr><td>T3</td><td>payments-service</td><td>E</td><td>IDOR: user pays from someone else's account</td><td>3×3=9</td><td>OPA ownership/delegation policy, 404 for not-yours, negative authz test matrix</td></tr>
+      <tr><td>T4</td><td>Token in logs</td><td>I</td><td>Bearer tokens written to logs or traces</td><td>2×2=4</td><td>Log redaction filter, audit schema without tokens (only <code>jti</code>), log scanning for JWT patterns</td></tr>
+      <tr><td>T5</td><td>OPA sidecar</td><td>T</td><td>Malicious policy bundle allows everything</td><td>1×3=3</td><td>Signed bundles, policy PR review by risk, <code>opa test</code> in CI, decision-log anomaly alerts</td></tr>
+      <tr><td>T6</td><td>OPA unavailable</td><td>D</td><td>Policy engine down blocks payments</td><td>2×2=4</td><td>Sidecar (no network dependency), last-good bundle on disk, fail closed with alerting, SLO</td></tr>
+      <tr><td>T7</td><td>Database credentials</td><td>I, E</td><td>Leaked DB password used from outside</td><td>2×3=6</td><td>Vault dynamic per-pod roles, 24 h max, network policy to DB, <code>verify-full</code> TLS, least-privilege role</td></tr>
+      <tr><td>T8</td><td>CI / registry</td><td>T</td><td>Malicious image pushed by compromised dependency or runner</td><td>2×3=6</td><td>Keyless signing tied to release workflow, SLSA provenance, Kyverno admission, pinned actions, minimal workflow permissions</td></tr>
+      <tr><td>T9</td><td>Ledger audit log</td><td>R, T</td><td>Insider deletes or edits audit records</td><td>1×3=3</td><td>Hash chain, signed heads via Vault transit, object lock (compliance mode), separate admin roles</td></tr>
+      <tr><td>T10</td><td>Keycloak</td><td>D, S</td><td>IdP outage or admin account takeover</td><td>1×3=3</td><td>Clustered IdP, admin console not internet-facing, WebAuthn for admins, realm config as code, IdP audit events to SIEM</td></tr>
+      <tr><td>T11</td><td>Edge API</td><td>D</td><td>Credential stuffing and request floods</td><td>3×2=6</td><td>WAF, per-client and per-IP rate limits, bot detection on login, account lockout with backoff</td></tr>
+      <tr><td>T12</td><td>Users</td><td>R</td><td>User denies having made a payment</td><td>2×2=4</td><td>Step-up MFA for large payments with <code>acr</code> in the audit record, signed audit trail, notification on every payment</td></tr>
+    </tbody>
+  </table></div>
+  <p>Walk the data-flow diagram (Figure 13.5.4) element by element and ask the six STRIDE questions for each process, data store and flow crossing a trust boundary. The value is less in the table than in the conversation that produces it: T2 was found exactly that way, by asking "who can spoof a call to the ledger?". Detailed technique is in <a href="p11-01-security-foundations-owasp.html">Chapter 11.1</a>.</p>
+</section>
+
+<section id="applications">
+  <h2>8. Applications: Implementation Milestones</h2>
+  <p>Zero trust is introduced in stages on a running system. The order below delivers the largest risk reduction first and keeps every step reversible. Each milestone runs in audit or permissive mode before enforcement.</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Milestone</th><th>Scope</th><th>Acceptance criteria</th></tr></thead>
+    <tbody>
+      <tr><td>M1 Threat model and inventory</td><td>Data-flow diagram, STRIDE register, service and secret inventory, SBOMs for all current images</td><td>Every service and flow has STRIDE entries with owners; top risks (score at least 6) have planned controls; SBOM search answers "where is library X?"</td></tr>
+      <tr><td>M2 Edge identity</td><td>Keycloak realm as code, PKCE, MFA, audience-specific 5-minute tokens, resource servers with audience checks</td><td>Negative token matrix (issuer, audience, expiry, scope) passes for every endpoint; no endpoint accepts a token for another audience</td></tr>
+      <tr><td>M3 Mesh mTLS</td><td>Istio in permissive mode, then STRICT; default-deny AuthorizationPolicies with explicit allows; NetworkPolicies</td><td>Mesh telemetry shows 100% mTLS; an unlisted call (notification → ledger) is denied in staging and production; no plaintext ports reachable</td></tr>
+      <tr><td>M4 Token exchange</td><td>Exchange for every service-to-service call carrying a user; ledger verifies audience, scope, actor and peer</td><td>Ledger rejects user tokens and tokens for other audiences; exchanged tokens live 2 minutes or less; IdP exchange p99 under 20 ms at peak load</td></tr>
+      <tr><td>M5 Policy as code</td><td>OPA sidecars, signed bundles, payment policy with tests, decision logs linked to audit</td><td>100% of payment decisions go through OPA; policy tests cover every rule; OPA outage test fails closed and alerts</td></tr>
+      <tr><td>M6 Dynamic secrets</td><td>Vault Kubernetes auth, database engine, rotation in the pool, removal of static secrets</td><td>No static DB password in any manifest or Secret (scanned); forced rotation test causes zero failed requests; mean credential age under 12 h</td></tr>
+      <tr><td>M7 Supply chain</td><td>SBOM, signing, provenance in release; Kyverno in audit, then enforce</td><td>An unsigned image and an image signed from a fork are both rejected in production; all running images verify</td></tr>
+      <tr><td>M8 Audit and detection</td><td>Audit schema, hash chain with signed heads, object lock, SIEM rules (spikes in denies, token misuse, admission rejections)</td><td>Tampering drill detected by verification job; a full "who did what" reconstruction for a sample payment in under 15 minutes</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section id="case-studies">
+  <h2>9. Case Studies and Reference Points</h2>
+  <h3>9.1 Google BeyondCorp <span class="tag fact">Verified</span></h3>
+  <p>Google's article <a href="https://www.usenix.org/publications/login/dec14/ward">"BeyondCorp: A New Approach to Enterprise Security"</a> (Ward and Beyer, USENIX <em>;login:</em>, December 2014) describes moving access decisions from the network perimeter to per-request checks of user and device identity, with every access going through an access proxy. This capstone applies the same idea inside the cluster: the "inside" network grants nothing, and every request carries verifiable identities.</p>
+  <h3>9.2 NIST SP 800-207 <span class="tag fact">Verified</span></h3>
+  <p><a href="https://csrc.nist.gov/pubs/sp/800/207/final">NIST Special Publication 800-207, Zero Trust Architecture</a> (2020) defines the logical components (policy engine, policy administrator, policy enforcement point) and deployment models. Mapping this design to it: Keycloak and OPA are policy decision components, the Spring Security filter chain, Istio proxies and Kyverno are enforcement points, and the audit pipeline provides the continuous monitoring the document calls for.</p>
+  <h3>9.3 Keycloak standard token exchange <span class="tag fact">Verified</span></h3>
+  <p>The Keycloak project announced in <a href="https://www.keycloak.org/2025/05/standard-token-exchange-kc-26-2">"Standard Token Exchange is now officially supported in Keycloak 26.2"</a> that the RFC 8693 internal-to-internal exchange became a supported feature, with the earlier implementation renamed legacy token exchange. The <a href="https://www.keycloak.org/securing-apps/token-exchange">token exchange documentation</a> describes the requirements used in this chapter: a confidential requesting client with standard token exchange enabled and an access token as the requested type. External-token and impersonation scenarios still need the legacy feature, which is a design constraint if you federate tokens from other IdPs.</p>
+  <h3>9.4 Kubernetes signs its own release artefacts <span class="tag fact">Verified</span></h3>
+  <p>The Kubernetes project signs its container images and binaries with Sigstore, and documents how to check them in <a href="https://kubernetes.io/docs/tasks/administer-cluster/verify-signed-artifacts/">"Verify Signed Kubernetes Artifacts"</a> using <code>cosign verify</code> with the expected certificate identity and OIDC issuer. It is a large, public example of the keyless model this chapter uses: trust is anchored in the identity of the build workflow, recorded in a transparency log, rather than in a long-lived key.</p>
+  <h3>9.5 SLSA and Sigstore <span class="tag fact">Verified</span></h3>
+  <p>The <a href="https://slsa.dev/spec/v1.2/">SLSA specification</a> defines build levels: L1 requires provenance to exist, L2 requires it to be signed by a hosted build platform, and L3 requires a hardened platform that isolates builds and protects signing material from user-defined build steps. The design here (hosted runners, attestations generated by the platform, verification at deploy) targets Build L3. The Sigstore paper by Newman, Meyers and Torres-Arias, "Sigstore: Software Signing for Everybody" (ACM CCS 2022), explains the keyless model of short-lived certificates bound to OIDC identities and a public transparency log.</p>
+</section>
+
+<section id="tradeoffs-limits">
+  <h2>10. Advantages and Limitations</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Control</th><th>Advantage</th><th>Limitation</th><th>Operational cost</th></tr></thead>
+    <tbody>
+      <tr><td>Short, audience-specific tokens</td><td>Small blast radius for theft</td><td>More IdP traffic; clock skew matters</td><td>IdP capacity, monitoring of token errors</td></tr>
+      <tr><td>Token exchange</td><td>User identity preserved with narrow scope; delegation chain auditable</td><td>IdP on the hot path; IdP-specific claim shapes</td><td>Cache tuning; IdP SLO</td></tr>
+      <tr><td>Mesh mTLS + AuthorizationPolicy</td><td>Encryption and workload identity everywhere without app changes</td><td>Sidecar resource overhead; another control plane to upgrade; debugging is harder</td><td>Platform team; mesh upgrades; policy reviews</td></tr>
+      <tr><td>OPA policies</td><td>Reviewable, testable, language-neutral decisions with logs</td><td>Policy needs data (ownership) passed in; Rego learning curve</td><td>Bundle pipeline, signing keys, decision log volume</td></tr>
+      <tr><td>Vault dynamic credentials</td><td>No long-lived secrets; per-pod attribution</td><td>Vault becomes critical infrastructure; DB role churn</td><td>Vault HA cluster, unseal and backup procedures</td></tr>
+      <tr><td>Signing + admission</td><td>Only pipeline-built images run</td><td>Signing proves origin, not safety; break-glass needed</td><td>Policy maintenance, exception process</td></tr>
+      <tr><td>Hash-chained audit</td><td>Tampering detectable</td><td>Chain is per writer; ordering across services needs timestamps and ids</td><td>Verification jobs, key management for head signing</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section id="tradeoffs">
+  <h2>11. Engineering Trade-offs</h2>
+  <h3>11.1 Decision table</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Decision</th><th>Option A</th><th>Option B</th><th>Choose A when</th><th>Choose B when</th></tr></thead>
+    <tbody>
+      <tr><td>Service-to-service user context</td><td>Token exchange per audience</td><td>Forward the user's token</td><td>Services have different trust levels; regulated actions</td><td>Two services owned by one team with identical trust (still use audiences)</td></tr>
+      <tr><td>Internal identity</td><td>Internal signed token minted by the gateway</td><td>IdP token exchange</td><td>Very high call volume, IdP latency unacceptable; gateway is hardened</td><td>Standard protocols and IdP-managed policy preferred (this design)</td></tr>
+      <tr><td>Mesh mode</td><td>Sidecars</td><td>Ambient (ztunnel + waypoints)</td><td>Need L7 policy everywhere today; mature tooling</td><td>Many pods, resource pressure; L4 mTLS everywhere with L7 only where needed</td></tr>
+      <tr><td>Authorisation engine</td><td>OPA</td><td>Cedar / OpenFGA</td><td>Attribute-based rules over request context</td><td>Cedar: analysable permit/forbid with typed schema. OpenFGA: relationship graphs (sharing, hierarchies)</td></tr>
+      <tr><td>PDP placement</td><td>Sidecar per pod</td><td>Central service</td><td>Latency and availability matter most</td><td>Policies need large shared data; few callers</td></tr>
+      <tr><td>Secrets delivery</td><td>App talks to Vault (Spring Cloud Vault)</td><td>Vault Agent / CSI driver writes files</td><td>Need in-process rotation without restarts</td><td>Polyglot services, no Vault client library, restart on rotation acceptable</td></tr>
+      <tr><td>Signing keys</td><td>Keyless (Sigstore, OIDC)</td><td>KMS-held key</td><td>Public or cloud CI with OIDC; want no key management</td><td>Air-gapped builds; private transparency log not available</td></tr>
+    </tbody>
+  </table></div>
+  <h3>11.2 How much zero trust?</h3>
+  <p>Every control has a cost in latency, complexity and on-call load. A useful rule is to match controls to the value an attacker gets from a component <span class="tag opinion">Opinion</span>. The ledger, which moves money, gets every layer. An internal metrics dashboard gets OIDC at the edge, mTLS (free once the mesh exists), signed images (free once the pipeline exists) and nothing bespoke. Controls implemented once in the platform (mesh, admission, Vault, pipelines) are nearly free for each additional service, which is why platform teams should own them and application teams should consume them.</p>
+  <h3>11.3 Fail open or fail closed?</h3>
+  <p>For authorisation, fail closed: if OPA is unreachable, deny. Make that rare by running OPA as a sidecar with its last bundle on disk. For admission control, fail closed in production namespaces, but provide a documented break-glass path (a namespace label that only two named roles can set, which itself raises an alert) for incidents where the registry or Rekor is unavailable. For audit logging, fail closed for money movement (no audit, no posting) and fail open with buffering for low-risk reads.</p>
+</section>
+
+<section id="mistakes">
+  <h2>12. Common Mistakes</h2>
+  <ul>
+    <li><strong>Forwarding the user's token everywhere.</strong> Every service becomes able to impersonate the user to every other service. Exchange per audience.</li>
+    <li><strong>Not checking the audience.</strong> A resource server that checks only issuer and signature accepts tokens minted for any client in the realm. Always configure <code>audiences</code>.</li>
+    <li><strong>Trusting identity headers.</strong> <code>X-User-Id</code> set by the gateway is forgeable by any pod that can reach the service. Use signed tokens, and strip such headers at the edge.</li>
+    <li><strong>mTLS in permissive mode forever.</strong> Permissive is a migration step. Until STRICT, plaintext clients are still accepted.</li>
+    <li><strong>Mesh policies without default deny.</strong> Allow policies are only meaningful when everything else is denied.</li>
+    <li><strong>Failing open on policy errors.</strong> A <code>catch</code> that returns <code>true</code> turns every outage into an authorisation bypass.</li>
+    <li><strong>Policy without tests.</strong> Rego is code. An untested policy change is an untested security change.</li>
+    <li><strong>Vault with a static bootstrap secret.</strong> A Vault token in a Kubernetes Secret recreates the problem Vault solves. Use Kubernetes auth with audience-bound projected tokens.</li>
+    <li><strong>Long TTLs "for stability".</strong> A 30-day lease is a static secret with extra steps. Fix rotation instead.</li>
+    <li><strong>Signing tags instead of digests.</strong> Tags move. Sign and deploy by digest.</li>
+    <li><strong>Accepting any valid Sigstore signature.</strong> Anyone can sign with their own GitHub identity. Pin issuer and subject (the workflow identity).</li>
+    <li><strong>Unpinned third-party actions with write permissions.</strong> A compromised action tag can run in your release job. Pin to commit SHAs and grant minimal <code>permissions</code> per job.</li>
+    <li><strong>Logging tokens and secrets.</strong> Debug logging of headers puts bearer tokens in a system with weaker controls. Redact by default.</li>
+    <li><strong>Audit logs that the audited can delete.</strong> If the service account that writes audit events can also delete them, the log proves nothing.</li>
+  </ul>
+</section>
+
+<section id="production">
+  <h2>13. Production: Deployment, Observability, Security Operations and Scaling</h2>
+  <h3>13.1 Deployment and change control</h3>
+  <ul>
+    <li>Everything is in Git: realm configuration, mesh and network policies, OPA policies and data, Vault configuration (Terraform), admission policies. Changes go through pull requests with security-owner review (CODEOWNERS) and CI tests.</li>
+    <li>Argo CD applies changes; drift from Git raises an alert. Direct <code>kubectl</code> access to production is break-glass only.</li>
+    <li>Roll out new enforcement in audit mode first (Istio permissive, Kyverno <code>Audit</code>, OPA decisions logged but not enforced via a shadow flag) and enforce only when the audit shows zero unexpected denials.</li>
+  </ul>
+  <h3>13.2 Observability</h3>
+  <ul>
+    <li><strong>Identity:</strong> token validation failures by reason (expired, audience, signature) per service; token exchange rate, latency and errors at the IdP.</li>
+    <li><strong>Mesh:</strong> share of mTLS traffic, AuthorizationPolicy denials by source and destination principal. A new denial pattern is either a bug or an attack.</li>
+    <li><strong>Policy:</strong> OPA decision latency, allow/deny ratios per action, deny reasons, bundle age (alert if a sidecar's bundle is older than 10 minutes).</li>
+    <li><strong>Secrets:</strong> lease renewal failures, credential age distribution, Vault seal status and request latency.</li>
+    <li><strong>Supply chain:</strong> admission rejections, images running with known critical CVEs (daily re-scan of SBOMs), age of base images.</li>
+    <li><strong>Audit:</strong> chain verification job results, lag from event to object storage, volume anomalies per actor.</li>
+  </ul>
+  <p>Traces carry the <code>jti</code> of the exchanged token and the OPA decision id as span attributes, so an investigator can move from a trace to the audit record and the policy decision. Observability fundamentals are in <a href="p12-05-observability-otel.html">Chapter 12.5</a>.</p>
+  <h3>13.3 Detection rules worth having on day one</h3>
+  <ul>
+    <li>The same <code>jti</code> used from two different peer workloads (token replay).</li>
+    <li>A spike in 403s or OPA denies for one user or one client (probing for IDOR).</li>
+    <li>Any admission rejection in production, and any use of the break-glass label.</li>
+    <li>Vault requests for credentials from an unexpected service account or namespace.</li>
+    <li>Audit chain verification failure or a gap in sequence numbers.</li>
+    <li>Policy bundle signature verification failures.</li>
+  </ul>
+  <h3>13.4 Scaling and performance</h3>
+  <ul>
+    <li>Keycloak: run at least three nodes with a shared database, size for token exchange peaks, and keep JWKS cacheable. Resource servers cache keys and refresh on unknown <code>kid</code>.</li>
+    <li>OPA: sidecars scale with pods. Keep input documents small and avoid calling out from policies (<code>http.send</code>) on the hot path.</li>
+    <li>Mesh: set sidecar resource requests deliberately; consider ambient mode when sidecar overhead dominates.</li>
+    <li>Vault: performance standbys for read scaling; watch database role creation rate during deployments.</li>
+  </ul>
+  <h3>13.5 Incident runbooks</h3>
+  <ul>
+    <li><strong>Suspected token theft:</strong> revoke the user's sessions in Keycloak, which stops refresh. Access tokens expire within 5 minutes, so there is no need to rotate realm keys unless the signing key itself is suspected.</li>
+    <li><strong>Compromised workload:</strong> isolate it with a deny-all AuthorizationPolicy and NetworkPolicy, revoke its Vault leases (<code>vault lease revoke -prefix database/creds/payments-rw</code> for a full sweep), capture the pod for forensics, redeploy from a verified digest.</li>
+    <li><strong>Signing identity compromise:</strong> tighten the admission subject (for example to a new workflow file), re-sign known-good digests from the new identity, and review Rekor for signatures made by the compromised identity.</li>
+    <li><strong>Vault outage:</strong> running pods keep their current credentials until leases expire. Scale-out and restarts fail, so freeze deployments and restore Vault first.</li>
+  </ul>
+</section>
+
+<section id="exercises">
+  <h2>14. Exercises</h2>
+  <div class="exercise">
+    <p class="exercise-title">Exercise 1 · Foundation</p>
+    <p>Add a rule to the Rego policy: payments to a beneficiary first used less than 24 hours ago require step-up authentication regardless of amount. What new input field do you need, who provides it, and what tests do you add?</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>Add <code>input.payment.beneficiary_first_seen</code> (epoch seconds, or null for a new beneficiary) provided by <code>payments-service</code> from its beneficiary table, because the policy should not query databases. Rule: <code>new_beneficiary if { not input.payment.beneficiary_first_seen }</code> and <code>new_beneficiary if { input.now - input.payment.beneficiary_first_seen &lt; 86400 }</code>; extend <code>step_up_required</code> with a second definition: <code>step_up_required if { new_beneficiary; not recent_strong_auth }</code>. Tests: small payment to a new beneficiary without recent MFA returns <code>stepUpRequired</code>; the same with recent MFA is allowed; a known beneficiary is unaffected; a null value is treated as new.</p>
+    </div></details>
+  </div>
+  <div class="exercise">
+    <p class="exercise-title">Exercise 2 · Intermediate</p>
+    <p>The notification service needs to read a user's preferred language from <code>accounts-service</code> when it processes a ledger event, but there is no user request in flight. How should it authenticate, and what should the token look like?</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>There is no user session, so the notification service uses the client credentials grant as itself, with a token whose audience is <code>accounts-service</code> and scope <code>accounts:read-preferences</code> only. The accounts service authorises the client (not a user) for that narrow operation, and the mesh allows <code>notify</code> → <code>accounts</code> only on that path. Do not have the ledger embed the user's token in the event: tokens in events outlive their purpose, end up in topics and logs, and expire before slow consumers run. If the operation must be attributed to the user, put the user id in the event (it is data, not a credential) and record both in the audit event.</p>
+    </div></details>
+  </div>
+  <div class="exercise">
+    <p class="exercise-title">Exercise 3 · Intermediate</p>
+    <p>Write the negative authorisation test matrix for <code>POST /payments</code> and <code>POST /v1/postings</code>. List the token variants and expected status codes.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>For <code>/payments</code>: no token → 401; malformed or bad signature → 401; wrong issuer → 401; expired → 401; audience <code>ledger-service</code> (an exchanged token) → 401; valid token without <code>payments:write</code> → 403; valid token for another user's account → 404; valid token, delegate without role → 404; amount over limit → 404 with deny reason in audit; large amount without recent MFA → 401 with step-up indication; valid → 201; same idempotency key again → 409. For <code>/v1/postings</code>: user token (audience payments) → 401; exchanged token missing <code>ledger:post</code> → 403; exchanged token whose actor is <code>accounts-service</code> → 403; valid token from a pod with a different SPIFFE id → 403 (from the mesh, before the app); valid → 201. Run them with Testcontainers Keycloak in CI and generate the endpoint list from the OpenAPI document.</p>
+    </div></details>
+  </div>
+  <div class="exercise">
+    <p class="exercise-title">Exercise 4 · Advanced</p>
+    <p>An attacker obtains push access to a Meridian repository's feature branch. Walk through what they can and cannot get into production, and identify the weakest remaining link.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>They can push commits and open a pull request. Security checks run, but merging needs review (branch protection with required reviewers and CODEOWNERS). If they modify <code>release.yml</code> on their branch and it runs on that branch, the signing certificate's subject contains <code>refs/heads/feature-x</code>, which the admission policy's <code>@refs/heads/main$</code> rule rejects. They cannot sign as main without merging. Weak links: a reviewer approving a malicious change (mitigate with two reviewers for workflow and policy paths), a <code>pull_request_target</code> workflow that runs untrusted code with secrets (do not use it for builds), third-party actions pinned by tag (pin by SHA), and the GitOps bot token, which can change which digest is deployed (scope it to the GitOps repository and require review on production paths). The admission check guarantees origin from main, so the remaining risk concentrates in code review.</p>
+    </div></details>
+  </div>
+  <div class="exercise">
+    <p class="exercise-title">Exercise 5 · Advanced</p>
+    <p>Extend the audit chain so the ledger can restart without losing continuity, and design the verification job that runs every hour.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>Every minute, sign <code>(seq, head)</code> with Vault transit (<code>transit/sign/audit-head</code>) and write the checkpoint to a separate object-locked prefix. On start, read the latest checkpoint and the tail of the log after it, verify the tail links to the checkpoint's head, and resume with <code>NewChain(f, seq, head)</code>. If the tail does not verify, refuse to start and page, because the log was modified while the service was down. With several replicas, give each its own chain (writer id in the record) to avoid cross-pod locking. The hourly verifier lists checkpoints, verifies their signatures with the transit public key, replays each writer's log segment between consecutive checkpoints, checks sequence continuity and hashes, and emits a metric and an alert on any failure, plus a gap alert if a writer stopped producing checkpoints without a recorded shutdown.</p>
+    </div></details>
+  </div>
+</section>
+
+<section id="interview">
+  <h2>15. Interview: Presenting the Capstone</h2>
+  <p><strong>Pitch (90 seconds):</strong> "Meridian is a payments platform built on zero-trust principles. Users authenticate with OIDC and MFA at Keycloak and get five-minute tokens for one audience. When the payments service calls the ledger, it exchanges the user's token under RFC 8693 for a two-minute token that only the ledger accepts, with only the posting scope, and which records that payments-service is acting. Every hop is mTLS in Istio with SPIFFE identities and default-deny allow-lists. Business authorisation (owner or delegate, limits, step-up MFA) is a Rego policy in an OPA sidecar, signed, tested and logged, and the service fails closed. Each pod gets its own database user from Vault, valid for at most a day and rotated in the pool without restarts. Only images signed by our release workflow with an SBOM attestation pass admission. Audit events are hash-chained, signed and stored with object lock. And the whole thing follows a STRIDE register, with negative authorisation tests in CI."</p>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> What does "zero trust" mean in a microservices system, concretely?</summary><div>
+    <p>It means the network location of a request grants nothing. Concretely, three things are verified on every request: the user (a signed token with the right issuer, audience and expiry), the calling workload (an mTLS certificate with a SPIFFE identity, checked against an allow-list), and the specific permission for this action on this resource (a policy decision with the current context). Credentials are short-lived and narrowly scoped, so stealing one gives little. Everything is logged so decisions can be reviewed. It is not a product you buy: it is a set of properties, and I would show how each one is enforced and tested in the system, including what happens when a component such as the policy engine is unavailable (fail closed).</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> Why use token exchange instead of forwarding the user's access token to downstream services?</summary><div>
+    <p>A forwarded token must be accepted by every downstream service, so its audience covers all of them and any service that receives it can replay it against any other, including one more privileged than itself. If the notification service is compromised, it holds tokens that the ledger accepts. With token exchange, each hop gets a new token for exactly one audience with reduced scope and a shorter life, and the token records the actor, so the ledger can require that the actor is <code>payments-service</code>. The user's identity is preserved, which a plain client-credentials token would lose. The costs are a call to the IdP on cache misses and dependence on the IdP's implementation. I mitigate the first with caching per user and audience and an IdP SLO, and the second by isolating the exchange in one Spring configuration class.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> If you have mTLS between services, why do you still need tokens, and vice versa?</summary><div>
+    <p>They answer different questions. mTLS proves which workload sent the bytes and encrypts them, but says nothing about the user on whose behalf it acts: <code>payments-service</code> legitimately acts for millions of users, so workload identity alone would let a bug in it act for any user. Tokens carry the user and the delegated permission, but a bearer token can be replayed by anyone who steals it. Requiring both means a stolen token is useless outside the authorised workload, and a compromised workload can only act within the tokens it currently holds. That is also why the ledger checks the actor in the token and the peer identity from the mesh: they must agree.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Coding</span> Implement a resource-server check that a request carries a delegated token from an allowed actor and comes from an allowed workload.</summary><div>
+    <p>In Go: verify the JWT with an OIDC verifier configured with the service's audience (issuer, signature, expiry, audience). Decode the custom claims: <code>scope</code> as a space-separated string and <code>act</code> as a recursive struct <code>{sub, act}</code>. Walk the <code>act</code> chain to build the list of actors, nearest first. Reject with 403 if the required scope is missing, if there is no actor (a user token presented directly), or if the nearest actor is not on the allow-list. Read the peer SPIFFE id from the XFCC header, using the element appended by the local sidecar, and reject if it is not on the workload allow-list. Put the principal (user, actors, peer, token id) in the request context for handlers and audit. Return bare 401/403 without detail. The chapter's <code>authn.Middleware</code> does exactly this, with unit tests for header parsing. In Spring, the equivalent is a custom <code>OAuth2TokenValidator&lt;Jwt&gt;</code> for the actor check plus mesh policy for the peer.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> Why externalise authorisation into OPA instead of using Spring's @PreAuthorize?</summary><div>
+    <p><code>@PreAuthorize</code> is right for coarse checks such as "has scope payments:write". The payment rule needs ownership or delegation with a role, account status, per-currency limits that risk changes, and authentication recency. In SpEL that becomes long expressions spread over controllers, duplicated in the Go and Python services, and untestable by anyone but Java developers. In Rego it is one policy with unit tests, limits as signed data, a decision log with reasons, and the same semantics in every language. The cost is an extra component: I run OPA as a sidecar for sub-millisecond latency and no network dependency, keep inputs small and computed by the service, and fail closed with alerting if it is unavailable. For relationship-heavy domains such as document sharing, I would choose a Zanzibar-style system like OpenFGA instead.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> A critical CVE is announced in a widely used Java library. Walk me through the next four hours.</summary><div>
+    <p>First hour: query the SBOM index for the affected package and versions across all running image digests (we store SBOM attestations per digest, and the admission policy guarantees every running image has one), which gives the affected services within minutes. Check reachability: is the vulnerable class used, is the feature exposed? Apply compensating controls if exploitation is plausible, for example a WAF rule or disabling the feature flag. Second and third hours: bump the dependency (or apply the vendor's mitigation property), let the release pipeline rebuild, scan, sign and attest, and promote by digest through GitOps, starting with internet-facing services. The admission policy guarantees the new images came from the pipeline. Fourth hour: verify through the SBOM index that no running digest still contains the vulnerable version, check the detection rules for exploitation attempts before the patch, and write up the timeline. The metrics I report are time to inventory and time to patched production.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> Vault is down. What breaks, what keeps working, and how did you design for it?</summary><div>
+    <p>Running pods keep working: they hold database credentials with leases of up to 24 hours, and the connection pool keeps its connections. Lease renewals fail and are retried, which shortens the remaining window to the lease's current expiry. New pods cannot start, because they cannot obtain credentials, so autoscaling and deployments fail. So the immediate actions are to freeze deployments, disable autoscaling scale-down to avoid losing capacity, and restore Vault (HA cluster with a standby, tested restore from snapshots, auto-unseal with a KMS). The design choices that make this tolerable: Vault in HA with performance standbys, leases long enough to cover a realistic outage but short enough to matter (one hour renewable to 24), alerts on renewal failures, and a runbook rehearsed in game days. I would not add a fallback static password, because it would become the real credential within a month.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> How do you make sure only your code runs in the cluster?</summary><div>
+    <p>Three links. Build: images are built only by a release workflow on hosted runners from the main branch, with minimal permissions and pinned actions. Evidence: the workflow signs the image digest keylessly with a short-lived Sigstore certificate whose subject is the workflow identity, records it in Rekor, attaches a CycloneDX SBOM attestation, and generates SLSA provenance on the build platform. Enforcement: Kyverno admission requires images from our registry by digest, with a signature and an SBOM attestation from exactly that workflow identity and issuer, and runs in Enforce mode in production namespaces with a monitored break-glass. Signature alone is not enough, because anyone can sign with their own identity. The pinned identity is what carries the trust. I also run the same policies in CI against the manifests, so problems surface before deployment.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> How did you build the threat model, and how do you keep it current?</summary><div>
+    <p>I started with a data-flow diagram: external entities, processes (each service, the IdP, OPA, Vault, CI), data stores and flows, with trust boundaries drawn where privilege changes. For each element crossing a boundary I asked the STRIDE questions: can it be spoofed, tampered with, repudiated, can it disclose information, be denied, or lead to elevation of privilege? Each threat got a likelihood and impact on a 1–3 scale, an owner and a control, and anything scoring 6 or more needed a control before launch. The register lives in Git next to the code. A pull request that adds a service, a data store or a new external call must update the diagram and the register, enforced by CODEOWNERS on those paths, and the security team reviews the whole model every six months and after incidents. The most valuable finding was mundane: the ledger accepted any in-cluster caller.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Behavioral</span> Tell me about introducing a security control that slowed teams down.</summary><div>
+    <p>Example structure: when we introduced admission enforcement for signed images, two teams' deployments started failing because they built images on their own runners. Rather than granting exceptions, we ran Kyverno in audit mode for two weeks, published a dashboard of non-compliant images per team, provided a reusable release workflow that did signing and SBOMs by default, and paired with each team to migrate. Enforcement was switched on when the dashboard was at zero, with a break-glass process documented and alerting. The control ended up costing teams less than their previous pipelines, and nobody asked for an exception afterwards. The point to land is that I measured, made the secure path the easy path, and only then enforced.</p>
+  </div></details>
+</section>
+
+<section id="knowledge-check">
+  <h2>16. Knowledge Check</h2>
+  <ul class="takeaways">
+    <li>Verify three identities on every internal request: user (token), acting client (exchanged token's actor) and workload (mTLS SPIFFE id).</li>
+    <li>Use RFC 8693 token exchange to give each hop a short-lived token for exactly one audience with reduced scope.</li>
+    <li>Default-deny at every layer: network policy, mesh authorisation, policy engine, admission.</li>
+    <li>Put business authorisation in tested, signed, logged policy code and fail closed.</li>
+    <li>Replace static secrets with dynamic, per-pod credentials and rotate them without restarts.</li>
+    <li>Sign images by digest, attach SBOM and provenance, and admit only artefacts from the pinned release workflow identity.</li>
+    <li>Make audit logs tamper-evident and stored where writers cannot delete them, and keep the STRIDE register next to the code.</li>
+  </ul>
+
+  <div class="quiz" data-answer="b">
+    <p class="q">Why does the ledger reject the user's original access token?</p>
+    <ol>
+      <li data-k="a">It is signed with a different key</li>
+      <li data-k="b">Its audience is payments-service, and it has no actor showing a delegated call</li>
+      <li data-k="c">Ledger only accepts opaque tokens</li>
+      <li data-k="d">The token is encrypted</li>
+    </ol>
+    <div class="explain">The ledger requires aud=ledger-service, the ledger:post scope and an allowed actor. The user's token fails the audience check, so a stolen user token cannot be replayed against it.</div>
+  </div>
+  <div class="quiz" data-answer="d">
+    <p class="q">An Istio AuthorizationPolicy with an empty spec in a namespace does what?</p>
+    <ol>
+      <li data-k="a">Allows all traffic</li>
+      <li data-k="b">Enables mTLS</li>
+      <li data-k="c">Has no effect</li>
+      <li data-k="d">Denies all requests to workloads in that namespace unless another ALLOW policy matches</li>
+    </ol>
+    <div class="explain">An ALLOW policy with no rules matches nothing. Once any ALLOW policy applies to a workload, requests that match no ALLOW rule are denied, which creates default deny.</div>
+  </div>
+  <div class="quiz" data-answer="a">
+    <p class="q">What should payments-service do when the OPA sidecar times out?</p>
+    <ol>
+      <li data-k="a">Deny the request and alert</li>
+      <li data-k="b">Allow the request, because availability matters</li>
+      <li data-k="c">Fall back to @PreAuthorize with role checks</li>
+      <li data-k="d">Retry until it answers</li>
+    </ol>
+    <div class="explain">Authorisation fails closed. Fallbacks with weaker rules become the bypass. Availability comes from running OPA as a local sidecar with its last bundle on disk.</div>
+  </div>
+  <div class="quiz" data-answer="c">
+    <p class="q">Which admission rule actually prevents an attacker from running an image they signed with their own GitHub account?</p>
+    <ol>
+      <li data-k="a">Requiring any valid cosign signature</li>
+      <li data-k="b">Requiring an SBOM</li>
+      <li data-k="c">Pinning the certificate issuer and subject to the release workflow on main of your repositories</li>
+      <li data-k="d">Requiring images to be referenced by tag</li>
+    </ol>
+    <div class="explain">Keyless signatures are easy for anyone to create. Trust comes from requiring a specific identity: issuer token.actions.githubusercontent.com and your release workflow's subject.</div>
+  </div>
+  <div class="quiz" data-answer="b">
+    <p class="q">What is the main security benefit of Vault's database secrets engine over a password in a Kubernetes Secret?</p>
+    <ol>
+      <li data-k="a">The password is longer</li>
+      <li data-k="b">Each pod gets its own credential that expires and can be revoked, with no long-lived shared secret</li>
+      <li data-k="c">The database no longer needs TLS</li>
+      <li data-k="d">Vault encrypts the database</li>
+    </ol>
+    <div class="explain">Dynamic, per-pod, expiring credentials shrink the exposure window and give attribution. A static Secret is shared, long-lived and readable by anyone with namespace access.</div>
+  </div>
+  <div class="quiz" data-answer="c">
+    <p class="q">A hash-chained audit log alone detects which of these?</p>
+    <ol>
+      <li data-k="a">An attacker who rewrites the entire log and recomputes every hash</li>
+      <li data-k="b">An event that was never written</li>
+      <li data-k="c">Modification or deletion of a record by someone who does not rewrite all later records</li>
+      <li data-k="d">A wrong timestamp in the original event</li>
+    </ol>
+    <div class="explain">Recomputing the whole chain defeats a bare chain, which is why heads are signed with a key outside the writer's control and stored separately. No log detects events that were never recorded.</div>
+  </div>
+</section>
+
+<section id="further-reading">
+  <h2>17. Further Reading</h2>
+  <ul class="refs">
+    <li><span class="ref-kind">Spec</span> <a href="https://www.rfc-editor.org/rfc/rfc8693">RFC 8693: OAuth 2.0 Token Exchange</a> — subject and actor tokens, the <code>act</code> claim.</li>
+    <li><span class="ref-kind">Spec</span> <a href="https://www.rfc-editor.org/rfc/rfc9068">RFC 9068: JWT Profile for OAuth 2.0 Access Tokens</a>; <a href="https://www.rfc-editor.org/rfc/rfc8705">RFC 8705: mTLS client authentication and certificate-bound tokens</a>; <a href="https://www.rfc-editor.org/rfc/rfc9449">RFC 9449: DPoP</a>.</li>
+    <li><span class="ref-kind">Spec</span> <a href="https://csrc.nist.gov/pubs/sp/800/207/final">NIST SP 800-207: Zero Trust Architecture</a>.</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://docs.spring.io/spring-security/reference/servlet/oauth2/index.html">Spring Security OAuth2 reference</a> — resource server, client, token exchange grant.</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://www.keycloak.org/securing-apps/token-exchange">Keycloak: Configuring and using token exchange</a>.</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://istio.io/latest/docs/concepts/security/">Istio security concepts</a> — PeerAuthentication, AuthorizationPolicy, RequestAuthentication.</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://spiffe.io/docs/latest/spiffe-about/overview/">SPIFFE overview</a>.</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://www.openpolicyagent.org/docs/latest/">Open Policy Agent documentation</a> — Rego v1, bundles and signing, decision logs, testing.</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://docs.cedarpolicy.com/">Cedar policy language</a>.</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://developer.hashicorp.com/vault/docs/secrets/databases">Vault database secrets engine</a> and <a href="https://developer.hashicorp.com/vault/docs/auth/kubernetes">Kubernetes auth method</a>.</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://docs.sigstore.dev/">Sigstore documentation</a> (cosign, Fulcio, Rekor) and <a href="https://kyverno.io/docs/">Kyverno documentation</a> (verifyImages, ImageValidatingPolicy).</li>
+    <li><span class="ref-kind">Spec</span> <a href="https://slsa.dev/spec/v1.2/">SLSA v1.2 specification</a>.</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://owasp.org/Top10/">OWASP Top 10</a> and the <a href="https://owasp.org/www-project-application-security-verification-standard/">OWASP ASVS</a>.</li>
+    <li><span class="ref-kind">Paper</span> <a href="https://www.usenix.org/publications/login/dec14/ward">Ward and Beyer, "BeyondCorp: A New Approach to Enterprise Security", ;login:, 2014</a>.</li>
+    <li><span class="ref-kind">Paper</span> Newman, Meyers and Torres-Arias, "Sigstore: Software Signing for Everybody", ACM CCS 2022.</li>
+    <li><span class="ref-kind">Book</span> Adam Shostack, <em>Threat Modeling: Designing for Security</em>, Wiley, 2014 — STRIDE in depth.</li>
+    <li><span class="ref-kind">Book</span> Evan Gilman and Doug Barth, <em>Zero Trust Networks</em>, O'Reilly, 2017.</li>
+  </ul>
+</section>
+
 </article>
 <script src="../assets/js/toc.js"></script>
 <script src="../assets/js/widgets.js"></script>
