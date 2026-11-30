@@ -4,20 +4,2454 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>The Go Runtime, Goroutines, Channels &amp; Context — AI-Era Software Engineering</title>
-<meta name="description" content="Planned chapter: not yet written.">
+<meta name="description" content="How the Go runtime schedules goroutines (G/M/P, work stealing, async preemption, the netpoller, growable stacks), how channels and select work inside, the core concurrency patterns, the sync package and the Go memory model, context cancellation, and how to find goroutine leaks, all contrasted with Java platform and virtual threads.">
 <link rel="stylesheet" href="../assets/css/book.css">
 <script src="../assets/js/theme-init.js"></script>
 </head>
-<body data-chapter="p5-01-go-runtime-concurrency" data-root=".." data-status="planned">
+<body data-chapter="p5-01-go-runtime-concurrency" data-root="..">
 <article class="chapter" id="content">
+
 <header class="chapter-head">
-  <p class="eyebrow">Part 5 — Go for High-Performance Backend Engineering</p>
+  <p class="eyebrow">Part 5 · Chapter 1</p>
   <h1>The Go Runtime, Goroutines, Channels &amp; Context</h1>
-  <p class="lede">This chapter is planned but not yet written.</p>
+  <p class="lede">Go's reputation as "the language for servers" rests on one design decision: concurrency is built into the language and the runtime, not bolted on as a library. This chapter opens the runtime up. You will see how millions of goroutines are multiplexed onto a handful of OS threads, how a channel send actually moves bytes between stacks, how <code>context</code> threads cancellation through a whole request tree, and how to prove your code free of data races and leaks, with the Java Memory Model, virtual threads and <code>java.util.concurrent</code> as the constant point of comparison.</p>
+  <ul class="chapter-meta">
+    <li><strong>Prerequisites:</strong> Basic Go syntax (structs, methods, slices, maps, closures); solid Java concurrency (thread pools, <code>CompletableFuture</code>, locks, <code>volatile</code>, happens-before) and some exposure to Java 21 virtual threads.</li>
+    <li><strong>You will be able to:</strong> explain the G/M/P scheduler, preemption and the netpoller precisely; reason about channel and <code>select</code> semantics from the <code>hchan</code> data structure; build cancellable pipelines, worker pools, bounded fan-outs, rate limiters and pub/sub; choose correctly between channels, mutexes and atomics; apply the Go memory model; propagate deadlines across HTTP and gRPC with <code>context</code>; and detect, diagnose and prevent goroutine leaks and data races in production.</li>
+  </ul>
 </header>
-<section id="planned">
-  <div class="callout note"><p class="callout-title">Coming later</p><p>The chapter will follow the same 17-section structure as the rest of the book. Until then, use the <a href="references.html">Reference Library</a> for this topic, and see the <a href="roadmap.html">12-month roadmap</a> for where it fits in the study plan.</p></div>
+
+<section id="introduction">
+  <h2>1. Introduction: Concurrency as a Language Feature</h2>
+  <p>In Java, concurrency is something you <em>configure</em>. You pick an <code>ExecutorService</code>, size a Tomcat thread pool, decide whether a call returns a <code>CompletableFuture</code> or a <code>Mono</code>, and tune connection pools so that the number of blocked threads never exceeds what the JVM and the kernel can carry. Every one of those decisions exists because a platform thread is expensive: roughly a megabyte of reserved stack, a kernel scheduling entity, and a context switch measured in microseconds. Virtual threads (Java 21) finally removed most of that cost, but the ecosystem around them, from <code>synchronized</code> pinning to <code>ThreadLocal</code>-heavy frameworks, is still catching up.</p>
+  <p>Go started from the opposite end. Since 2009, the unit of concurrency has been the <em>goroutine</em>: a function call prefixed with the keyword <code>go</code>, scheduled by a runtime that is compiled into every Go binary. Goroutines start with a 2&nbsp;KiB stack that grows on demand, cost a few hundred nanoseconds to create, and block cheaply: a goroutine waiting on a socket, a channel or a mutex consumes no OS thread. The standard library is written in blocking style on top of this (an <code>http.Server</code> runs one goroutine per connection; <code>net.Conn.Read</code> simply blocks), so there is no separate "reactive" world, no coloured functions, no <code>async</code>/<code>await</code>. Java's virtual threads are the JVM catching up to this model, and understanding Go's implementation is the fastest way to understand both.</p>
+  <p>Cheap concurrency moves the difficulty rather than removing it. When starting a goroutine is as easy as calling a function, programs start thousands of them, and the hard questions become: <em>who waits for this goroutine to finish? who cancels it when the caller gives up? what bounds how many run at once? what memory does it share, and under which happens-before edge?</em> Go answers those questions with three tools that this chapter covers in depth: <strong>channels</strong> (typed, synchronised conduits inspired by Hoare's CSP), the <strong><code>sync</code> package and the Go memory model</strong> (classic shared-memory synchronisation with a precisely specified semantics), and <strong><code>context.Context</code></strong> (a cancellation and deadline signal that flows down every call tree, across process boundaries via HTTP and gRPC metadata).</p>
+  <p>For an AI-era backend engineer this matters directly. LLM gateways, retrieval services, streaming token proxies, Kubernetes operators, vector-database clients and most cloud-native infrastructure (Kubernetes, etcd, Prometheus, Docker, Terraform, CockroachDB) are written in Go. They are dominated by fan-out to slow dependencies, streaming responses that must stop when the client disconnects, and strict latency budgets. Those are exactly the problems goroutines, <code>select</code> and <code>context</code> were designed for.</p>
+
+<div class="bridge">
+  <h4>Bridging from Java &amp; Spring Boot</h4>
+  <dl>
+    <dt>What you already know</dt><dd>Platform threads mapped 1:1 to OS threads; <code>ExecutorService</code> and <code>ThreadPoolExecutor</code> for bounding work; <code>CompletableFuture</code> composition; <code>synchronized</code>, <code>ReentrantLock</code>, <code>ReadWriteLock</code>, <code>Semaphore</code>, <code>CountDownLatch</code>, <code>BlockingQueue</code>, atomics; the Java Memory Model's happens-before rules from JSR-133; virtual threads (JEP 444) mounted on a <code>ForkJoinPool</code> of carrier threads; Spring's <code>@Async</code>, <code>@Transactional</code> thread-bound context, MDC and <code>RequestContextHolder</code> built on <code>ThreadLocal</code>; thread interruption as Java's cancellation signal.</dd>
+    <dt>Why that is not enough</dt><dd>Go has no thread pools to size for request handling, no <code>ThreadLocal</code>, no thread identity you can access, no <code>Future</code> returned from <code>go</code>, no checked <code>InterruptedException</code>, and no reentrant locks. Cancellation is explicit (<code>ctx.Done()</code>) rather than an interrupt flag, per-request data travels in a <code>context.Context</code> parameter rather than thread-local storage, and an unhandled panic in <em>any</em> goroutine kills the whole process. Java habits ported unchanged produce leaks, deadlocks and crashes.</dd>
+    <dt>The modern approach</dt><dd>One goroutine per independent unit of blocking work; structured lifetimes via <code>sync.WaitGroup</code> or <code>errgroup.Group</code> so every goroutine has an owner that waits for it; <code>context.Context</code> as the first parameter of every function that blocks or calls out; channels for transferring ownership of data and signalling, mutexes for protecting state; the race detector in CI; goroutine and goroutine-leak profiles in production.</dd>
+    <dt>Where Python and Go fit</dt><dd>Go's model is closest to Java virtual threads (preemptive, multiplexed, blocking-style code, all cores) and far from Python <code>asyncio</code> (cooperative, single-threaded, explicit <code>await</code>). Python's <code>TaskGroup</code> and Go's <code>errgroup</code> both implement structured concurrency; Python's cancellation is an exception thrown at an <code>await</code>, Go's is a closed channel you must check.</dd>
+    <dt>In production</dt><dd>A Go service is a single statically linked binary whose runtime schedules goroutines over <code>GOMAXPROCS</code> threads (container-aware since Go 1.25). Operators watch goroutine counts, scheduler latency and GC metrics from <code>runtime/metrics</code>, collect <code>pprof</code> goroutine and goroutine-leak profiles, and shut down gracefully on <code>SIGTERM</code> by cancelling a root context.</dd>
+    <dt>Use it when / avoid it when</dt><dd>Use goroutines freely for I/O-bound fan-out, per-connection handling, streaming and background loops, always with an owner and a cancellation path. Avoid unbounded goroutine creation driven by untrusted input, channels used as a substitute for a simple mutex, and CPU-bound parallelism wider than <code>GOMAXPROCS</code>, which only adds scheduling overhead.</dd>
+  </dl>
+</div>
+
+  <h3>1.1 Version baseline</h3>
+  <p><span class="tag version">Version-sensitive · checked Nov 2026</span> Go ships two major releases a year, in February and August, and supports the two most recent. The current release is <strong>Go 1.27</strong> (19 August 2026); Go 1.26 (10 February 2026) is still supported. Every program in this chapter was compiled and run with <code>go1.27.0 linux/amd64</code>, and every program that shares memory was also run under <code>go test -race</code> or <code>go run -race</code>. Where behaviour depends on a recent release we say so: <code>sync.WaitGroup.Go</code>, container-aware <code>GOMAXPROCS</code>, <code>testing/synctest</code> and the trace flight recorder arrived in 1.25; the goroutine leak profile was an experiment in 1.26 and is generally available in 1.27.</p>
+
+  <h3>1.2 What "the runtime" means in Go</h3>
+  <p>There is no Go virtual machine. The compiler produces native machine code, and a library called the runtime (package <code>runtime</code>, about the size of a small JVM subsystem) is statically linked into every binary. It contains the goroutine scheduler, the memory allocator, the garbage collector, the network poller, timers, stack management, the race detector hooks and the reflection metadata. When <code>main.main</code> runs, the runtime has already created the first goroutine, started a background monitor thread (<code>sysmon</code>) and set up one scheduling context per <code>GOMAXPROCS</code>. In JVM terms, the runtime is HotSpot's thread scheduler, TLAB allocator, GC and NIO selector rolled into one, but ahead-of-time compiled and without a JIT.</p>
 </section>
+
+<section id="history">
+  <h2>2. History: From CSP to Goroutine Leak Profiles</h2>
+  <p>Go's concurrency model is older than Go. Tony Hoare's 1978 paper <em>Communicating Sequential Processes</em> proposed that concurrent programs be built from independent sequential processes that interact only by synchronous message passing over named channels. Rob Pike carried that idea through a series of languages at Bell Labs: Newsqueak (late 1980s), Alef (Plan 9, early 1990s) and Limbo (Inferno, 1995). Each had first-class channels and lightweight processes. When Robert Griesemer, Rob Pike and Ken Thompson began designing Go at Google in September 2007, frustrated by C++ build times and by the difficulty of writing concurrent servers, CSP-style channels and cheap goroutines were part of the plan from the start.</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Date</th><th>Milestone</th><th>Why it matters for this chapter</th></tr></thead>
+    <tbody>
+      <tr><td>1978</td><td>Hoare, <em>Communicating Sequential Processes</em> (CACM)</td><td>The theory behind channels and <code>select</code> (Hoare's guarded alternative).</td></tr>
+      <tr><td>Nov 2009</td><td>Go open-sourced</td><td>Goroutines, channels and <code>select</code> present from day one; a single global run queue.</td></tr>
+      <tr><td>Mar 2012</td><td>Go 1.0 and the Go 1 compatibility promise</td><td>The concurrency API you use today has not broken since.</td></tr>
+      <tr><td>May 2013</td><td>Go 1.1: Dmitry Vyukov's scheduler with per-P run queues and work stealing</td><td>The G/M/P design described in this chapter; made goroutines scale across cores. The race detector (ThreadSanitizer-based) also shipped in 1.1.</td></tr>
+      <tr><td>Jun 2014</td><td>Go 1.3: contiguous (copying) stacks replace segmented stacks</td><td>Eliminated the "hot split" performance cliff; stacks grow by copying.</td></tr>
+      <tr><td>Dec 2014</td><td>Go 1.4: initial goroutine stack reduced to 2&nbsp;KiB</td><td>Made millions of goroutines practical.</td></tr>
+      <tr><td>Aug 2015</td><td>Go 1.5: <code>GOMAXPROCS</code> defaults to the number of CPUs; concurrent GC; runtime written in Go</td><td>Parallelism by default; the runtime became readable Go code.</td></tr>
+      <tr><td>Aug 2016</td><td>Go 1.7: <code>context</code> moves into the standard library; <code>net/http</code> requests carry a context</td><td>Cancellation and deadlines became the ecosystem-wide convention.</td></tr>
+      <tr><td>Feb 2020</td><td>Go 1.14: asynchronous preemption via signals</td><td>Tight loops can no longer starve the scheduler or stall GC.</td></tr>
+      <tr><td>Aug 2022</td><td>Go 1.19: revised memory model; typed atomics (<code>atomic.Int64</code>, <code>atomic.Pointer[T]</code>)</td><td>Go formally adopted DRF-SC semantics aligned with C, C++, Java, Rust and Swift.</td></tr>
+      <tr><td>Feb 2023</td><td>Go 1.20: <code>context.WithCancelCause</code>, <code>errors.Join</code></td><td>Cancellation can carry a reason.</td></tr>
+      <tr><td>Aug 2023</td><td>Go 1.21: <code>context.AfterFunc</code>, <code>WithoutCancel</code>, <code>WithTimeoutCause</code>; <code>sync.OnceFunc</code>/<code>OnceValue</code></td><td>The modern context and lazy-initialisation toolkit used in §7.</td></tr>
+      <tr><td>Sep 2023</td><td>Java 21 ships virtual threads (JEP 444)</td><td>The JVM adopts the M:N, blocking-style model Go has used since 2009.</td></tr>
+      <tr><td>Feb 2024</td><td>Go 1.22: per-iteration loop variables; <code>range</code> over integers</td><td>Removed the most common goroutine closure bug (§12).</td></tr>
+      <tr><td>Aug 2024</td><td>Go 1.23: timers become collectable and unbuffered</td><td><code>time.After</code> in a loop no longer leaks until expiry.</td></tr>
+      <tr><td>Aug 2025</td><td>Go 1.25: container-aware <code>GOMAXPROCS</code>; <code>WaitGroup.Go</code>; <code>testing/synctest</code>; <code>trace.FlightRecorder</code></td><td>Correct CPU sizing in Kubernetes without third-party libraries; deterministic concurrency tests.</td></tr>
+      <tr><td>Feb 2026</td><td>Go 1.26: goroutine leak profile as an experiment</td><td>GC-based leak detection (§4.13).</td></tr>
+      <tr><td>Aug 2026</td><td>Go 1.27: <code>goroutineleak</code> profile generally available</td><td>Leak detection becomes a standard <code>pprof</code> endpoint.</td></tr>
+    </tbody>
+  </table></div>
+  <p>The Java side of the story ran in parallel. <code>java.util.concurrent</code> (JSR-166) and the revised Java Memory Model (JSR-133) both arrived with Java 5 in 2004; <code>CompletableFuture</code> came with Java 8 in 2014; reactive stacks (RxJava, Reactor, Spring WebFlux in 2017) were the industry's answer to expensive threads; and Project Loom, started in 2017, delivered virtual threads in Java 21. It is fair to say that the JVM spent a decade building around the cost of OS threads while Go simply avoided it, and that Go's memory model, after a decade of informality, converged on the same "data-race-free programs are sequentially consistent" contract that Java formalised in 2004. <span class="tag opinion">Opinion</span></p>
+</section>
+
+<section id="fundamentals">
+  <h2>3. Fundamentals: The Vocabulary of Go Concurrency</h2>
+
+  <h3>3.1 Concurrency is not parallelism</h3>
+  <p>Rob Pike's 2012 talk of the same name gave the community its definitions. <strong>Concurrency</strong> is the <em>composition</em> of independently executing computations: a structural property of the program. <strong>Parallelism</strong> is the <em>simultaneous execution</em> of computations: a property of the hardware and the schedule. A Go web server handling 10,000 connections on a single-core machine is highly concurrent and not parallel at all; a matrix multiplication split across 16 cores is parallel and barely concurrent. Go gives you concurrency through goroutines and lets the runtime supply parallelism up to <code>GOMAXPROCS</code>. Java virtual threads draw the same line: you write one virtual thread per task (concurrency) and the carrier pool, sized to the cores, provides the parallelism.</p>
+
+  <h3>3.2 The goroutine</h3>
+  <p>A goroutine is a function executing independently, in the same address space as every other goroutine. You create one by putting <code>go</code> in front of a function or method call. Three properties surprise Java engineers:</p>
+  <ul>
+    <li><strong>No handle.</strong> <code>go f()</code> is a statement, not an expression. There is no <code>Thread</code> object, no <code>Future</code>, no ID you can query, no <code>join()</code>. If you need the result, the goroutine must send it somewhere (a channel, a slot in a slice, a field guarded by a mutex); if you need to wait, you use a <code>sync.WaitGroup</code> or <code>errgroup.Group</code>. This is deliberate: goroutine identity would invite <code>ThreadLocal</code>-style hidden state.</li>
+    <li><strong>No parent-child relationship.</strong> When the function that started a goroutine returns, the goroutine keeps running. When <code>main</code> returns, the process exits immediately and every other goroutine is abandoned mid-flight, with no shutdown hooks and no daemon/non-daemon distinction. Lifetimes are your responsibility.</li>
+    <li><strong>Panics are fatal to the process.</strong> An unrecovered panic in any goroutine terminates the whole program after printing the stack. There is no <code>Thread.UncaughtExceptionHandler</code> and a <code>recover</code> in the parent does not help; recovery must happen inside the goroutine that panicked.</li>
+  </ul>
+  <p>The arguments of <code>go f(x, y)</code> are evaluated in the calling goroutine, immediately; only the call itself runs concurrently. That makes <code>go process(item)</code> safe even when <code>item</code> is about to change, because <code>item</code> is copied at the <code>go</code> statement.</p>
+
+  <h3>3.3 G, M and P: the scheduler's three entities</h3>
+  <p>The runtime scheduler multiplexes goroutines onto OS threads using three kinds of object, named by single letters in the runtime source:</p>
+  <ul>
+    <li><strong>G</strong> (goroutine): a stack, a saved program counter and stack pointer, a status, and bookkeeping. Created by <code>go</code>, destroyed (and recycled into a free list) when its function returns.</li>
+    <li><strong>M</strong> (machine): an OS thread. An M executes Go code only while it holds a P. The runtime creates Ms as needed, for example when an M blocks in a system call, and caps them at 10,000 by default (<code>debug.SetMaxThreads</code>).</li>
+    <li><strong>P</strong> (processor): a scheduling context and the right to run Go code. There are exactly <code>GOMAXPROCS</code> Ps. Each P owns a local run queue of runnable Gs, a cache of memory spans for allocation (<code>mcache</code>), a timer heap, and other per-CPU state.</li>
+  </ul>
+  <p>The P is the clever part. Before Go 1.1, run queues and allocator caches belonged to Ms, so a thread blocked in a syscall held resources it could not use. Separating "a thread" from "the right to run Go code" means a blocked M can hand its P to another M, and the number of Ps, not the number of threads, bounds parallelism. Java's virtual-thread scheduler has an analogous split: carrier threads (Ms) in a <code>ForkJoinPool</code> whose parallelism (the Ps) defaults to the CPU count, with work-stealing deques per carrier.</p>
+
+  <h3>3.4 GOMAXPROCS and containers</h3>
+  <p><code>GOMAXPROCS</code> sets the number of Ps, therefore the maximum number of goroutines executing Go code simultaneously. It does <em>not</em> bound goroutines blocked in syscalls or cgo, which run on extra Ms without a P. The default has been the number of logical CPUs since Go 1.5. Inside a container with a CPU limit this was a long-standing trap: a pod limited to 2 CPUs on a 64-core node would get <code>GOMAXPROCS=64</code>, run 64 threads against a 2-CPU CFS quota, and suffer throttling and long tail latencies. Most teams imported Uber's <code>automaxprocs</code> library to fix it. <span class="tag version">Version-sensitive · checked Nov 2026</span> Since Go 1.25 the runtime reads the cgroup CPU limit on Linux and defaults <code>GOMAXPROCS</code> to the lower of the CPU count and the limit (rounded up, minimum 2 when a limit is set), and re-checks periodically so that a changed limit is picked up. The JVM has had the equivalent (<code>-XX:+UseContainerSupport</code>, active by default since JDK 10) for <code>availableProcessors()</code>.</p>
+
+  <h3>3.5 Growable stacks</h3>
+  <p>A platform thread in Java reserves its full stack (512&nbsp;KiB to 1&nbsp;MiB by default, <code>-Xss</code>) at creation. A goroutine starts with 2&nbsp;KiB. Every Go function's prologue compares the stack pointer against a limit stored in the G; if the frame would not fit, it calls <code>runtime.morestack</code>, which allocates a stack twice the size, copies the old one into it, adjusts every pointer that points into the stack, and resumes. The garbage collector shrinks stacks that use less than a quarter of their size. The maximum is 1&nbsp;GB on 64-bit systems, after which the program dies with "goroutine stack exceeds limit". Java virtual threads solve the same problem differently: their frames live in heap-allocated "stack chunk" objects that are copied to and from the carrier's native stack on unmount and mount. Both approaches give you millions of mostly-idle tasks; Go's requires the compiler to emit stack checks, the JVM's requires the GC to understand stack chunks.</p>
+
+  <h3>3.6 Three ways to block</h3>
+  <p>What happens to the thread when a goroutine blocks depends on <em>why</em> it blocks, and the distinction drives capacity planning:</p>
+  <ol>
+    <li><strong>Runtime-managed blocking</strong>: channel operations, <code>sync.Mutex</code>, <code>WaitGroup.Wait</code>, <code>time.Sleep</code>, <code>select</code>. The goroutine is <em>parked</em>: its state is saved, it is put on the wait queue of the channel or semaphore, and the M immediately picks another G. No thread is consumed. Cost: about the price of a function call plus some bookkeeping.</li>
+    <li><strong>Network I/O</strong>: sockets are put in non-blocking mode and registered with the <strong>netpoller</strong> (epoll on Linux, kqueue on BSD/macOS, IOCP on Windows). A read that would block parks the goroutine; when the kernel reports readiness the goroutine is made runnable again. Again no thread is consumed, which is why one Go process can hold a million idle connections.</li>
+    <li><strong>System calls and cgo</strong> that the runtime cannot make non-blocking: regular file I/O on Linux, DNS via the C resolver, calls into C libraries. The M really blocks in the kernel. The runtime detaches the P from the blocked M (immediately for known-blocking calls, or after about 20&nbsp;µs via the <code>sysmon</code> thread) and gives it to another M so that other goroutines keep running. Many goroutines doing blocking file I/O therefore create many threads.</li>
+  </ol>
+  <p>Java virtual threads have the same three categories with different edges: <code>j.u.c</code> locks and NIO-backed sockets unmount the virtual thread; file I/O and native calls <em>pin</em> the carrier and the JDK compensates by temporarily growing the carrier pool; and, until JDK 24 (JEP 491), blocking inside a <code>synchronized</code> block pinned the carrier too. Go has no equivalent of pinning-by-monitor: a goroutine holding a <code>sync.Mutex</code> can park anywhere.</p>
+
+  <h3>3.7 Channels</h3>
+  <p>A channel is a typed, goroutine-safe queue with blocking semantics, created with <code>make(chan T)</code> (unbuffered) or <code>make(chan T, n)</code> (buffered with capacity <code>n</code>). The operations are send (<code>ch &lt;- v</code>), receive (<code>v := &lt;-ch</code> or <code>v, ok := &lt;-ch</code>), <code>close(ch)</code>, <code>len</code>, <code>cap</code> and iteration with <code>for v := range ch</code>.</p>
+  <ul>
+    <li><strong>Unbuffered</strong> channels are a <em>rendezvous</em>: a send blocks until a receiver takes the value, and vice versa. The operation is a synchronisation point as well as a transfer, exactly like <code>java.util.concurrent.SynchronousQueue</code>.</li>
+    <li><strong>Buffered</strong> channels decouple sender and receiver up to <code>n</code> items, like an <code>ArrayBlockingQueue</code> of fixed capacity: sends block only when full, receives only when empty.</li>
+    <li><strong>Directional types</strong> <code>chan&lt;- T</code> (send-only) and <code>&lt;-chan T</code> (receive-only) are checked by the compiler. A function that returns <code>&lt;-chan T</code> is declaring "I own this channel; you may only read it", which is how ownership is expressed in APIs.</li>
+  </ul>
+  <p>The Go proverb "Don't communicate by sharing memory; share memory by communicating" means: rather than having two goroutines touch the same data under a lock, pass the data (or a pointer to it) over a channel so that exactly one goroutine owns it at any time. It is a guideline about ownership, not a ban on mutexes (§11 gives the decision rule).</p>
+
+  <h3>3.8 select</h3>
+  <p><code>select</code> waits on several channel operations at once and proceeds with exactly one that is ready. If several are ready it chooses <em>uniformly at random</em>, which prevents starvation and means you can never rely on case order for priority. A <code>default</code> case makes the whole <code>select</code> non-blocking. Combined with <code>time.After</code> or <code>ctx.Done()</code>, <code>select</code> gives you timeouts and cancellation for any blocking operation. Java has no direct equivalent: the closest are <code>CompletableFuture.anyOf</code> (one-shot, no sends) and NIO's <code>Selector</code> (sockets only).</p>
+
+  <h3>3.9 Close semantics and channel ownership</h3>
+  <p><code>close(ch)</code> records that no more values will be sent. Its rules form a small truth table you must know by heart:</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Operation</th><th>nil channel</th><th>open channel</th><th>closed channel</th></tr></thead>
+    <tbody>
+      <tr><td>Send <code>ch &lt;- v</code></td><td>blocks forever</td><td>blocks until received / buffer space</td><td><strong>panic</strong></td></tr>
+      <tr><td>Receive <code>&lt;-ch</code></td><td>blocks forever</td><td>blocks until a value is available</td><td>returns buffered values, then zero value with <code>ok == false</code> immediately</td></tr>
+      <tr><td><code>close(ch)</code></td><td><strong>panic</strong></td><td>succeeds, wakes all receivers and senders</td><td><strong>panic</strong></td></tr>
+    </tbody>
+  </table></div>
+  <p>Because sending on or closing a closed channel panics, there is one non-negotiable rule: <strong>only the sender closes, and only when it is certain no other send will happen</strong>. With several senders, a coordinator closes after a <code>WaitGroup</code> confirms all senders are done (the <code>merge</code> function in §7.4 is the canonical shape). Receivers never close. Closing is not required for garbage collection; an unreachable channel is collected whether or not it was closed. You close a channel to <em>broadcast</em> "no more values" to every receiver at once, which is why <code>ctx.Done()</code> is implemented as a channel that gets closed.</p>
+
+  <h3>3.10 nil channels</h3>
+  <p>The zero value of a channel type is <code>nil</code>, and operations on it block forever. That sounds like a bug factory, and as an accidental uninitialised field it is, but inside <code>select</code> it is a feature: setting a channel variable to <code>nil</code> disables its case. When merging two streams, you set each input to <code>nil</code> once it is closed so the loop stops selecting it, and exit when both are <code>nil</code> (§7.3, part 4).</p>
+
+  <h3>3.11 Shared memory: the sync and sync/atomic packages</h3>
+  <p>Go has the full shared-memory toolkit, and idiomatic code uses it often: <code>sync.Mutex</code> and <code>sync.RWMutex</code> (non-reentrant), <code>sync.WaitGroup</code> (a <code>CountDownLatch</code> you can count up), <code>sync.Once</code>, <code>OnceFunc</code>, <code>OnceValue</code> (lazy, thread-safe initialisation), <code>sync.Cond</code> (condition variables), <code>sync.Map</code> (a concurrent map specialised for append-mostly or disjoint-key workloads), <code>sync.Pool</code> (a GC-aware free list), and <code>sync/atomic</code> with typed values <code>atomic.Int64</code>, <code>atomic.Bool</code>, <code>atomic.Pointer[T]</code> and <code>atomic.Value</code>. All Go atomics are sequentially consistent, like Java <code>volatile</code> and <code>VarHandle</code> in its default mode; Go deliberately offers no acquire/release or relaxed orderings.</p>
+  <p>Two rules differ from Java. First, Go mutexes are <strong>not reentrant</strong>: a goroutine that locks a <code>sync.Mutex</code> it already holds deadlocks. The Go team considers reentrancy a sign that invariants are unclear; the idiom is an exported method that locks and an unexported <code>xxxLocked</code> helper that assumes the lock. Second, synchronisation values <strong>must not be copied</strong> after first use; a struct containing a <code>sync.Mutex</code> should be passed by pointer, and <code>go vet</code>'s <code>copylocks</code> check enforces it.</p>
+
+  <h3>3.12 The Go memory model and happens-before</h3>
+  <p>A memory model answers: when one goroutine writes a variable and another reads it, which values may the read observe? Without synchronisation, compilers reorder and CPUs buffer stores, so the answer can be "a stale value", "a torn value", or for multi-word values such as interfaces and slices, "a value that never existed". Go's memory model (revised for Go 1.19) defines a <em>happens-before</em> partial order exactly like the JMM's and makes the same promise: <strong>a program without data races behaves as if all goroutines were interleaved on a single processor</strong> (DRF-SC, "data-race-free implies sequential consistency").</p>
+  <p>The synchronising edges are the ones you would guess, each with a Java analogue:</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Go edge (A happens-before B)</th><th>Java analogue</th></tr></thead>
+    <tbody>
+      <tr><td>The <code>go</code> statement happens-before the new goroutine starts</td><td><code>Thread.start()</code> happens-before the thread's first action</td></tr>
+      <tr><td>A send on a channel happens-before the corresponding receive completes</td><td><code>BlockingQueue.put</code> happens-before the <code>take</code> that returns the element</td></tr>
+      <tr><td>The <em>k</em>-th receive on a channel with capacity <em>C</em> happens-before the (<em>k+C</em>)-th send completes</td><td>No direct analogue; it is what makes a buffered channel a semaphore</td></tr>
+      <tr><td>Closing a channel happens-before a receive that returns because it is closed</td><td><code>CountDownLatch.countDown</code> to <code>await</code></td></tr>
+      <tr><td><code>Unlock</code> of a mutex happens-before the next <code>Lock</code> returns</td><td>Monitor exit to the next monitor enter</td></tr>
+      <tr><td><code>wg.Done()</code> happens-before the <code>wg.Wait()</code> it unblocks</td><td><code>Thread.join()</code>, <code>Future.get()</code></td></tr>
+      <tr><td><code>f()</code> in <code>once.Do(f)</code> happens-before any <code>once.Do</code> returns</td><td>Class initialisation (the holder-class idiom)</td></tr>
+      <tr><td>An atomic write observed by an atomic read is synchronised-before that read</td><td><code>volatile</code> write to a <code>volatile</code> read that sees it</td></tr>
+    </tbody>
+  </table></div>
+  <p>The interesting difference is what happens to <em>racy</em> programs. Java guarantees that even racy programs never see "out of thin air" values and that reference writes are atomic, which is why unsafe publication of an immutable object with <code>final</code> fields is still safe in Java. Go makes a weaker promise: a race on a single machine word may return the old or the new value, but a race on a multi-word value (a string, slice or interface header) can be observed half-updated, which can lead to arbitrary memory corruption. In Go there is no "benign" data race. The practical rule is the Go memory model document's own advice: if you must read the rest of the document to understand your program's behaviour, you are being too clever.</p>
+
+  <h3>3.13 Data races versus race conditions</h3>
+  <p>A <strong>data race</strong> is two goroutines accessing the same memory location concurrently, at least one writing, without a happens-before edge between them. It is a precise, machine-checkable property, and the race detector finds it. A <strong>race condition</strong> is a logic bug in which the outcome depends on timing, for example check-then-act on a map guarded by a lock that is released between the check and the act. Race-free code can have race conditions. The race detector finds the first kind only; the second is found by design review and tests that explore interleavings (§7.13 shows deterministic tests with <code>testing/synctest</code>).</p>
+
+  <h3>3.14 context.Context</h3>
+  <p>A <code>context.Context</code> carries three things down a call tree: a <strong>cancellation signal</strong> (<code>Done()</code> returns a channel closed on cancellation; <code>Err()</code> says why; <code>context.Cause</code> gives a custom reason), an optional <strong>deadline</strong> (<code>Deadline()</code>), and <strong>request-scoped values</strong> (<code>Value(key)</code>). Contexts are immutable and form a tree: <code>WithCancel</code>, <code>WithTimeout</code>, <code>WithDeadline</code> and <code>WithValue</code> each derive a child, and cancelling a node cancels its whole subtree but never its parent. The conventions are strict: the context is the first parameter, named <code>ctx</code>; it is never stored in a struct field (with narrow exceptions); it is never <code>nil</code> (use <code>context.TODO()</code>); and every <code>cancel</code> function returned by a constructor is called, usually via <code>defer</code>, to release the timer and the parent's reference to the child.</p>
+  <p>In Java terms, a context replaces three separate mechanisms: thread interruption (cancellation), per-call timeouts scattered across client libraries (deadlines), and <code>ThreadLocal</code>/MDC/<code>RequestContextHolder</code> (values). Because it is an explicit parameter, it survives hops between goroutines that would lose a <code>ThreadLocal</code>, and it maps directly onto gRPC deadlines and OpenTelemetry trace propagation across process boundaries. Java's structured concurrency API (<code>StructuredTaskScope</code>, still in preview) and <code>ScopedValue</code> (final in JDK 25) are converging on the same ideas. <span class="tag version">Version-sensitive · checked Nov 2026</span></p>
+
+  <h3>3.15 Goroutine leaks</h3>
+  <p>A goroutine leak is a goroutine that will never finish because it is blocked forever on an operation that no other goroutine will ever complete: a send on a channel nobody reads, a receive on a channel nobody closes, a <code>select</code> with no reachable case, a <code>Lock</code> on a mutex whose holder has gone. Leaked goroutines are never collected (the GC cannot kill a goroutine), and they pin everything their stacks reference. A leak of a few goroutines per request turns into gigabytes and hundreds of thousands of goroutines over days. Java has the same failure mode with threads blocked on a <code>Future</code> that is never completed, but a leaked platform thread is so expensive that it surfaces quickly; a leaked goroutine costs 2&nbsp;KiB plus whatever it pins, so leaks hide for weeks. §4.13 and §7.12 show how the runtime now detects them.</p>
+</section>
+
+<section id="internals">
+  <h2>4. Internal Working: Inside the Scheduler, Channels and Context</h2>
+  <p>This section follows the runtime source (<code>runtime/proc.go</code>, <code>runtime/chan.go</code>, <code>runtime/select.go</code>, <code>runtime/stack.go</code>, <code>runtime/netpoll.go</code>, <code>sync/mutex.go</code>, <code>context/context.go</code>). Field names and constants are given as they appear in Go 1.27; they are implementation details, not API, and may change. <span class="tag version">Version-sensitive · checked Nov 2026</span></p>
+
+  <h3>4.1 The life of a G</h3>
+  <p>The <code>go</code> statement compiles to a call to <code>runtime.newproc</code>. It takes a G from the current P's free list (or allocates one with a fresh 2&nbsp;KiB stack), sets its program counter to the target function and its return address to <code>runtime.goexit</code>, copies the arguments, marks it <code>_Grunnable</code> and puts it in the P's <code>runnext</code> slot, so a freshly spawned goroutine tends to run next on the same P, keeping caches warm for producer-consumer pairs. Thereafter the G moves through a small state machine:</p>
+  <ul>
+    <li><code>_Grunnable</code>: in a run queue, waiting for an M with a P.</li>
+    <li><code>_Grunning</code>: executing on an M that holds a P.</li>
+    <li><code>_Gwaiting</code>: parked by <code>gopark</code> on a channel, mutex, timer, netpoller or <code>select</code>; a "wait reason" (visible in goroutine dumps as <code>[chan send]</code>, <code>[IO wait]</code>, <code>[sync.Mutex.Lock]</code>) records why.</li>
+    <li><code>_Gsyscall</code>: executing a system call; owns an M but may have lost its P.</li>
+    <li><code>_Gdead</code>: finished (or not yet used); sits on a free list for reuse.</li>
+  </ul>
+  <p>When the goroutine's function returns into <code>goexit</code>, the runtime clears the G, puts it on the free list and calls <code>schedule()</code> to find the next one. Context switches between goroutines are user-space jumps: save SP, PC and a few registers into the G (<code>gobuf</code>), load the next G's. They typically cost on the order of 100–200&nbsp;ns, against microseconds for an OS thread switch. <span class="tag illus">Illustrative</span></p>
+
+  <h3>4.2 Finding work: schedule() and findRunnable()</h3>
+  <p>Every M runs the scheduler loop: <code>schedule()</code> calls <code>findRunnable()</code>, then <code>execute(g)</code> switches to it. When the G parks or is preempted, control returns to <code>schedule()</code>. <code>findRunnable</code> checks sources in a carefully chosen order:</p>
+  <ol>
+    <li><strong>Fairness check</strong>: once every 61 scheduler ticks, take one G from the <em>global</em> run queue first, so goroutines there cannot be starved by a P whose local queue never empties. (61 is prime to avoid resonance with program patterns.)</li>
+    <li><strong>Local run queue</strong>: the P's <code>runnext</code> slot, then its lock-free ring buffer of 256 Gs. Only the owning P pushes, any P may steal, so this needs no lock in the common case.</li>
+    <li><strong>Global run queue</strong>: a mutex-protected linked list that receives overflow (when a local queue is full, half of it is moved here) and goroutines made runnable without a P.</li>
+    <li><strong>Netpoller</strong>: a non-blocking poll for goroutines whose network I/O is ready.</li>
+    <li><strong>Work stealing</strong>: pick other Ps in random order and steal <em>half</em> of a victim's local queue. This is the same algorithm as Java's <code>ForkJoinPool</code> (which underlies virtual threads and parallel streams), derived from the Cilk work-stealing literature.</li>
+    <li><strong>Give up</strong>: if nothing is found, check the global queue and netpoller once more, release the P to the idle list and park the M on a futex.</li>
+  </ol>
+  <p>A subtle refinement keeps latency low without burning CPU: the runtime allows at most <code>GOMAXPROCS/2</code> Ms to be <em>spinning</em> (actively looking for work), and when a goroutine is made ready while there are idle Ps but no spinning Ms, it wakes one M. This is why a mostly idle Go service shows brief bursts of futex activity rather than either busy loops or high wake-up latency.</p>
+
+  <h3>4.3 System calls, handoff and sysmon</h3>
+  <p>Before a system call, the runtime calls <code>entersyscall</code>, which saves state and marks the G <code>_Gsyscall</code> but keeps the P attached in a <code>_Psyscall</code> state. Most syscalls are fast, so detaching eagerly would waste effort. A dedicated thread called <strong>sysmon</strong>, which runs without a P and wakes every 20&nbsp;µs to 10&nbsp;ms depending on activity, notices Ps that have been in a syscall for more than one tick and <em>retakes</em> them, handing them to another M (created if necessary) so the remaining runnable goroutines keep executing. When the syscall returns, <code>exitsyscall</code> tries to reacquire the old P, then any idle P; failing both, the G goes to the global run queue and the M parks. Calls known to block (some file operations, cgo calls) use <code>entersyscallblock</code> and hand off immediately. sysmon also drives preemption (§4.4), polls the network if nobody else has for 10&nbsp;ms, and forces a GC if none has run for two minutes.</p>
+
+  <h3>4.4 Preemption: cooperative and asynchronous</h3>
+  <p>Goroutines are preempted at two kinds of points:</p>
+  <ul>
+    <li><strong>Cooperative (synchronous) preemption.</strong> When sysmon sees a G running for more than 10&nbsp;ms (<code>forcePreemptNS</code>), it sets the G's stack limit (<code>stackguard0</code>) to a special value, <code>stackPreempt</code>. The next function call's prologue stack check fails, enters <code>morestack</code>, which recognises the poison value and yields instead of growing the stack. It is free on the fast path because the stack check exists anyway. Its weakness: a loop with no function calls never checks.</li>
+    <li><strong>Asynchronous preemption</strong> (Go 1.14+). sysmon sends the thread a <code>SIGURG</code> signal. The signal handler inspects the interrupted PC; if it is at an <em>async safe point</em> (the compiler records which instructions have precise stack maps, and most do), it rewrites the context so the thread resumes in <code>asyncPreempt</code>, which saves all registers and calls into the scheduler. <code>SIGURG</code> was chosen because it is rarely used by applications and harmlessly ignored by default. You can disable it with <code>GODEBUG=asyncpreemptoff=1</code> to diagnose signal-related problems (for example <code>EINTR</code> from syscalls in cgo code).</li>
+  </ul>
+  <p>Before 1.14, a tight loop such as <code>for { x++ }</code> on <code>GOMAXPROCS=1</code> could freeze the program, and worse, a single such loop could delay a stop-the-world GC phase for every goroutine. The <code>preempt</code> program in §7.2 demonstrates that this is now impossible. Java's virtual threads, by contrast, are <em>not</em> time-sliced: a virtual thread in a CPU loop keeps its carrier until it blocks, which is acceptable because the carrier pool has one thread per core and the OS still preempts carriers, but it means a CPU-bound virtual thread can starve other virtual threads queued on the same carrier.</p>
+
+  <h3>4.5 The netpoller</h3>
+  <p>Every <code>net.Conn</code> wraps a non-blocking file descriptor registered once with the poller in edge-triggered mode (<code>EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET</code> on Linux). A <code>Read</code> calls <code>read(2)</code>; on <code>EAGAIN</code> it calls <code>pollDesc.waitRead</code>, which parks the goroutine with wait reason <code>IO wait</code> and stores the G pointer in the descriptor's <code>rg</code> field. Whenever a scheduler loop or sysmon calls <code>netpoll</code>, it runs <code>epoll_wait</code>, and for each ready descriptor flips <code>rg</code> back to ready and returns the G to be put on a run queue. Deadlines (<code>SetReadDeadline</code>, used by <code>http.Server</code> timeouts) are implemented as runtime timers that mark the descriptor timed out and wake the parked goroutine with <code>os.ErrDeadlineExceeded</code>.</p>
+  <p>This is precisely the architecture of Netty or Java NIO with a selector thread, except that the runtime hides it behind blocking calls. Java virtual threads use the same trick: since JDK 21, a blocking socket read on a virtual thread registers the socket with an internal poller and unmounts the thread.</p>
+
+  <h3>4.6 Stack growth step by step</h3>
+  <p>The compiler knows each function's frame size. For small frames the prologue is <code>CMP SP, g.stackguard0; JLS morestack</code>. On overflow, <code>runtime.newstack</code>:</p>
+  <ol>
+    <li>allocates a new stack of twice the size from a per-P stack cache (or the heap for large stacks);</li>
+    <li>copies the used portion of the old stack;</li>
+    <li>walks every frame using the compiler-generated stack maps and adjusts each pointer that points into the old stack (pointers into the heap are unchanged);</li>
+    <li>frees the old stack and re-executes the function prologue.</li>
+  </ol>
+  <p>Because stacks move, Go never lets you hold a raw address of a stack variable across a potential growth unless the compiler can track it, and this is one reason escape analysis (Chapter 5.2) moves variables whose address leaks to the heap. Copying makes growth O(n) in stack size but amortised O(1) per byte, like an <code>ArrayList</code>. In the <code>goroutines</code> program, one goroutine recursing 100,000 frames of 128-byte arrays grew its stack to tens of megabytes without any configuration, something a Java platform thread would fail with <code>StackOverflowError</code> unless started with a large <code>-Xss</code>.</p>
+
+  <h3>4.7 hchan: what a channel is in memory</h3>
+  <p><code>make(chan T, n)</code> allocates an <code>hchan</code> on the heap and returns a pointer to it (which is why channels are reference-like and can be copied freely). Simplified:</p>
+<pre class="ascii">
+type hchan struct {
+    qcount   uint           // number of elements currently in the buffer
+    dataqsiz uint           // capacity n (0 for unbuffered)
+    buf      unsafe.Pointer // circular array of n elements (nil if n == 0)
+    elemsize uint16
+    closed   uint32
+    elemtype *_type
+    sendx    uint           // ring index of next send
+    recvx    uint           // ring index of next receive
+    recvq    waitq          // FIFO of parked receivers (sudog list)
+    sendq    waitq          // FIFO of parked senders  (sudog list)
+    lock     mutex          // runtime-internal lock protecting all fields
+}
+
+            buf (dataqsiz = 4)
+      +-------+-------+-------+-------+
+      |  v2   |  v3   |       |       |      qcount = 2
+      +-------+-------+-------+-------+
+          ^recvx=0        ^sendx=2
+
+   recvq: (empty)            sendq: (empty)
+</pre>
+  <p>A <strong>sudog</strong> ("pseudo-G") represents one goroutine waiting on one channel. It holds the G pointer, a pointer to the element to send or the location to receive into, and list links. A goroutine blocked in a <code>select</code> over five channels has five sudogs, one in each channel's queue.</p>
+
+  <h3>4.8 The send algorithm</h3>
+  <p><code>ch &lt;- v</code> compiles to <code>runtime.chansend1</code>. After a lock-free fast path for the "full and not closed" non-blocking case, it locks <code>hchan.lock</code> and checks, in order:</p>
+  <ol>
+    <li><strong>Closed?</strong> Unlock and panic with "send on closed channel".</li>
+    <li><strong>A receiver is waiting</strong> in <code>recvq</code>? Dequeue its sudog and copy <code>v</code> <em>directly into the receiver's stack slot</em>, bypassing the buffer entirely, then mark that goroutine runnable (into the current P's <code>runnext</code>). This direct stack-to-stack copy is the only place in Go where one goroutine writes into another's stack, and it is why an unbuffered handoff costs one copy rather than two.</li>
+    <li><strong>Buffer has room</strong>? Copy <code>v</code> into <code>buf[sendx]</code>, advance <code>sendx</code>, increment <code>qcount</code>, unlock.</li>
+    <li><strong>Otherwise block</strong>: create a sudog pointing at <code>v</code>, enqueue it on <code>sendq</code>, and <code>gopark</code> (which unlocks the channel atomically with parking). When a receiver later takes the value, it copies it out of the sender's stack and readies the sender. If instead the channel is closed while the sender is parked, the sender wakes and panics.</li>
+  </ol>
+  <p>Receive is symmetric. One detail matters for ordering: when a receiver finds the buffer full <em>and</em> a parked sender, it takes the value at the head of the buffer and moves the sender's value into the tail, preserving FIFO order. Closing locks the channel, sets <code>closed</code>, and readies every parked receiver (they return the zero value) and every parked sender (they panic).</p>
+
+  <h3>4.9 How select works</h3>
+  <p><code>select</code> with a single case plus <code>default</code> compiles to a non-blocking channel operation. The general case calls <code>runtime.selectgo</code>, which:</p>
+  <ol>
+    <li>generates a random <em>poll order</em> (a permutation of the cases, the source of fairness) and a <em>lock order</em> (cases sorted by channel address, so two concurrent selects over the same channels never deadlock on the channel locks);</li>
+    <li>locks all involved channels in lock order;</li>
+    <li>scans cases in poll order for one that can proceed immediately; if found, performs it, unlocks and returns;</li>
+    <li>if none is ready and there is a <code>default</code>, unlocks and takes it;</li>
+    <li>otherwise enqueues a sudog on every channel, parks, and when woken by whichever channel fires first, relocks everything and dequeues the sudogs from all the other channels.</li>
+  </ol>
+  <p>That last step is why a <code>select</code> over many channels is noticeably more expensive than a single operation: the cost is linear in the number of cases, plus locking. A <code>select</code> in the hot loop of a pipeline stage is normal; a <code>select</code> over hundreds of channels built with <code>reflect.Select</code> is a design smell.</p>
+
+  <h3>4.10 sync.Mutex internals: normal and starvation mode</h3>
+  <p>A <code>sync.Mutex</code> is two 32-bit words: a <code>state</code> (locked bit, woken bit, starving bit, waiter count) and a semaphore. <code>Lock</code> first tries a single CAS from 0 to locked, which is all an uncontended lock costs (around 10–20&nbsp;ns). Under contention, a goroutine may <em>spin</em> briefly (only on multicore, only a few iterations, only if other Ps are running) hoping the holder releases soon, then parks on the semaphore.</p>
+  <p>In <strong>normal mode</strong>, a woken waiter competes with newly arriving goroutines, which usually win because they are already running on a CPU. That maximises throughput but can starve a waiter. If a waiter fails to acquire the lock for more than 1&nbsp;ms, the mutex switches to <strong>starvation mode</strong>: ownership is handed directly from the unlocking goroutine to the waiter at the front of the queue, and newcomers queue at the tail without spinning. It reverts to normal mode when the queue empties or a waiter got the lock in under 1&nbsp;ms. Java's <code>ReentrantLock</code> exposes this choice as the <code>fair</code> constructor flag; Go chooses adaptively.</p>
+  <p><code>sync.RWMutex</code> is writer-preferring: once a writer calls <code>Lock</code>, new <code>RLock</code> calls block until the writer has finished. This prevents writer starvation, but it means a goroutine that calls <code>RLock</code> twice (recursively) can deadlock if a writer arrives between the two calls. <code>sync.WaitGroup</code> is a 64-bit atomic counter plus a waiter count and a semaphore.</p>
+
+  <h3>4.11 Timers</h3>
+  <p>Each P keeps a 4-ary min-heap of timers. <code>time.Sleep</code>, <code>time.After</code>, <code>context.WithTimeout</code> and network deadlines all create timers; the scheduler checks the heap's earliest deadline in <code>findRunnable</code> and before parking an M, and sysmon catches overdue ones. Since Go 1.23, timers created by <code>time.NewTimer</code>/<code>time.After</code> that become unreachable are garbage collected even if they have not fired or been stopped, and timer channels are unbuffered (synchronous), so a <code>Reset</code> or <code>Stop</code> can no longer leave a stale value in the channel. Code that targets older Go versions still needs the old "<code>if !t.Stop() { &lt;-t.C }</code>" dance.</p>
+
+  <h3>4.12 How a context cancels a tree</h3>
+  <p><code>context.Background()</code> is an empty, never-cancelled root. <code>WithCancel(parent)</code> returns a <code>*cancelCtx</code> holding a mutex, a lazily created <code>done</code> channel (an <code>atomic.Value</code>), a <code>children</code> set, the error and the cause. When it is created, <code>propagateCancel</code> wires it to its parent:</p>
+  <ul>
+    <li>if the parent is already cancelled, the child is cancelled immediately;</li>
+    <li>if the parent is (or wraps) a <code>*cancelCtx</code>, the child adds itself to the parent's <code>children</code> map: cancelling the parent iterates the map and cancels each child, recursively;</li>
+    <li>if the parent is some other <code>Context</code> implementation, the runtime falls back to starting a goroutine that waits on <code>parent.Done()</code> (or uses <code>AfterFunc</code> if the parent supports it).</li>
+  </ul>
+  <p>Cancelling sets the error, closes the <code>done</code> channel (broadcasting to every goroutine selecting on it), cancels children, and removes itself from its parent's map. That last step is why you must always call <code>cancel</code>: until you do, a child of a long-lived parent stays referenced by the parent's map, which is a memory leak even if the work completed. <code>WithTimeout</code> is <code>WithDeadline</code>, which is a <code>cancelCtx</code> plus a <code>time.AfterFunc</code> timer. <code>WithValue</code> creates a node holding one key/value pair; <code>Value</code> walks up the parent chain comparing keys, so lookup is O(depth), and contexts are not a map to stuff dozens of values into.</p>
+
+  <h3>4.13 How the race detector and the leak profile work</h3>
+  <p>The <strong>race detector</strong> (<code>-race</code>) instruments every memory access with a call into ThreadSanitizer v2's runtime, which maintains shadow memory recording, for each 8-byte word, the last few accesses as (goroutine, vector-clock epoch, read/write). Synchronisation operations (channel ops, mutexes, atomics, <code>WaitGroup</code>, <code>go</code> statements) update vector clocks to encode happens-before. An access that is concurrent with a previous conflicting access, meaning neither happens-before the other, is reported with both stacks. It has no false positives, but it only finds races that actually execute. The Go documentation states typical overheads of 5–10× memory and 2–20× execution time, which is why it runs in CI and canaries rather than across the whole fleet.</p>
+  <p>The <strong>goroutine leak profile</strong> (<code>runtime/pprof</code> profile <code>goroutineleak</code>, experimental in 1.26, generally available in 1.27) uses the garbage collector itself. During a special GC cycle, goroutines blocked on concurrency primitives are <em>not</em> treated as roots. If the channel, mutex or condition variable a goroutine is blocked on turns out to be unreachable from any runnable goroutine or global, no one can ever unblock it: the goroutine is provably leaked and is reported with its stack. This catches the classic abandoned-sender leak with no false positives, though it cannot catch leaks where the blocking object is still reachable (for example a goroutine waiting on a channel stored in a global map). <span class="tag version">Version-sensitive · checked Nov 2026</span></p>
+</section>
+
+<section id="architecture">
+  <h2>5. Architecture: The Runtime in Diagrams</h2>
+
+  <figure class="diagram">
+<pre class="mermaid">
+flowchart TB
+  subgraph RT["Go runtime (inside your binary)"]
+    GQ["Global run queue"]
+    NP["Netpoller (epoll / kqueue / IOCP)"]
+    SM["sysmon thread (no P)"]
+    subgraph P0["P0"]
+      RN0["runnext"]
+      LQ0["local queue (256)"]
+      MC0["mcache, timers"]
+    end
+    subgraph P1["P1"]
+      RN1["runnext"]
+      LQ1["local queue (256)"]
+      MC1["mcache, timers"]
+    end
+  end
+  M0["M0 (OS thread)"] --- P0
+  M1["M1 (OS thread)"] --- P1
+  M2["M2 blocked in syscall, no P"]
+  LQ1 -.-&gt;|steal half| LQ0
+  GQ --&gt; LQ0
+  NP --&gt; GQ
+  SM -.-&gt;|retake P, preempt| P0
+  SM -.-&gt;|retake P, preempt| P1
+  OS["OS kernel scheduler"] --&gt; M0
+  OS --&gt; M1
+  OS --&gt; M2
+</pre>
+  <figcaption>Figure 5.1.1 — The G/M/P scheduler with two Ps (GOMAXPROCS=2).</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> each P owns a local run queue and allocator cache; an M (OS thread) can run Go code only while attached to a P, so at most two goroutines execute at once here. M2 is in a blocking syscall and has given its P away. An idle P steals half of another P's queue; the global queue and the netpoller feed runnable goroutines back in; sysmon, which runs without a P, retakes Ps from syscalls and preempts long-running goroutines. The OS only ever sees three threads. Map it to Java: Ms are carrier threads, Ps are the <code>ForkJoinPool</code> parallelism slots, local queues are the work-stealing deques.</p>
+
+  <figure class="diagram">
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --&gt; Runnable: go f()
+  Runnable --&gt; Running: scheduled on M with P
+  Running --&gt; Runnable: preempted or Gosched
+  Running --&gt; Waiting: gopark (chan, mutex, IO, timer)
+  Waiting --&gt; Runnable: goready
+  Running --&gt; Syscall: entersyscall
+  Syscall --&gt; Running: exitsyscall gets a P
+  Syscall --&gt; Runnable: no P available
+  Running --&gt; Dead: function returns
+  Dead --&gt; Runnable: reused by newproc
+  Dead --&gt; [*]
+</pre>
+  <figcaption>Figure 5.1.2 — Goroutine state machine.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> the important edge is <em>Running to Waiting</em>. Every blocking operation that the runtime understands (channels, <code>sync</code>, timers, network I/O) takes this edge and frees the M for other work. Only the Syscall state ties up an OS thread. A leaked goroutine is one stuck forever in Waiting; the goroutine-leak profile identifies those whose wake-up source is unreachable.</p>
+
+  <figure class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  participant G1 as Goroutine G1
+  participant R as Runtime (M1 with P)
+  participant K as Kernel (epoll)
+  participant G2 as Goroutine G2
+  G1-&gt;&gt;R: conn.Read(buf)
+  R-&gt;&gt;K: read(fd) returns EAGAIN
+  R-&gt;&gt;R: gopark G1, wait reason IO wait
+  R-&gt;&gt;G2: schedule G2 on the same M
+  K--&gt;&gt;R: epoll_wait reports fd readable
+  R-&gt;&gt;R: mark G1 runnable, enqueue on a P
+  R-&gt;&gt;G1: resume, read(fd) returns bytes
+</pre>
+  <figcaption>Figure 5.1.3 — A blocking-style network read parks the goroutine, not the thread.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> the application code is a plain blocking <code>Read</code>. Underneath, the runtime converts it to non-blocking I/O plus readiness notification, runs other goroutines meanwhile, and resumes G1 transparently. This is the Netty event-loop model with the callbacks compiled away, and it is the same mechanism Java virtual threads use for sockets.</p>
+
+  <figure class="diagram">
+<pre class="mermaid">
+flowchart TD
+  S["send v on ch"] --&gt; C{"channel closed?"}
+  C -- yes --&gt; PANIC["panic: send on closed channel"]
+  C -- no --&gt; R{"receiver parked in recvq?"}
+  R -- yes --&gt; D["copy v directly to receiver stack, ready receiver"]
+  R -- no --&gt; B{"buffer has space?"}
+  B -- yes --&gt; Q["copy v into buf at sendx"]
+  B -- no --&gt; W["enqueue sudog on sendq, gopark"]
+  W --&gt; WK{"woken by"}
+  WK -- receiver --&gt; DONE["send complete"]
+  WK -- close --&gt; PANIC
+</pre>
+  <figcaption>Figure 5.1.4 — Decision path of a channel send inside runtime.chansend.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> the order of checks explains several behaviours: a waiting receiver is served before the buffer (lower latency, one copy), sends never block while there is buffer space, and a parked sender can still panic if someone closes the channel while it waits. That last case is the reason for the "only the sender closes" rule.</p>
+
+  <figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  GEN["generate (1 goroutine)"] --&gt; IN(("chan int"))
+  IN --&gt; W1["square w0"]
+  IN --&gt; W2["square w1"]
+  IN --&gt; W3["square w2"]
+  IN --&gt; W4["square w3"]
+  W1 --&gt; M["merge (fan-in, WaitGroup closes out)"]
+  W2 --&gt; M
+  W3 --&gt; M
+  W4 --&gt; M
+  M --&gt; OUT(("chan string"))
+  OUT --&gt; CONS["consumer"]
+  CTX["ctx.Done()"] -.-&gt;|cancel tears down every stage| GEN
+  CTX -.-&gt; W1
+  CTX -.-&gt; M
+</pre>
+  <figcaption>Figure 5.1.5 — Pipeline with fan-out and fan-in, as implemented in §7.4.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> each stage is a goroutine that owns and closes its output channel. Fan-out is several goroutines reading one channel (the channel load-balances them); fan-in is a <code>merge</code> that forwards many channels into one and closes it when all inputs are drained. The dotted context edges are what make the pipeline safe to abandon: when the consumer stops early, every stage's <code>select</code> sees <code>ctx.Done()</code> and returns, so nothing leaks.</p>
+
+  <figure class="diagram">
+<pre class="mermaid">
+flowchart TD
+  BG["Background"] --&gt; SRV["server base ctx (cancelled on SIGTERM)"]
+  SRV --&gt; REQ["r.Context() (cancelled on client disconnect)"]
+  REQ --&gt; TO["WithTimeout 100ms (request budget)"]
+  TO --&gt; DB["db.QueryContext"]
+  TO --&gt; GRPC["gRPC call, deadline sent as grpc-timeout header"]
+  TO --&gt; HTTP["outbound HTTP via NewRequestWithContext"]
+  TO --&gt; WC["WithoutCancel, for an async audit"]
+</pre>
+  <figcaption>Figure 5.1.6 — A context tree for one HTTP request.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> cancellation flows strictly downwards. A <code>SIGTERM</code>, a client disconnect or the 100&nbsp;ms budget expiring each cancels everything below it, including the remote gRPC server, which receives the remaining budget in its <code>grpc-timeout</code> header and builds its own context from it. <code>WithoutCancel</code> deliberately cuts the cancellation edge while keeping values (trace IDs), for work that must outlive the request.</p>
+
+  <figure class="diagram">
+  <div class="widget" data-widget="rate-limiter"></div>
+  <figcaption>Figure 5.1.7 — Token bucket vs fixed window vs sliding-window log under bursts.</figcaption>
+  </figure>
+  <p><strong>What to try:</strong> set a burst size of 5 and a rate of 20 per second, then send a burst of 15 requests. The token bucket admits the first 5 immediately and the rest at the refill rate, which is exactly what <code>golang.org/x/time/rate</code> does in §7.7: 15 events took 500&nbsp;ms because the 10 non-burst events needed 10/20 of a second. Compare the fixed window, which allows double the rate across a window boundary.</p>
+</section>
+
+<section id="math">
+  <h2>6. The Numbers: Sizing, Costs and Latency Arithmetic</h2>
+
+  <h3>6.1 What a goroutine costs</h3>
+  <p>Intuition first: a parked goroutine is a 2&nbsp;KiB stack plus a G struct of a few hundred bytes. Measured in §7.1, 100,000 parked goroutines added exactly 2,048 bytes each of stack (195&nbsp;MiB total) and took about 220–250&nbsp;ms to spawn on a 4-vCPU VM. For \( N \) idle goroutines with initial stacks, memory is approximately</p>
+  \[ M \approx N \times (2\,\text{KiB} + \text{sizeof(g)}) + \text{pinned heap} \]
+  <p>so a million idle connections cost roughly 2–3&nbsp;GiB before buffers. The "pinned heap" term usually dominates: each connection goroutine in a real server holds read and write buffers (often 4&nbsp;KiB each in <code>net/http</code>), TLS state, and request objects. Compare a platform thread: \( N \times \) (stack reservation, 1&nbsp;MiB virtual by default, though only touched pages are resident) plus a kernel task struct, and a hard ceiling from <code>ulimit -u</code> and <code>kernel.threads-max</code>.</p>
+
+  <h3>6.2 Primitive costs</h3>
+  <p>Measured with <code>go test -bench</code> on the same VM (Go 1.27, Intel Xeon 2.1&nbsp;GHz, 4 vCPUs). Treat these as order-of-magnitude guides; they vary by CPU and contention. <span class="tag illus">Illustrative</span></p>
+<pre class="ascii">
+cpu: Intel(R) Xeon(R) Processor @ 2.10GHz
+BenchmarkUnbufferedChan       	  200000	       268.0 ns/op
+BenchmarkBufferedChan         	  200000	       105.2 ns/op
+BenchmarkMutexUncontended     	  200000	        20.57 ns/op
+BenchmarkAtomicAdd            	  200000	         9.459 ns/op
+BenchmarkMutexContended       	  200000	        87.66 ns/op
+BenchmarkGoroutineSpawnJoin   	  200000	       452.6 ns/op
+</pre>
+  <p>The relative ordering is stable across machines: an atomic add is cheapest, an uncontended mutex is a CAS plus a store, a buffered channel operation is several times a mutex (it takes a lock and copies), an unbuffered handoff requires a goroutine switch on every operation, and spawning plus joining a goroutine costs a few hundred nanoseconds. Consequence: a channel per element is fine for items that take microseconds to process and wasteful for items that take nanoseconds, where you should batch (send slices) or use a mutex.</p>
+
+  <h3>6.3 Sizing a worker pool: Little's Law</h3>
+  <p>Little's Law relates the average number of items in a system \( L \), the arrival rate \( \lambda \) and the time each spends in it \( W \):</p>
+  \[ L = \lambda W \]
+  <p>If your service makes 2,000 downstream calls per second with a mean latency of 40&nbsp;ms, on average \( 2000 \times 0.04 = 80 \) calls are in flight. A semaphore or <code>errgroup.SetLimit</code> of 80 is the <em>minimum</em> to sustain that throughput; to absorb latency spikes to the p99 of, say, 200&nbsp;ms, you would need 400. That bound is also the number of goroutines that limiter holds parked during a slowdown, which is fine in Go and was the reason for fixed pools in Java before virtual threads. For CPU-bound work the answer is different: more than <code>GOMAXPROCS</code> workers cannot add throughput, only queueing.</p>
+
+  <h3>6.4 Fan-out and the tail</h3>
+  <p>If each of \( n \) parallel downstream calls independently exceeds its p99 latency with probability \( p = 0.01 \), the probability that a request waiting for <em>all</em> of them sees at least one slow call is</p>
+  \[ P(\text{slow}) = 1 - (1 - p)^n \]
+  <p>For \( n = 10 \) that is about 9.6%; for \( n = 100 \), about 63%. Your fan-out's p50 is its components' p99. This is the arithmetic behind three patterns in this chapter: strict per-call deadlines via <code>context</code>, cancelling siblings on first error via <code>errgroup</code>, and hedged requests ("first response wins", §7.12), whose leak-free implementation is a buffered channel of size <code>n</code>.</p>
+
+  <h3>6.5 Token bucket arithmetic</h3>
+  <p>A token bucket with rate \( r \) tokens per second and burst \( b \) admits a burst of \( b \) instantly, then one event every \( 1/r \) seconds. The time to admit \( N \) back-to-back events starting from a full bucket is</p>
+  \[ T(N) = \max\!\left(0, \frac{N - b}{r}\right) \]
+  <p>With \( r = 20 \), \( b = 5 \), \( N = 15 \): \( T = 10/20 = 0.5 \) s, which is what the <code>limits</code> program measured. Over any window of length \( t \), at most \( b + r t \) events pass, which is the guarantee you document to a downstream team.</p>
+
+  <h3>6.6 Amdahl's law for goroutines</h3>
+  <p>For a CPU-bound job with parallel fraction \( f \) on \( P \) = <code>GOMAXPROCS</code> processors, speedup is bounded by</p>
+  \[ S(P) = \frac{1}{(1 - f) + f/P} \]
+  <p>With \( f = 0.9 \) and \( P = 8 \), \( S \approx 4.7 \); with 1,000 goroutines instead of 8 the bound does not change, because only 8 can run. Contention on a shared mutex effectively lowers \( f \), which is why sharding state (one map per worker, merged at the end) often beats a single locked map.</p>
+</section>
+
+<section id="code">
+  <h2>7. Code: Complete, Runnable Programs</h2>
+  <p>All programs live in one module (<code>go mod init example.com/g1</code>, <code>go 1.27.0</code>) with two dependencies: <code>golang.org/x/sync</code> (errgroup, semaphore) and <code>golang.org/x/time</code> (rate). Each directory is a separate <code>main</code> package run with <code>go run ./dirname</code>. Outputs shown are real runs; goroutine scheduling makes some orderings vary between runs. Java counterparts were run with OpenJDK 21 as single-file programs (<code>java File.java</code>).</p>
+
+  <h3>7.1 How cheap is a goroutine? Go versus Java virtual threads</h3>
+  <p>Both programs start 100,000 concurrent tasks that block until released, then wait for all of them. The Go version also measures stack memory and demonstrates stack growth.</p>
+  <div class="code-tabs">
+<pre data-lang="Go" data-file="goroutines/main.go"><code class="language-go">// Command goroutines measures how cheap goroutines are and shows stack growth.
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"sync"
+	"time"
+)
+
+// depth recurses n times; each frame keeps a 128-byte array live, forcing the
+// goroutine's stack to grow far beyond its initial 2 KiB. At the bottom it
+// calls atBottom so we can observe the stack while it is at its deepest.
+func depth(n int, atBottom func()) int {
+	var pad [128]byte
+	pad[n%128] = byte(n)
+	if n == 0 {
+		atBottom()
+		return int(pad[0])
+	}
+	return depth(n-1, atBottom) + int(pad[n%128]&amp;1)
+}
+
+func main() {
+	fmt.Println("GOMAXPROCS:", runtime.GOMAXPROCS(0), "NumCPU:", runtime.NumCPU())
+
+	const n = 100_000
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&amp;before)
+
+	var wg sync.WaitGroup
+	release := make(chan struct{})
+	start := time.Now()
+	for i := 0; i &lt; n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			&lt;-release // park until released
+		}()
+	}
+	spawn := time.Since(start)
+	runtime.ReadMemStats(&amp;after)
+	fmt.Printf("spawned %d parked goroutines in %v\n", n, spawn.Round(time.Millisecond))
+	fmt.Printf("live goroutines: %d\n", runtime.NumGoroutine())
+	fmt.Printf("stack memory: %.1f MiB (~%d bytes per goroutine)\n",
+		float64(after.StackInuse-before.StackInuse)/(1&lt;&lt;20),
+		(after.StackInuse-before.StackInuse)/n)
+	close(release)
+	wg.Wait()
+
+	// Stack growth: one goroutine recursing 100k frames deep.
+	runtime.GC() // lets the runtime free the 100k dead goroutines' stacks
+	var base, deep runtime.MemStats
+	runtime.ReadMemStats(&amp;base)
+	done := make(chan int)
+	go func() { done &lt;- depth(100_000, func() { runtime.ReadMemStats(&amp;deep) }) }()
+	&lt;-done
+	fmt.Printf("one goroutine at depth 100k grew the stack by ~%.0f MiB\n",
+		float64(deep.StackInuse-base.StackInuse)/(1&lt;&lt;20))
+}</code></pre>
+<pre data-lang="Java" data-file="VirtualThreads.java"><code class="language-java">// Java 21: 100k virtual threads parked on a latch, the analogue of goroutines/main.go.
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+
+public class VirtualThreads {
+    public static void main(String[] args) throws Exception {
+        int n = 100_000;
+        CountDownLatch release = new CountDownLatch(1);
+        long start = System.nanoTime();
+        try (var exec = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i &lt; n; i++) {
+                exec.submit(() -&gt; {
+                    release.await(); // parks the virtual thread, frees the carrier
+                    return null;
+                });
+            }
+            System.out.printf("submitted %d virtual threads in %d ms%n",
+                    n, (System.nanoTime() - start) / 1_000_000);
+            release.countDown();
+        } // close() waits for all tasks, like wg.Wait()
+        System.out.println("all done");
+    }
+}</code></pre>
+  </div>
+<pre data-file="output (Go)"><code class="language-plaintext">GOMAXPROCS: 4 NumCPU: 4
+spawned 100000 parked goroutines in 248ms
+live goroutines: 100001
+stack memory: 195.3 MiB (~2048 bytes per goroutine)
+one goroutine at depth 100k grew the stack by ~32 MiB</code></pre>
+<pre data-file="output (Java 21)"><code class="language-plaintext">submitted 100000 virtual threads in 248 ms
+all done</code></pre>
+  <p>The orders of magnitude match: both runtimes create 100,000 blocked tasks in a few hundred milliseconds. The Go numbers confirm the 2&nbsp;KiB initial stack and show that one goroutine can grow its stack to tens of megabytes on demand. Try the same with <code>new Thread(...)</code> instead of virtual threads and watch either the time or the OS thread limit explode.</p>
+
+  <h3>7.2 Asynchronous preemption</h3>
+<pre data-file="preempt/main.go"><code class="language-go">// Command preempt shows asynchronous preemption: with a single P, a goroutine
+// spinning in a loop with no function calls still cannot starve main.
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"time"
+)
+
+func main() {
+	runtime.GOMAXPROCS(1) // one P: only one goroutine runs Go code at a time
+
+	go func() {
+		x := 0
+		for { // tight loop, no calls, no allocation: no cooperative safe points
+			x++
+		}
+	}()
+
+	start := time.Now()
+	time.Sleep(50 * time.Millisecond) // main parks; the spinner gets the P
+	// If preemption were purely cooperative (Go &lt;= 1.13) we would never get here.
+	fmt.Printf("main resumed after %v despite a spinning goroutine\n",
+		time.Since(start).Round(time.Millisecond))
+}</code></pre>
+<pre data-file="output"><code class="language-plaintext">main resumed after 56ms despite a spinning goroutine</code></pre>
+  <p>With one P, the spinning goroutine holds the only right to run Go code. When <code>main</code>'s 50&nbsp;ms sleep timer fires, sysmon notices the spinner has run for over 10&nbsp;ms and sends it <code>SIGURG</code>; the handler preempts it at an async safe point and <code>main</code> resumes. Run it with <code>GODEBUG=asyncpreemptoff=1</code> and it hangs forever, which is what Go 1.13 and earlier did.</p>
+
+  <h3>7.3 Channel semantics in one program</h3>
+<pre data-file="channels/main.go"><code class="language-go">// Command channels demonstrates channel semantics: unbuffered handoff,
+// buffering, close, the comma-ok receive, nil channels in select, timeouts.
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+func main() {
+	// 1. Unbuffered: the send completes only when a receiver takes the value.
+	ping := make(chan string)
+	go func() { ping &lt;- "hello" }()
+	fmt.Println("1. received:", &lt;-ping)
+
+	// 2. Buffered: sends succeed without a receiver until the buffer is full.
+	buf := make(chan int, 2)
+	buf &lt;- 1
+	buf &lt;- 2
+	fmt.Println("2. len/cap:", len(buf), cap(buf))
+	select {
+	case buf &lt;- 3:
+		fmt.Println("   sent 3")
+	default:
+		fmt.Println("   buffer full, send would block")
+	}
+
+	// 3. Close: buffered values drain first, then receivers get zero, false.
+	close(buf)
+	for v := range buf {
+		fmt.Println("3. drained", v)
+	}
+	v, ok := &lt;-buf
+	fmt.Println("   after close:", v, ok)
+
+	// 4. nil channels block forever: use them to switch select cases off.
+	a, b := make(chan int), make(chan int)
+	go func() {
+		for i := 0; i &lt; 3; i++ {
+			a &lt;- i
+		}
+		close(a)
+	}()
+	go func() {
+		for i := 10; i &lt; 12; i++ {
+			b &lt;- i
+		}
+		close(b)
+	}()
+	sum := 0
+	for a != nil || b != nil {
+		select {
+		case x, ok := &lt;-a:
+			if !ok {
+				a = nil // disable this case
+				continue
+			}
+			sum += x
+		case x, ok := &lt;-b:
+			if !ok {
+				b = nil
+				continue
+			}
+			sum += x
+		}
+	}
+	fmt.Println("4. merged sum:", sum)
+
+	// 5. Timeouts with select.
+	slow := make(chan string)
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		select {
+		case slow &lt;- "late":
+		default: // nobody listening any more: do not leak
+		}
+	}()
+	select {
+	case s := &lt;-slow:
+		fmt.Println("5.", s)
+	case &lt;-time.After(50 * time.Millisecond):
+		fmt.Println("5. timed out after 50ms")
+	}
+
+	// 6. Panics: sending on or closing a closed channel.
+	defer func() { fmt.Println("6. recovered:", recover()) }()
+	c := make(chan int, 1)
+	close(c)
+	c &lt;- 1
+}</code></pre>
+<pre data-file="output"><code class="language-plaintext">1. received: hello
+2. len/cap: 2 2
+   buffer full, send would block
+3. drained 1
+3. drained 2
+   after close: 0 false
+4. merged sum: 24
+5. timed out after 50ms
+6. recovered: send on closed channel</code></pre>
+  <p>Part 5 contains a pattern worth memorising: the late sender uses <code>select</code> with <code>default</code> so it never blocks on a channel whose receiver has given up. Without it, that goroutine would leak (§7.12). Part 6 shows the panic you get from violating "only the sender closes".</p>
+
+  <h3>7.4 Pipeline: generator, fan-out, fan-in, cancellation</h3>
+  <p>This is the pattern from the Go blog's "Pipelines and cancellation" article, modernised with <code>context</code>, generics and <code>WaitGroup.Go</code>. Every send is inside a <code>select</code> on <code>ctx.Done()</code>, which is the single rule that makes a pipeline leak-free.</p>
+<pre data-file="pipeline/main.go"><code class="language-go">// Command pipeline builds generator -&gt; fan-out -&gt; fan-in with cancellation.
+package main
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+)
+
+// generate emits 1..n until n is reached or ctx is cancelled.
+func generate(ctx context.Context, n int) &lt;-chan int {
+	out := make(chan int)
+	go func() {
+		defer close(out)
+		for i := 1; i &lt;= n; i++ {
+			select {
+			case out &lt;- i:
+			case &lt;-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out
+}
+
+// square is one pipeline stage; several copies may read the same input (fan-out).
+func square(ctx context.Context, id int, in &lt;-chan int) &lt;-chan string {
+	out := make(chan string)
+	go func() {
+		defer close(out)
+		for v := range in {
+			time.Sleep(10 * time.Millisecond) // simulate work
+			select {
+			case out &lt;- fmt.Sprintf("w%d: %d^2=%d", id, v, v*v):
+			case &lt;-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out
+}
+
+// merge fans in any number of channels into one; it closes out when all inputs close.
+func merge[T any](ctx context.Context, ins ...&lt;-chan T) &lt;-chan T {
+	out := make(chan T)
+	var wg sync.WaitGroup
+	for _, in := range ins {
+		wg.Go(func() {
+			for v := range in {
+				select {
+				case out &lt;- v:
+				case &lt;-ctx.Done():
+					return
+				}
+			}
+		})
+	}
+	go func() { wg.Wait(); close(out) }()
+	return out
+}
+
+func main() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	src := generate(ctx, 100)
+	workers := make([]&lt;-chan string, 4)
+	for i := range workers {
+		workers[i] = square(ctx, i, src)
+	}
+
+	start := time.Now()
+	count := 0
+	for line := range merge(ctx, workers...) {
+		count++
+		if count &lt;= 3 {
+			fmt.Println(line)
+		}
+		if count == 10 {
+			cancel() // consumer has enough: tear down the whole pipeline
+			break
+		}
+	}
+	fmt.Printf("took %d results in %v, then cancelled\n", count, time.Since(start).Round(time.Millisecond))
+}</code></pre>
+<pre data-file="output (order varies)"><code class="language-plaintext">w3: 4^2=16
+w1: 3^2=9
+w2: 2^2=4
+took 10 results in 31ms, then cancelled</code></pre>
+  <p><strong>Generator</strong>: <code>generate</code> is a function that returns a receive-only channel and owns a goroutine that produces into it; it is Go's equivalent of a lazy <code>Stream</code> or Python generator, with the difference that production runs concurrently with consumption. (Go 1.23's range-over-func iterators, <code>iter.Seq</code>, are the better choice when you do not need concurrency: they are plain function calls with no goroutine or channel.) <strong>Fan-out</strong>: four <code>square</code> stages read from the same channel; the channel itself distributes values among them. <strong>Fan-in</strong>: <code>merge</code> forwards all outputs into one channel and closes it once a <code>WaitGroup</code> reports every forwarder done. In Java you would build this with a <code>BlockingQueue</code> per stage and an <code>ExecutorService</code>, or more idiomatically with a reactive <code>Flux</code> and <code>flatMap(..., concurrency)</code>; the Go version is plain blocking code.</p>
+
+  <h3>7.5 Worker pool with ordered results and joined errors</h3>
+<pre data-file="workerpool/main.go"><code class="language-go">// Command workerpool shows a fixed pool of workers with ordered results and
+// error collection, the Go equivalent of a fixed ThreadPoolExecutor.
+package main
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+)
+
+type job struct {
+	idx int
+	in  int
+}
+
+type result struct {
+	idx int
+	out int
+	err error
+}
+
+func process(n int) (int, error) {
+	if n%7 == 0 {
+		return 0, fmt.Errorf("item %d: divisible by 7", n)
+	}
+	return n * 10, nil
+}
+
+// pool runs fn over inputs using `workers` goroutines and returns results in
+// input order plus all errors joined together.
+func pool(inputs []int, workers int, fn func(int) (int, error)) ([]int, error) {
+	jobs := make(chan job)
+	results := make(chan result)
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for j := range jobs {
+				out, err := fn(j.in)
+				results &lt;- result{j.idx, out, err}
+			}
+		})
+	}
+	go func() {
+		for i, in := range inputs {
+			jobs &lt;- job{i, in}
+		}
+		close(jobs) // workers exit their range loops
+	}()
+	go func() { wg.Wait(); close(results) }()
+
+	outs := make([]int, len(inputs))
+	var errs []error
+	for r := range results {
+		if r.err != nil {
+			errs = append(errs, r.err)
+			continue
+		}
+		outs[r.idx] = r.out
+	}
+	return outs, errors.Join(errs...)
+}
+
+func main() {
+	in := make([]int, 15)
+	for i := range in {
+		in[i] = i + 1
+	}
+	out, err := pool(in, 4, process)
+	fmt.Println("results:", out)
+	fmt.Println("errors: ", err)
+}</code></pre>
+<pre data-file="output"><code class="language-plaintext">results: [10 20 30 40 50 60 0 80 90 100 110 120 130 0 150]
+errors:  item 7: divisible by 7
+item 14: divisible by 7</code></pre>
+  <p>This is a fixed <code>ThreadPoolExecutor</code> with an unbounded queue replaced by a rendezvous channel (the feeder goroutine blocks until a worker is free, giving natural backpressure). Results carry their input index so the output preserves order without sorting. Errors are collected and combined with <code>errors.Join</code>, so the caller can still test <code>errors.Is</code> against each. Note the three goroutine roles and who closes what: the feeder closes <code>jobs</code>; a closer goroutine closes <code>results</code> after the workers' <code>WaitGroup</code> drains; the caller only receives. When do you need a pool at all in Go? When you must bound a <em>resource</em> (CPU, database connections, a downstream's rate), not to amortise goroutine creation, which is cheap. For most I/O fan-out the next example is simpler.</p>
+
+  <h3>7.6 Bounded fan-out with errgroup versus CompletableFuture</h3>
+  <p><code>errgroup.Group</code> is Go's structured-concurrency primitive: <code>Go</code> starts a task, <code>Wait</code> joins them all and returns the first error, <code>WithContext</code> cancels a shared context on that first error, and <code>SetLimit</code> bounds concurrency (blocking <code>Go</code> when the limit is reached). The Java version achieves the same semantics with virtual threads, a <code>Semaphore</code>, and interruption.</p>
+  <div class="code-tabs">
+<pre data-lang="Go" data-file="fetch/main.go"><code class="language-go">// Command fetch fans out HTTP calls with errgroup: bounded concurrency,
+// first error cancels the rest (like CompletableFuture.allOf + cancel on failure).
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+)
+
+func fetchAll(ctx context.Context, client *http.Client, urls []string) ([]string, error) {
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(3) // at most 3 requests in flight
+	bodies := make([]string, len(urls))
+	for i, u := range urls {
+		g.Go(func() error {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+			if err != nil {
+				return err
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				return fmt.Errorf("GET %s: %w", u, err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return fmt.Errorf("GET %s: status %d", u, resp.StatusCode)
+			}
+			b, err := io.ReadAll(resp.Body)
+			if err != nil {
+				return err
+			}
+			bodies[i] = strings.TrimSpace(string(b)) // each goroutine owns one index: no race
+			return nil
+		})
+	}
+	return bodies, g.Wait()
+}
+
+func main() {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/fail":
+			http.Error(w, "boom", http.StatusInternalServerError)
+		case "/slow":
+			select {
+			case &lt;-time.After(2 * time.Second):
+				fmt.Fprintln(w, "slow done")
+			case &lt;-r.Context().Done(): // client cancelled: stop work
+			}
+		default:
+			fmt.Fprintln(w, "ok", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	client := &amp;http.Client{Timeout: 5 * time.Second}
+	ctx := context.Background()
+
+	bodies, err := fetchAll(ctx, client, []string{srv.URL + "/a", srv.URL + "/b", srv.URL + "/c"})
+	fmt.Println("happy path:", bodies, err)
+
+	start := time.Now()
+	_, err = fetchAll(ctx, client, []string{srv.URL + "/slow", srv.URL + "/fail", srv.URL + "/slow"})
+	fmt.Printf("failure path after %v: %v\n", time.Since(start).Round(time.Millisecond), err)
+}</code></pre>
+<pre data-lang="Java" data-file="FanOut.java"><code class="language-java">// Java 21: bounded fan-out with first-failure cancellation, the analogue of
+// errgroup.WithContext + SetLimit in fetch/main.go.
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class FanOut {
+    static String call(String name) throws Exception {
+        if (name.equals("fail")) throw new IllegalStateException("status 500 from " + name);
+        if (name.equals("slow")) Thread.sleep(2000); // interruptible blocking call
+        return "ok " + name;
+    }
+
+    static List&lt;String&gt; fetchAll(List&lt;String&gt; names) throws Exception {
+        Semaphore limit = new Semaphore(3);                      // g.SetLimit(3)
+        CompletableFuture&lt;Void&gt; done = new CompletableFuture&lt;&gt;(); // g.Wait()
+        AtomicInteger remaining = new AtomicInteger(names.size());
+        List&lt;Future&lt;String&gt;&gt; futures = new ArrayList&lt;&gt;();
+        try (var exec = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (String n : names) {
+                futures.add(exec.submit(() -&gt; {
+                    limit.acquire();
+                    try {
+                        String r = call(n);
+                        if (remaining.decrementAndGet() == 0) done.complete(null);
+                        return r;
+                    } catch (Exception e) {
+                        done.completeExceptionally(e); // first error wins
+                        throw e;
+                    } finally {
+                        limit.release();
+                    }
+                }));
+            }
+            try {
+                done.join();
+            } catch (CompletionException e) {
+                futures.forEach(f -&gt; f.cancel(true)); // interrupt = cancel the ctx
+                throw (Exception) e.getCause();
+            }
+        } // close() waits for every task, including cancelled ones, to finish
+        return futures.stream().map(Future::resultNow).toList();
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.println(fetchAll(List.of("a", "b", "c")));
+        long t = System.nanoTime();
+        try {
+            fetchAll(List.of("slow", "fail", "slow"));
+        } catch (IllegalStateException e) {
+            System.out.printf("failed after %d ms: %s%n", (System.nanoTime() - t) / 1_000_000, e.getMessage());
+        }
+    }
+}</code></pre>
+  </div>
+<pre data-file="output (Go)"><code class="language-plaintext">happy path: [ok /a ok /b ok /c] &lt;nil&gt;
+failure path after 0s: GET http://127.0.0.1:45775/fail: status 500</code></pre>
+<pre data-file="output (Java 21)"><code class="language-plaintext">[ok a, ok b, ok c]
+failed after 2 ms: status 500 from fail</code></pre>
+  <p>Both versions fail fast: the <code>/fail</code> response cancels the context (Go) or interrupts the futures (Java), so the two 2-second <code>/slow</code> calls are abandoned and the test server's handlers observe <code>r.Context().Done()</code>. Three Go details matter. Each goroutine writes only <code>bodies[i]</code>, a distinct element, so no lock is needed and the race detector agrees. The request is built with <code>NewRequestWithContext</code>, without which cancellation would not reach the socket. And the shadowed <code>ctx</code> from <code>WithContext</code> is the one passed to requests; a common bug is to keep using the outer context, which errgroup never cancels. The Java version is longer because <code>CompletableFuture.allOf</code> waits for <em>all</em> futures even after one fails (an earlier draft of this example using <code>allOf</code> took 2,005&nbsp;ms to fail); JDK structured concurrency (<code>StructuredTaskScope</code>, still preview in JDK 25) is designed to close this gap.</p>
+
+  <h3>7.7 Semaphores and rate limiting</h3>
+<pre data-file="limits/main.go"><code class="language-go">// Command limits contrasts three throttles: a channel semaphore, a weighted
+// semaphore, and a token-bucket rate limiter.
+package main
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/sync/semaphore"
+	"golang.org/x/time/rate"
+)
+
+func main() {
+	ctx := context.Background()
+
+	// 1. Buffered channel as a counting semaphore (like java.util.concurrent.Semaphore).
+	sem := make(chan struct{}, 3)
+	var inFlight, peak atomic.Int32
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			sem &lt;- struct{}{}        // acquire
+			defer func() { &lt;-sem }() // release
+			n := inFlight.Add(1)
+			for {
+				p := peak.Load()
+				if n &lt;= p || peak.CompareAndSwap(p, n) {
+					break
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+			inFlight.Add(-1)
+		})
+	}
+	wg.Wait()
+	fmt.Println("1. channel semaphore peak concurrency:", peak.Load())
+
+	// 2. Weighted semaphore: a "large" job takes 4 of 8 units of memory budget.
+	ws := semaphore.NewWeighted(8)
+	if err := ws.Acquire(ctx, 4); err == nil {
+		fmt.Println("2. acquired 4/8; TryAcquire(5) =", ws.TryAcquire(5), "TryAcquire(4) =", ws.TryAcquire(4))
+		ws.Release(8)
+	}
+
+	// 3. Token bucket: 20 events/sec sustained, bursts of 5.
+	lim := rate.NewLimiter(rate.Limit(20), 5)
+	start := time.Now()
+	for range 15 {
+		if err := lim.Wait(ctx); err != nil {
+			panic(err)
+		}
+	}
+	// 5 burst tokens are free, the remaining 10 arrive at 20/s =&gt; about 500ms.
+	fmt.Printf("3. 15 events at 20/s burst 5 took %v\n", time.Since(start).Round(50*time.Millisecond))
+	fmt.Println("   Allow() right now:", lim.Allow())
+}</code></pre>
+<pre data-file="output"><code class="language-plaintext">1. channel semaphore peak concurrency: 3
+2. acquired 4/8; TryAcquire(5) = false TryAcquire(4) = true
+3. 15 events at 20/s burst 5 took 500ms
+   Allow() right now: false</code></pre>
+  <p>A buffered channel of empty structs is the idiomatic counting semaphore: the buffer capacity is the permit count, a send acquires, a receive releases, and the memory model's "k-th receive happens-before the (k+C)-th send" rule is precisely what makes it correct. Use <code>semaphore.Weighted</code> when permits have different weights (a large job needs more of a memory budget) or acquisition must respect a context. Use <code>rate.Limiter</code> (token bucket) when the constraint is <em>rate</em> rather than concurrency, for example an LLM provider's requests-per-minute quota; Resilience4j's <code>RateLimiter</code> and Guava's <code>RateLimiter</code> are the Java equivalents. Concurrency limits protect you from slow downstreams; rate limits protect downstreams from you; production clients usually need both.</p>
+
+  <h3>7.8 In-process pub/sub with slow-consumer protection</h3>
+<pre data-file="pubsub/main.go"><code class="language-go">// Command pubsub implements an in-process broker with per-subscriber buffers
+// and a drop-on-slow-consumer policy, so one slow reader never blocks publishers.
+package main
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type subscriber[T any] struct {
+	ch      chan T
+	dropped atomic.Int64 // written by concurrent publishers holding only RLock
+}
+
+type Broker[T any] struct {
+	mu     sync.RWMutex
+	subs   map[int]*subscriber[T]
+	nextID int
+}
+
+func NewBroker[T any]() *Broker[T] {
+	return &amp;Broker[T]{subs: map[int]*subscriber[T]{}}
+}
+
+// Subscribe returns a receive-only channel and an unsubscribe func that
+// reports how many messages this subscriber missed.
+func (b *Broker[T]) Subscribe(buffer int) (&lt;-chan T, func() int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	id := b.nextID
+	b.nextID++
+	s := &amp;subscriber[T]{ch: make(chan T, buffer)}
+	b.subs[id] = s
+	var once sync.Once
+	return s.ch, func() int64 {
+		once.Do(func() {
+			b.mu.Lock() // excludes Publish, so no send on a closed channel
+			defer b.mu.Unlock()
+			delete(b.subs, id)
+			close(s.ch) // only the broker closes: subscribers never do
+		})
+		return s.dropped.Load()
+	}
+}
+
+// Publish never blocks: a full subscriber buffer means the message is dropped.
+func (b *Broker[T]) Publish(msg T) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	for _, s := range b.subs {
+		select {
+		case s.ch &lt;- msg:
+		default:
+			s.dropped.Add(1)
+		}
+	}
+}
+
+func main() {
+	b := NewBroker[string]()
+	fast, unsubFast := b.Subscribe(16)
+	slow, unsubSlow := b.Subscribe(2)
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		n := 0
+		for range fast {
+			n++
+		}
+		fmt.Println("fast subscriber received", n)
+	})
+	wg.Go(func() {
+		n := 0
+		for range slow {
+			time.Sleep(5 * time.Millisecond)
+			n++
+		}
+		fmt.Println("slow subscriber received", n)
+	})
+
+	var pubs sync.WaitGroup
+	for p := range 2 { // two concurrent publishers
+		pubs.Go(func() {
+			for i := range 5 {
+				b.Publish(fmt.Sprintf("p%d-event-%d", p, i))
+				time.Sleep(time.Millisecond)
+			}
+		})
+	}
+	pubs.Wait()
+	fmt.Println("fast dropped:", unsubFast(), "slow dropped:", unsubSlow())
+	wg.Wait()
+}</code></pre>
+<pre data-file="output (go run -race; counts vary with timing)"><code class="language-plaintext">fast dropped: 0 slow dropped: 7
+fast subscriber received 10
+slow subscriber received 3</code></pre>
+  <p>The design decisions are the interesting part. Each subscriber gets its own buffered channel so publishers never wait for each other's consumers. <code>Publish</code> uses <code>select</code> with <code>default</code> to drop messages for a full subscriber rather than blocking every publisher behind the slowest consumer; the alternatives are blocking (strong delivery, but one stalled consumer freezes the system) or disconnecting slow subscribers (what Redis does with <code>client-output-buffer-limit</code>). Publishers hold only a read lock, so the per-subscriber drop counter must be atomic: an earlier draft of this program incremented a plain map under <code>RLock</code>, a data race that the race detector caught only once there were two concurrent publishers. Unsubscribe takes the write lock before closing the channel, guaranteeing no publisher is mid-send, which is the "only the sender closes" rule enforced with a lock. For cross-process pub/sub you would use Kafka, NATS or Redis; this in-process broker is the shape used inside servers for websocket fan-out and cache-invalidation notifications.</p>
+
+  <h3>7.9 The sync toolbox</h3>
+<pre data-file="syncprims/main.go"><code class="language-go">// Command syncprims tours the sync and sync/atomic packages.
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Counter: Mutex protecting a map (like a synchronized block / ReentrantLock,
+// except Go mutexes are NOT reentrant).
+type Counter struct {
+	mu sync.Mutex
+	m  map[string]int
+}
+
+func (c *Counter) Inc(k string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.m[k]++
+}
+
+// Cache: RWMutex for read-mostly data (like ReentrantReadWriteLock).
+type Cache struct {
+	mu sync.RWMutex
+	m  map[string]string
+}
+
+func (c *Cache) Get(k string) (string, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	v, ok := c.m[k]
+	return v, ok
+}
+
+func (c *Cache) Set(k, v string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.m[k] = v
+}
+
+// Config hot-swap with atomic.Pointer (like AtomicReference&lt;Config&gt;).
+type Config struct {
+	Timeout time.Duration
+	Flags   map[string]bool // never mutated after publication
+}
+
+var current atomic.Pointer[Config]
+
+// loadExpensive runs once, lazily, however many goroutines ask (like a holder-class idiom).
+var loadExpensive = sync.OnceValue(func() []string {
+	fmt.Println("   (loading dictionary exactly once)")
+	return []string{"alpha", "beta", "gamma"}
+})
+
+// Bounded queue using sync.Cond (like Condition.await/signal on a ReentrantLock).
+type BoundedQueue struct {
+	mu       sync.Mutex
+	notEmpty *sync.Cond
+	notFull  *sync.Cond
+	items    []int
+	cap      int
+}
+
+func NewBoundedQueue(n int) *BoundedQueue {
+	q := &amp;BoundedQueue{cap: n}
+	q.notEmpty = sync.NewCond(&amp;q.mu)
+	q.notFull = sync.NewCond(&amp;q.mu)
+	return q
+}
+
+func (q *BoundedQueue) Put(v int) {
+	q.mu.Lock()
+	for len(q.items) == q.cap { // always re-check in a loop: spurious and stolen wakeups
+		q.notFull.Wait()
+	}
+	q.items = append(q.items, v)
+	q.notEmpty.Signal()
+	q.mu.Unlock()
+}
+
+func (q *BoundedQueue) Take() int {
+	q.mu.Lock()
+	for len(q.items) == 0 {
+		q.notEmpty.Wait()
+	}
+	v := q.items[0]
+	q.items = q.items[1:]
+	q.notFull.Signal()
+	q.mu.Unlock()
+	return v
+}
+
+// Buffer pool: reuse allocations across requests (no JVM analogue in the stdlib).
+var bufPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+
+func render(name string) string {
+	buf := bufPool.Get().(*bytes.Buffer)
+	defer func() { buf.Reset(); bufPool.Put(buf) }()
+	fmt.Fprintf(buf, "hello, %s", name)
+	return buf.String() // String copies, so returning it after Put is safe
+}
+
+func main() {
+	var wg sync.WaitGroup
+
+	c := &amp;Counter{m: map[string]int{}}
+	for range 1000 {
+		wg.Go(func() { c.Inc("hits") })
+	}
+	wg.Wait()
+	fmt.Println("Mutex counter:", c.m["hits"])
+
+	cache := &amp;Cache{m: map[string]string{}}
+	cache.Set("k", "v")
+	for range 100 {
+		wg.Go(func() { cache.Get("k") })
+	}
+	wg.Wait()
+	v, _ := cache.Get("k")
+	fmt.Println("RWMutex cache:", v)
+
+	var ops atomic.Int64
+	for range 1000 {
+		wg.Go(func() { ops.Add(1) })
+	}
+	wg.Wait()
+	fmt.Println("atomic.Int64:", ops.Load())
+
+	current.Store(&amp;Config{Timeout: time.Second, Flags: map[string]bool{"beta": false}})
+	old := current.Swap(&amp;Config{Timeout: 2 * time.Second, Flags: map[string]bool{"beta": true}})
+	fmt.Println("atomic.Pointer swap:", old.Timeout, "-&gt;", current.Load().Timeout)
+
+	fmt.Println("OnceValue:")
+	for range 3 {
+		wg.Go(func() { _ = loadExpensive() })
+	}
+	wg.Wait()
+	fmt.Println("  ", loadExpensive())
+
+	q := NewBoundedQueue(2)
+	wg.Go(func() {
+		for i := range 5 {
+			q.Put(i)
+		}
+	})
+	sum := 0
+	for range 5 {
+		sum += q.Take()
+	}
+	wg.Wait()
+	fmt.Println("Cond bounded queue sum:", sum)
+
+	fmt.Println("Pool:", render("gopher"))
+}</code></pre>
+<pre data-file="output (go run -race)"><code class="language-plaintext">Mutex counter: 1000
+RWMutex cache: v
+atomic.Int64: 1000
+atomic.Pointer swap: 1s -&gt; 2s
+OnceValue:
+   (loading dictionary exactly once)
+   [alpha beta gamma]
+Cond bounded queue sum: 10
+Pool: hello, gopher</code></pre>
+  <p>Notes on each, with the Java mapping:</p>
+  <ul>
+    <li><strong>Mutex / RWMutex</strong>: <code>defer mu.Unlock()</code> is the <code>try/finally</code> idiom. Lock granularity rules are as in Java. Prefer <code>Mutex</code> unless profiling shows reader contention; <code>RWMutex</code> has higher per-operation cost and helps only when reads dominate and critical sections are non-trivial.</li>
+    <li><strong>atomic.Int64, atomic.Pointer[T]</strong>: <code>AtomicLong</code> and <code>AtomicReference&lt;T&gt;</code>. The config hot-swap pattern (build a new immutable value, publish it with one atomic store) is the copy-on-write idiom; readers never lock.</li>
+    <li><strong>sync.OnceValue</strong>: lazy initialisation with a happens-before guarantee, replacing double-checked locking. If the function panics, every caller re-panics with the same value.</li>
+    <li><strong>sync.Cond</strong>: <code>Condition.await/signal</code>. It is rarely needed in Go because channels cover most "wait until" cases, but a bounded queue whose elements must stay in a slice, or broadcast to an unknown number of waiters on repeated state changes, are legitimate uses. Always wait in a <code>for</code> loop.</li>
+    <li><strong>sync.Pool</strong>: a per-P cache of reusable objects that the GC may empty at any cycle (objects survive one GC in a victim cache). It reduces allocation for short-lived buffers in hot paths (<code>fmt</code>, <code>encoding/json</code> and <code>net/http</code> use it). It is not a connection pool or object pool with a size bound; use it only for interchangeable, resettable values. The JVM has no standard equivalent because its TLAB allocation and generational GC make short-lived objects cheaper than they are in Go's non-generational collector (Chapter 5.2).</li>
+  </ul>
+
+  <h3>7.10 The race detector in action</h3>
+  <div class="code-tabs">
+<pre data-lang="counter.go" data-file="racy/counter.go"><code class="language-go">// Package racy contains a deliberately broken counter and two fixes.
+package racy
+
+import (
+	"sync"
+	"sync/atomic"
+)
+
+// UnsafeCount increments a plain int from many goroutines: a data race.
+func UnsafeCount(n int) int {
+	var count int
+	var wg sync.WaitGroup
+	for range n {
+		wg.Go(func() { count++ }) // read-modify-write with no synchronisation
+	}
+	wg.Wait()
+	return count
+}
+
+// MutexCount fixes it with a mutex.
+func MutexCount(n int) int {
+	var mu sync.Mutex
+	var count int
+	var wg sync.WaitGroup
+	for range n {
+		wg.Go(func() {
+			mu.Lock()
+			count++
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+	return count
+}
+
+// AtomicCount fixes it with an atomic add.
+func AtomicCount(n int) int {
+	var count atomic.Int64
+	var wg sync.WaitGroup
+	for range n {
+		wg.Go(func() { count.Add(1) })
+	}
+	wg.Wait()
+	return int(count.Load())
+}</code></pre>
+<pre data-lang="counter_test.go" data-file="racy/counter_test.go"><code class="language-go">package racy
+
+import "testing"
+
+func TestUnsafeCount(t *testing.T) {
+	if got := UnsafeCount(1000); got != 1000 {
+		t.Logf("lost updates: got %d", got)
+	}
+}
+
+func TestMutexCount(t *testing.T) {
+	if got := MutexCount(1000); got != 1000 {
+		t.Fatalf("got %d", got)
+	}
+}
+
+func TestAtomicCount(t *testing.T) {
+	if got := AtomicCount(1000); got != 1000 {
+		t.Fatalf("got %d", got)
+	}
+}</code></pre>
+  </div>
+<pre data-file="go test -race -run Unsafe ./racy (first 24 lines, paths shortened)"><code class="language-plaintext">==================
+WARNING: DATA RACE
+Read at 0x00c00011c1b8 by goroutine 13:
+  example.com/g1/racy.UnsafeCount.func1()
+      /src/racy/counter.go:14 +0x2e
+
+Previous write at 0x00c00011c1b8 by goroutine 9:
+  example.com/g1/racy.UnsafeCount.func1()
+      /src/racy/counter.go:14 +0x44
+
+Goroutine 13 (running) created at:
+  sync.(*WaitGroup).Go()
+      $GOROOT/src/sync/waitgroup.go:238 +0x72
+  example.com/g1/racy.TestUnsafeCount()
+      /src/racy/counter_test.go:6 +0x2e
+  testing.tRunner()
+      $GOROOT/src/testing/testing.go:2193 +0x21c
+  testing.(*T).Run.gowrap1()
+      $GOROOT/src/testing/testing.go:2258 +0x38
+
+Goroutine 9 (finished) created at:
+  sync.(*WaitGroup).Go()
+      $GOROOT/src/sync/waitgroup.go:238 +0x72
+  example.com/g1/racy.TestUnsafeCount()</code></pre>
+  <p>The report names the conflicting accesses (a read and a previous write on line 14), the goroutines involved, and where each was created. The mutex and atomic versions pass under <code>-race</code>. Run the race detector in CI on every test run (<code>go test -race ./...</code>), and on a canary or load-test environment with realistic traffic; it only sees races on paths that execute. Java has no equivalent in the standard toolchain; the closest are research tools and the (discontinued) ThreadSanitizer port for the JVM, which is one reason data races in Java services tend to be found in production.</p>
+
+  <h3>7.11 Context through an HTTP request</h3>
+<pre data-file="ctxdemo/main.go"><code class="language-go">// Command ctxdemo shows context propagation through an HTTP handler into
+// downstream calls: deadlines, cancellation causes, values and AfterFunc.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"time"
+)
+
+// Unexported key type: no other package can collide with or read this key.
+type ctxKey int
+
+const requestIDKey ctxKey = 0
+
+func WithRequestID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, requestIDKey, id)
+}
+
+func RequestID(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDKey).(string)
+	return id
+}
+
+var errBudgetSpent = errors.New("request budget spent")
+
+// slowDependency stands in for a database or downstream gRPC call that honours ctx.
+func slowDependency(ctx context.Context, d time.Duration) (string, error) {
+	select {
+	case &lt;-time.After(d):
+		return "data", nil
+	case &lt;-ctx.Done():
+		return "", context.Cause(ctx) // the *reason*, not just "context canceled"
+	}
+}
+
+func handler(log *slog.Logger) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// r.Context() is cancelled when the client disconnects or the server shuts down.
+		ctx := WithRequestID(r.Context(), r.Header.Get("X-Request-ID"))
+
+		// Give this request an overall budget with a descriptive cause.
+		ctx, cancel := context.WithTimeoutCause(ctx, 100*time.Millisecond, errBudgetSpent)
+		defer cancel()
+
+		// AfterFunc runs a callback when ctx is done (e.g. to abort a non-ctx-aware op).
+		stop := context.AfterFunc(ctx, func() {
+			log.Info("ctx done, cleaning up", "rid", RequestID(ctx))
+		})
+		defer stop()
+
+		delay, _ := time.ParseDuration(r.URL.Query().Get("delay"))
+		data, err := slowDependency(ctx, delay)
+		if err != nil {
+			log.Warn("dependency failed", "rid", RequestID(ctx), "err", err)
+			http.Error(w, err.Error(), http.StatusGatewayTimeout)
+			return
+		}
+
+		// Fire-and-forget audit that must outlive the request but keep its values.
+		go audit(context.WithoutCancel(ctx), log)
+		fmt.Fprintf(w, "%s for %s", data, RequestID(ctx))
+	})
+}
+
+func audit(ctx context.Context, log *slog.Logger) {
+	log.Info("audit written", "rid", RequestID(ctx), "parentErr", ctx.Err())
+}
+
+func call(client *http.Client, url, rid string) {
+	req, _ := http.NewRequest(http.MethodGet, url, nil)
+	req.Header.Set("X-Request-ID", rid)
+	resp, err := client.Do(req)
+	if err != nil {
+		fmt.Println(rid, "client error:", err)
+		return
+	}
+	defer resp.Body.Close()
+	b := make([]byte, 128)
+	n, _ := resp.Body.Read(b)
+	fmt.Printf("%s -&gt; %d %s\n", rid, resp.StatusCode, b[:n])
+}
+
+func main() {
+	log := slog.New(slog.NewTextHandler(os.Stdout, &amp;slog.HandlerOptions{
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.TimeKey {
+				return slog.Attr{} // drop timestamps for stable output
+			}
+			return a
+		},
+	}))
+	srv := httptest.NewServer(handler(log))
+	defer srv.Close()
+	client := &amp;http.Client{}
+
+	call(client, srv.URL+"?delay=10ms", "req-1")
+	call(client, srv.URL+"?delay=500ms", "req-2")
+	time.Sleep(20 * time.Millisecond) // let async logs flush
+
+	// Cancellation tree: cancelling a parent cancels every descendant.
+	root, cancelRoot := context.WithCancelCause(context.Background())
+	child, cancelChild := context.WithTimeout(root, time.Hour)
+	defer cancelChild()
+	grandchild := WithRequestID(child, "gc")
+	cancelRoot(errors.New("shutdown"))
+	&lt;-grandchild.Done()
+	fmt.Println("grandchild:", grandchild.Err(), "| cause:", context.Cause(grandchild))
+}</code></pre>
+<pre data-file="output"><code class="language-plaintext">level=INFO msg="audit written" rid=req-1 parentErr=&lt;nil&gt;
+req-1 -&gt; 200 data for req-1
+level=INFO msg="ctx done, cleaning up" rid=req-2
+level=WARN msg="dependency failed" rid=req-2 err="request budget spent"
+req-2 -&gt; 504 request budget spent
+
+grandchild: context canceled | cause: shutdown</code></pre>
+  <p>What each part demonstrates:</p>
+  <ul>
+    <li><strong>Values with an unexported key type</strong>: the typed-key pattern guarantees no collision with other packages, and the accessor functions (<code>WithRequestID</code>, <code>RequestID</code>) are the only API. This is the MDC/<code>RequestContextHolder</code> replacement; keep values to request-scoped metadata (trace IDs, auth principal, tenant), never optional function parameters.</li>
+    <li><strong><code>WithTimeoutCause</code> and <code>context.Cause</code></strong>: req-2's dependency returns "request budget spent" instead of the generic <code>context.DeadlineExceeded</code>, so logs say <em>which</em> deadline fired, a problem anyone who has debugged nested Java timeouts will recognise.</li>
+    <li><strong><code>AfterFunc</code></strong>: registers cleanup that runs only if the context is cancelled (req-2), not when <code>stop()</code> is called first (req-1). It is the tool for adapting APIs that do not accept a context, for example closing a connection to unblock a read.</li>
+    <li><strong><code>WithoutCancel</code></strong>: the audit goroutine keeps the request ID but not the cancellation, so it completes after the response is sent (<code>parentErr=&lt;nil&gt;</code>). Without it, an async task that inherits <code>r.Context()</code> is cancelled the instant the handler returns, a frequent production bug.</li>
+    <li><strong>Cancellation tree</strong>: cancelling the root propagates through a timeout node and a value node to the grandchild, and the cause travels with it.</li>
+  </ul>
+  <p><strong>Across process boundaries.</strong> gRPC-Go converts the context deadline into the <code>grpc-timeout</code> request header; the server reconstructs a context with that deadline, so a 100&nbsp;ms budget at the edge becomes, say, 72&nbsp;ms remaining three hops later. Cancelling a client context sends an HTTP/2 <code>RST_STREAM</code>, and the server-side handler's context is cancelled. For plain HTTP there is no standard deadline header; teams propagate one explicitly (some use a custom header, and OpenTelemetry propagates trace context but not deadlines), and the client side must always use <code>NewRequestWithContext</code>. In Spring, the equivalent requires configuring timeouts per client (<code>WebClient</code>, <code>RestClient</code>, Feign, gRPC-Java's <code>withDeadlineAfter</code>) and propagating them manually; gRPC-Java's <code>Context</code> is a close cousin of Go's.</p>
+
+  <h3>7.12 Finding a goroutine leak</h3>
+<pre data-file="leak/main.go"><code class="language-go">// Command leak creates the classic "abandoned sender" goroutine leak and
+// finds it with the goroutineleak profile (generally available in Go 1.27).
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"runtime"
+	"runtime/pprof"
+	"time"
+)
+
+// firstResponse queries several replicas and returns the fastest answer.
+// BUG: results is unbuffered, so every slower replica blocks on send forever.
+func firstResponse(ctx context.Context, replicas int) string {
+	results := make(chan string)
+	for i := range replicas {
+		go func() {
+			time.Sleep(time.Duration(i+1) * time.Millisecond)
+			results &lt;- fmt.Sprintf("replica-%d", i) // nobody receives after the first
+		}()
+	}
+	select {
+	case r := &lt;-results:
+		return r
+	case &lt;-ctx.Done():
+		return ""
+	}
+}
+
+// firstResponseFixed gives the channel room for every sender, so none can block.
+func firstResponseFixed(ctx context.Context, replicas int) string {
+	results := make(chan string, replicas)
+	for i := range replicas {
+		go func() {
+			time.Sleep(time.Duration(i+1) * time.Millisecond)
+			results &lt;- fmt.Sprintf("replica-%d", i)
+		}()
+	}
+	select {
+	case r := &lt;-results:
+		return r
+	case &lt;-ctx.Done():
+		return ""
+	}
+}
+
+func main() {
+	ctx := context.Background()
+	base := runtime.NumGoroutine()
+	for range 100 {
+		firstResponse(ctx, 3)
+	}
+	time.Sleep(50 * time.Millisecond)
+	fmt.Println("leaky version, extra goroutines:", runtime.NumGoroutine()-base)
+
+	base = runtime.NumGoroutine()
+	for range 100 {
+		firstResponseFixed(ctx, 3)
+	}
+	time.Sleep(50 * time.Millisecond)
+	fmt.Println("fixed version, extra goroutines:", runtime.NumGoroutine()-base)
+
+	// The leak profile runs a GC cycle that proves which blocked goroutines are
+	// unreachable (nobody can ever send to or receive from their channel).
+	fmt.Println("--- goroutineleak profile (debug=1, truncated) ---")
+	p := pprof.Lookup("goroutineleak")
+	if p == nil {
+		fmt.Println("goroutineleak profile not available in", runtime.Version())
+		return
+	}
+	p.WriteTo(os.Stdout, 1)
+}</code></pre>
+<pre data-file="output (Go 1.27, paths shortened)"><code class="language-plaintext">leaky version, extra goroutines: 200
+fixed version, extra goroutines: 0
+--- goroutineleak profile (debug=1, truncated) ---
+goroutineleak profile: total 200
+200 @ 0x47f06a 0x41421c 0x413e17 0x4e09ec 0x484da1
+#	0x4e09eb	main.firstResponse.func1+0x8b	/src/leak/main.go:21</code></pre>
+  <p>The leaky "first response wins" (hedged request) function leaks two goroutines per call, because only one receive happens on an unbuffered channel with three senders. The goroutine count grows by exactly 200 after 100 calls, and the <code>goroutineleak</code> profile pinpoints the blocked send on line 21. The fix is to size the buffer to the number of senders so every send completes and the goroutines exit; the alternative is a <code>select</code> on <code>ctx.Done()</code> in each sender with a context cancelled after the first result. In a service, expose the profile through <code>net/http/pprof</code> (<code>/debug/pprof/goroutineleak</code>) on an internal port and alert on goroutine count growth (<code>go_goroutines</code> in the Prometheus client). Before Go 1.26 the standard tools were the goroutine profile (<code>/debug/pprof/goroutine?debug=2</code>, grouping stacks so a leak shows up as one stack with an ever-growing count) and Uber's <code>goleak</code> package in tests (<code>goleak.VerifyNone(t)</code> fails a test that leaves goroutines behind).</p>
+
+  <h3>7.13 Deterministic tests for time-dependent concurrency</h3>
+  <div class="code-tabs">
+<pre data-lang="retry.go" data-file="synctestdemo/retry.go"><code class="language-go">// Package synctestdemo shows deterministic testing of time-based concurrency.
+package synctestdemo
+
+import (
+	"context"
+	"time"
+)
+
+// Retry calls fn up to attempts times with exponential backoff, honouring ctx.
+func Retry(ctx context.Context, attempts int, base time.Duration, fn func() error) error {
+	var err error
+	for i := range attempts {
+		if err = fn(); err == nil {
+			return nil
+		}
+		select {
+		case &lt;-time.After(base &lt;&lt; i):
+		case &lt;-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return err
+}</code></pre>
+<pre data-lang="retry_test.go" data-file="synctestdemo/retry_test.go"><code class="language-go">package synctestdemo
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+// Inside a synctest bubble, time is virtual: the 1s+2s+4s of backoff take
+// zero wall-clock time, and time.Since is exact and deterministic.
+func TestRetryBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		start := time.Now()
+		err := Retry(context.Background(), 4, time.Second, func() error {
+			calls++
+			return errors.New("unavailable")
+		})
+		if err == nil || calls != 4 {
+			t.Fatalf("calls=%d err=%v", calls, err)
+		}
+		if got := time.Since(start); got != 15*time.Second { // 1+2+4+8
+			t.Fatalf("virtual elapsed = %v", got)
+		}
+	})
+}
+
+func TestRetryCancelled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+		defer cancel()
+		err := Retry(ctx, 10, time.Second, func() error { return errors.New("x") })
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+}</code></pre>
+  </div>
+<pre data-file="go test -race -v ./synctestdemo"><code class="language-plaintext">=== RUN   TestRetryBackoff
+--- PASS: TestRetryBackoff (0.00s)
+=== RUN   TestRetryCancelled
+--- PASS: TestRetryCancelled (0.00s)
+PASS
+ok  	example.com/g1/synctestdemo	1.018s</code></pre>
+  <p><code>synctest.Test</code> runs the function in a "bubble" with a fake clock: time advances only when every goroutine in the bubble is durably blocked, and then jumps straight to the next timer. Fifteen seconds of backoff complete in microseconds, and the elapsed time is exact, so tests of retries, timeouts, tickers and leases are fast and never flaky. Java's nearest tools are injecting a <code>java.time.Clock</code> or using a scheduler with virtual time (Reactor's <code>StepVerifier.withVirtualTime</code>); neither intercepts <code>Thread.sleep</code> in arbitrary code the way the bubble intercepts <code>time.After</code>.</p>
+</section>
+
+<section id="applications">
+  <h2>8. Applications: How Teams Use These Tools</h2>
+
+  <h3>8.1 API gateways and backend-for-frontend aggregators</h3>
+  <p>An aggregator receives one request and calls five to fifty services. The Go shape is an <code>errgroup.WithContext</code> under a request-level <code>context.WithTimeout</code>, with <code>SetLimit</code> where the fan-out width depends on input, each result written to its own struct field or slice slot. Optional dependencies (recommendations, ads) get their own shorter timeout and a fallback value instead of returning an error, so they cannot fail the whole page. This replaces what Spring teams build with <code>CompletableFuture.allOf</code> plus per-client timeouts, or with WebFlux <code>Mono.zip</code>.</p>
+
+  <h3>8.2 LLM gateways and token streaming</h3>
+  <p>An LLM gateway proxies streaming completions (server-sent events) from a model provider to a client. Each stream is one goroutine reading the upstream body and writing to the <code>http.ResponseWriter</code>, flushing per chunk. The crucial wiring is that the upstream request is made with the incoming request's context: when the user closes the browser tab, <code>r.Context()</code> is cancelled, the upstream request is aborted, and the provider stops generating (and billing) tokens. Token-per-minute quotas are enforced with a <code>rate.Limiter</code> per tenant (using <code>WaitN</code> with the estimated token count), concurrency per upstream with a semaphore, and hedging or fallback to a second provider with the "first response wins" pattern from §7.12, done leak-free.</p>
+
+  <h3>8.3 Stream consumers</h3>
+  <p>Kafka consumers in Go (franz-go, confluent-kafka-go, segmentio/kafka-go) typically run one goroutine per assigned partition, preserving per-partition ordering while processing partitions in parallel, with a bounded channel between the fetch loop and the processor for backpressure and a <code>WaitGroup</code> to drain on rebalance. Offsets are committed only after processing, by the goroutine that owns the partition. It is the same design as a Spring Kafka <code>ConcurrentMessageListenerContainer</code>, without the thread-count tuning.</p>
+
+  <h3>8.4 Kubernetes controllers and operators</h3>
+  <p>The controller pattern in <code>client-go</code> is a textbook worker pool: informers watch the API server and push object keys into a rate-limited, de-duplicating work queue; <em>N</em> worker goroutines (often 1–10, set per controller) pull keys, reconcile, and requeue with exponential backoff on error. The work queue guarantees that the same key is never processed by two workers concurrently, which removes most locking from reconcile logic. Every Kubernetes operator you deploy, and many AI-platform components (KServe, Kubeflow, Ray's KubeRay operator), uses this machinery.</p>
+
+  <h3>8.5 Connection-heavy infrastructure</h3>
+  <p>Proxies, service meshes' control planes, message brokers (NATS), databases (CockroachDB, etcd) and observability agents rely on goroutine-per-connection with the netpoller underneath. The benefit is code that reads sequentially, with deadlines set per connection, rather than state machines spread across event-loop callbacks. The costs show up at very high connection counts, where per-connection buffers dominate memory; some systems then switch selected hot paths to event-driven libraries, but the default is the plain model.</p>
+
+  <h3>8.6 Background processing inside services</h3>
+  <p>Periodic jobs (cache refresh, metrics flush, lease renewal) are goroutines with a <code>time.Ticker</code> in a <code>select</code> alongside <code>ctx.Done()</code>, started from <code>main</code> and joined during graceful shutdown. Spring's <code>@Scheduled</code> and <code>SmartLifecycle</code> correspond to this, minus the annotation magic: the lifetime is visible in code.</p>
+</section>
+
+<section id="case-studies">
+  <h2>9. Case Studies</h2>
+
+  <h3>9.1 Real-world Go concurrency bugs (ASPLOS 2019)</h3>
+  <p><span class="tag fact">Verified</span> Tengfei Tu, Xiaoyu Liu, Linhai Song and Yiying Zhang studied 171 concurrency bugs from six large Go projects (Docker, Kubernetes, etcd, gRPC-Go, CockroachDB and BoltDB) in <a href="https://songlh.github.io/paper/go-study.pdf">"Understanding Real-World Concurrency Bugs in Go"</a> (ASPLOS 2019). Their headline finding contradicts the folk wisdom behind the CSP proverb: message passing caused <em>more</em> blocking bugs than shared memory did, mostly through goroutines stuck on channel operations that no counterpart would ever complete, the leak pattern of §7.12. They also found that the built-in deadlock detector catches almost none of these (it only fires when <em>every</em> goroutine is blocked) and that the race detector found only some of the non-blocking bugs they reproduced. The lesson for a Java engineer: channels are not inherently safer than locks; they move the failure mode from data races to lifetimes, which is why ownership rules, context cancellation and leak detection matter as much as the primitives.</p>
+
+  <h3>9.2 Uber: data races at scale</h3>
+  <p><span class="tag fact">Verified</span> Uber's engineering blog post <a href="https://www.uber.com/blog/data-race-patterns-in-go/">"Data Race Patterns in Go"</a> (2022) and the accompanying paper (Chabbi and Ramanathan, PLDI 2022, "A Study of Real-World Data Races in Golang") report on running the race detector continuously across Uber's Go monorepo (about 50 million lines of code at the time) and studying over 1,100 data races fixed by 210 developers over six months. The recurring patterns they catalogue map directly onto §12: loop variables captured by reference in goroutines (fixed at the language level in Go 1.22), named error results captured by closures, slices passed by value but sharing a backing array, concurrent map access, mutexes copied by value, and the mixing of channels and shared memory. Uber's approach, running the race detector over unit tests continuously and filing tickets to owners automatically, is the model to copy.</p>
+
+  <h3>9.3 Uber: goroutine leaks in production (LeakProf)</h3>
+  <p><span class="tag fact">Verified</span> Uber's <a href="https://www.uber.com/en-US/blog/leakprof-featherlight-in-production-goroutine-leak-detection/">LeakProf</a> blog post (2022) describes periodically collecting goroutine profiles from production services and flagging stacks with large numbers of goroutines blocked on channel operations, a lightweight heuristic that groups blocked goroutines by the source location of their channel operation and flags locations whose count exceeds a threshold. The follow-up paper by Saioc, Shirchenko and Chabbi (<a href="https://arxiv.org/abs/2312.12002">CGO 2024</a>) reports 24 leaks found and 21 fixed with it, with up to 34% speedup and 9.2&times; memory reduction in some affected services. The most common root cause they report is the same one demonstrated in §7.12: a goroutine sending on an unbuffered channel after its receiver has returned early because of a timeout or error. The Go team's 2026 <a href="https://go.dev/blog/goroutine-leak-profiles">goroutine leak profile</a> work turns that heuristic into a precise GC-based check built into the runtime.</p>
+
+  <h3>9.4 The Go team: scheduler and preemption design</h3>
+  <p><span class="tag fact">Verified</span> The designs behind §4 are public. Dmitry Vyukov's <a href="https://docs.google.com/document/d/1TTj4T2JO42uD5ID9e89oa0sLKhJYD0Y_kqxDv3I3XMw/edit">"Scalable Go Scheduler Design Doc"</a> (2012) introduced Ps, per-P run queues and work stealing; Austin Clements' <a href="https://github.com/golang/proposal/blob/master/design/24543-non-cooperative-preemption.md">non-cooperative preemption proposal</a> explains why signal-based preemption at async safe points was chosen over inserting checks into loops (it would have cost every loop iteration). Reading both takes an hour and pays off in every performance investigation.</p>
+
+  <h3>9.5 Kubernetes client-go work queues</h3>
+  <p><span class="tag fact">Verified</span> The <a href="https://github.com/kubernetes/client-go/tree/master/util/workqueue">client-go workqueue package</a> is a production-grade example of the patterns in §7: a condition-variable-based queue that de-duplicates keys and guarantees a key is not processed concurrently, rate-limited requeueing with per-item exponential backoff, and graceful <code>ShutDown</code> that lets workers drain. Its source is worth reading as a model of when <code>sync.Cond</code> beats channels: the queue must support de-duplication and "processing" sets that a channel cannot express.</p>
+</section>
+
+<section id="tradeoffs-limits">
+  <h2>10. Advantages and Limitations</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Aspect</th><th>Go goroutines</th><th>Java virtual threads (21+)</th><th>Java platform threads + pools</th><th>Reactive (WebFlux / Netty)</th></tr></thead>
+    <tbody>
+      <tr><td>Programming model</td><td>Blocking, sequential code everywhere</td><td>Blocking, sequential code</td><td>Blocking, but pool-sized</td><td>Callbacks / operator chains</td></tr>
+      <tr><td>Initial memory per task</td><td>2&nbsp;KiB stack, grows by copying</td><td>Hundreds of bytes plus heap-allocated stack chunks</td><td>~1&nbsp;MiB reserved stack</td><td>A few objects per stage</td></tr>
+      <tr><td>Preemption</td><td>Time-sliced (10&nbsp;ms), async via signals</td><td>Not time-sliced; runs until it blocks</td><td>OS preemptive</td><td>Cooperative; blocking the loop is fatal</td></tr>
+      <tr><td>Ecosystem compatibility</td><td>Entire stdlib designed for it since 2009</td><td>Pinning on native calls; <code>synchronized</code> pinning fixed in JDK 24; ThreadLocal-heavy libraries</td><td>Universal</td><td>Requires reactive drivers end to end</td></tr>
+      <tr><td>Cancellation</td><td>Explicit <code>context</code>, must be checked</td><td>Interruption, partially honoured by libraries</td><td>Interruption</td><td>Subscription cancel, propagates well</td></tr>
+      <tr><td>Structured lifetimes</td><td>Convention (<code>errgroup</code>, <code>WaitGroup</code>)</td><td><code>StructuredTaskScope</code> (preview)</td><td>Executor shutdown</td><td>Operator chain owns subscriptions</td></tr>
+      <tr><td>Data-race tooling</td><td>Built-in <code>-race</code></td><td>None standard</td><td>None standard</td><td>Fewer shared-state races by design</td></tr>
+      <tr><td>Failure isolation</td><td>Panic in any goroutine kills the process</td><td>Uncaught exception kills the thread only</td><td>Same</td><td>Error signal in the stream</td></tr>
+      <tr><td>Observability</td><td>pprof goroutine and leak profiles, execution tracer</td><td>JFR events, thread dumps (<code>jcmd Thread.dump_to_file</code>)</td><td>Mature thread dumps, JFR</td><td>Hard: stack traces lose causality</td></tr>
+      <tr><td>Operational cost</td><td>Low memory, fast start, single binary</td><td>JVM warm-up and heap sizing</td><td>Thread-pool tuning per dependency</td><td>High cognitive cost, specialised debugging</td></tr>
+    </tbody>
+  </table></div>
+  <p><strong>Limitations worth stating plainly.</strong> There is no goroutine-local storage, so every library must accept a context, and APIs without one are hard to cancel. Goroutines cannot be killed from outside; cancellation is cooperative through <code>ctx</code>, so CPU loops must check it. Unbounded goroutine creation is easy and dangerous, a DoS vector when driven by input. Channels make some designs elegant and others baroque; many Go codebases overuse them. And the panic-kills-process rule demands discipline in any goroutine that runs third-party code. <span class="tag opinion">Opinion</span></p>
+</section>
+
+<section id="tradeoffs">
+  <h2>11. Engineering Trade-offs: Choosing the Right Primitive</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Situation</th><th>Use</th><th>Why not the alternative</th></tr></thead>
+    <tbody>
+      <tr><td>Protecting a struct's invariants (cache, counters, state machine)</td><td><code>sync.Mutex</code></td><td>A channel-owning goroutine works but adds a goroutine, a lifetime and latency per operation</td></tr>
+      <tr><td>Single integer counter or flag, hot path</td><td><code>atomic.Int64</code> / <code>atomic.Bool</code></td><td>A mutex is 2–3× slower; a channel 10×+</td></tr>
+      <tr><td>Read-mostly config replaced wholesale</td><td><code>atomic.Pointer[T]</code> to an immutable value</td><td><code>RWMutex</code> still has reader-side cache-line contention</td></tr>
+      <tr><td>Handing work or ownership of data to another goroutine</td><td>Channel</td><td>A mutex-guarded queue reinvents the channel without <code>select</code></td></tr>
+      <tr><td>Broadcasting "stop" or "done" to many goroutines</td><td>Close a channel (or cancel a <code>context</code>)</td><td><code>Cond.Broadcast</code> needs a lock and a predicate loop</td></tr>
+      <tr><td>Waiting for N goroutines, no errors</td><td><code>sync.WaitGroup</code> (<code>wg.Go</code>)</td><td>Counting channel receives is error-prone</td></tr>
+      <tr><td>Waiting for N tasks that can fail; cancel siblings</td><td><code>errgroup.WithContext</code></td><td><code>WaitGroup</code> plus manual error channel plus cancel is the same thing, hand-written</td></tr>
+      <tr><td>Bounding concurrency of I/O</td><td><code>errgroup.SetLimit</code> or channel semaphore</td><td>A fixed worker pool is more code unless workers hold expensive state</td></tr>
+      <tr><td>Bounding rate to a downstream</td><td><code>rate.Limiter</code></td><td>A semaphore bounds concurrency, not rate</td></tr>
+      <tr><td>Workers holding expensive per-worker state (a model session, a DB connection)</td><td>Fixed worker pool</td><td>Goroutine-per-task would recreate the state per task</td></tr>
+      <tr><td>Deduplicating concurrent identical requests</td><td><code>singleflight.Group</code></td><td>A lock around the whole fetch serialises different keys</td></tr>
+      <tr><td>Lazy init of a shared value</td><td><code>sync.OnceValue</code></td><td>Double-checked locking is subtle; <code>init()</code> runs even when unused</td></tr>
+    </tbody>
+  </table></div>
+
+  <figure class="diagram">
+<pre class="mermaid">
+flowchart TD
+  Q["Two goroutines need to coordinate"] --&gt; A{"Transferring data or ownership?"}
+  A -- yes --&gt; CH["Channel (buffered if producer and consumer run at different rates)"]
+  A -- no --&gt; B{"Protecting shared state?"}
+  B -- yes --&gt; C{"Single word, simple op?"}
+  C -- yes --&gt; AT["atomic"]
+  C -- no --&gt; MU["Mutex (RWMutex only if reads dominate and profiling agrees)"]
+  B -- no --&gt; D{"Waiting for completion?"}
+  D -- "errors matter" --&gt; EG["errgroup"]
+  D -- "no errors" --&gt; WG["WaitGroup"]
+  D -- "signal stop" --&gt; CX["context cancel or close(done)"]
+</pre>
+  <figcaption>Figure 11.1 — Choosing a synchronisation primitive.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> the first question is about ownership, not about which tool is more idiomatic. The Go wiki's guidance is the same: use channels to pass ownership, distribute units of work and communicate async results; use mutexes for caches and state. Teams that choose channels for everything end up with goroutines whose only job is to own a map, which is a slower, leak-prone mutex.</p>
+  <p><strong>Goroutine per item or worker pool?</strong> Default to a goroutine per independent item, bounded by <code>errgroup.SetLimit</code> or a semaphore. Choose a long-lived pool when workers hold state that is expensive to create, when you need a queue with priorities or de-duplication (as client-go does), or when tasks arrive continuously from a source rather than as a finite batch. <span class="tag opinion">Opinion</span></p>
+  <p><strong>Buffered or unbuffered?</strong> Unbuffered is the default: it synchronises, gives backpressure and makes reasoning simple. Add a buffer when you know the number of sends in advance (results of <em>n</em> tasks, which also prevents leaks), to absorb short bursts between stages with similar average throughput, or for semaphores. A large buffer to "fix" a slow consumer only delays the failure and hides it from metrics.</p>
+</section>
+
+<section id="mistakes">
+  <h2>12. Common Mistakes and Production Failures</h2>
+  <ol>
+    <li><strong>Abandoned senders.</strong> A goroutine sends a result on an unbuffered channel but the receiver returned early on timeout. Fix: buffer of size <em>n</em> for <em>n</em> senders, or <code>select</code> on <code>ctx.Done()</code> around every send. This is the leak in §7.12 and the most common one in the ASPLOS study.</li>
+    <li><strong>Forgetting <code>cancel()</code>.</strong> <code>ctx, _ := context.WithTimeout(...)</code> leaks a timer and a child entry in the parent until the deadline. <code>go vet</code>'s <code>lostcancel</code> check catches the obvious cases; always <code>defer cancel()</code>.</li>
+    <li><strong>Using the wrong context after <code>errgroup.WithContext</code>.</strong> The derived context must be passed to the tasks; using the parent means first-error cancellation never reaches them.</li>
+    <li><strong>Calling <code>wg.Add</code> inside the goroutine.</strong> <code>Wait</code> may run before <code>Add</code> and return early. Call <code>Add</code> before <code>go</code>, or use <code>wg.Go</code> (1.25+), which does it correctly.</li>
+    <li><strong>Closing from the receiver side, or closing twice.</strong> Panics in production when timing changes. Only the (last) sender closes; use <code>sync.Once</code> if several paths might close.</li>
+    <li><strong>Copying a mutex.</strong> Passing a struct containing <code>sync.Mutex</code> by value gives each copy an independent lock. <code>go vet</code> reports it; methods on such types should have pointer receivers.</li>
+    <li><strong>Re-entrant locking.</strong> A method holding the lock calls another exported method that locks again: deadlock. Java's <code>synchronized</code> would have allowed it.</li>
+    <li><strong>Holding a lock across a blocking call.</strong> Holding a mutex while doing network I/O or sending on a channel serialises the service behind the slowest call and invites deadlock. Copy what you need, unlock, then call out.</li>
+    <li><strong>Unbounded goroutine creation from input.</strong> <code>for _, id := range req.IDs { go fetch(id) }</code> with 100,000 IDs opens 100,000 connections. Always bound fan-out driven by untrusted input.</li>
+    <li><strong>Ignoring context in CPU loops and retries.</strong> Cancellation is cooperative; a loop processing a million rows must check <code>ctx.Err()</code> periodically, and retry loops must <code>select</code> on <code>ctx.Done()</code> while backing off.</li>
+    <li><strong>Busy <code>select</code> with <code>default</code>.</strong> A loop that polls channels with a <code>default</code> case burns a full core. Remove <code>default</code> and block.</li>
+    <li><strong>Unrecovered panics in goroutines.</strong> A nil-pointer dereference in a background goroutine kills every in-flight request in the process. Goroutines that run plugin or third-party code should <code>defer</code> a recover that logs and reports; <code>net/http</code> already recovers panics in handlers (but not in goroutines handlers start).</li>
+    <li><strong>Loop variable capture (Go 1.21 and earlier).</strong> <code>for _, v := range xs { go func() { use(v) }() }</code> shared one <code>v</code> across iterations. Fixed in 1.22 for modules declaring <code>go 1.22</code> or later; still relevant when reading older code or modules with an older <code>go</code> directive.</li>
+    <li><strong>Async work inheriting a request context.</strong> A goroutine started from a handler with <code>r.Context()</code> is cancelled when the response is written. Use <code>context.WithoutCancel</code> plus its own timeout.</li>
+    <li><strong>Storing contexts in structs or using them for optional parameters.</strong> Makes lifetimes unclear and APIs untyped. Pass <code>ctx</code> per call; use real parameters for configuration.</li>
+    <li><strong>HTTP clients without timeouts.</strong> <code>http.DefaultClient</code> has no timeout; combined with a missing request context, a hung downstream accumulates goroutines without bound.</li>
+    <li><strong>Assuming "benign" races.</strong> Reading a slice or interface while another goroutine writes it can observe a torn header and crash. Every race is a bug in Go.</li>
+  </ol>
+</section>
+
+<section id="production">
+  <h2>13. Production Engineering</h2>
+
+  <h3>13.1 Sizing and the scheduler</h3>
+  <ul>
+    <li>On Go 1.25+, leave <code>GOMAXPROCS</code> at its container-aware default; on older versions import <code>go.uber.org/automaxprocs</code>. Avoid CPU limits below 2 for latency-sensitive services, as the scheduler and GC both need headroom.</li>
+    <li>Use <code>GODEBUG=schedtrace=1000</code> for a once-per-second dump of Ps, run queues and thread counts when investigating scheduling issues locally.</li>
+    <li>Watch the OS thread count (<code>process_threads</code> in the Prometheus client, or the <code>threadcreate</code> profile): a rising count means goroutines blocked in syscalls or cgo, typically file I/O or DNS.</li>
+  </ul>
+
+  <h3>13.2 Observability</h3>
+  <ul>
+    <li><strong>Metrics:</strong> <code>runtime/metrics</code> exposes <code>/sched/goroutines:goroutines</code>, <code>/sched/latencies:seconds</code> (time goroutines spend runnable before running, a direct measure of CPU saturation), <code>/sync/mutex/wait/total:seconds</code>, GC metrics, and more. The Prometheus Go collector exports them. Alert on goroutine count trend, not absolute value.</li>
+    <li><strong>Profiles:</strong> mount <code>net/http/pprof</code> on an internal-only port. The <code>goroutine</code> profile shows where goroutines are blocked; <code>goroutineleak</code> (1.27) shows the provably leaked ones; <code>block</code> and <code>mutex</code> profiles (enable with <code>runtime.SetBlockProfileRate</code> and <code>SetMutexProfileFraction</code>) show where time is lost waiting. Continuous profilers (Pyroscope, Parca, Datadog, Google Cloud Profiler) collect these fleet-wide.</li>
+    <li><strong>Execution traces:</strong> <code>runtime/trace</code> records scheduling events with nanosecond timestamps; <code>go tool trace</code> shows per-P timelines, GC, syscalls and blocking. Since 1.25, <code>trace.FlightRecorder</code> keeps the last few seconds in a ring buffer so you can snapshot a trace right after a latency spike, similar to JFR's continuous recording.</li>
+  </ul>
+
+  <h3>13.3 Reliability</h3>
+  <ul>
+    <li>Every goroutine has an owner who waits for it; every blocking call has a context; every outbound call has a deadline derived from the request budget.</li>
+    <li>Graceful shutdown: <code>signal.NotifyContext</code> for <code>SIGTERM</code>, <code>http.Server.Shutdown</code> with a timeout shorter than the Kubernetes <code>terminationGracePeriodSeconds</code>, then drain background workers (Exercise 5).</li>
+    <li>Backpressure over buffering: return 503 or 429 when internal queues are full rather than growing them; it keeps latency bounded and lets load balancers react.</li>
+    <li>Recover panics at goroutine boundaries that run untrusted or plugin code, report them, and decide explicitly whether to crash.</li>
+  </ul>
+
+  <h3>13.4 Testing</h3>
+  <ul>
+    <li><code>go test -race ./...</code> in CI, always. Add <code>-count=N</code> or <code>-shuffle=on</code> for flaky concurrency tests.</li>
+    <li>Use <code>testing/synctest</code> for anything involving time, and <code>goleak</code> or the leak profile in tests of components that start goroutines.</li>
+    <li>Load-test with the race detector enabled in a pre-production environment at least occasionally; it finds races that unit tests never execute.</li>
+  </ul>
+
+  <h3>13.5 Security</h3>
+  <ul>
+    <li>Set <code>ReadHeaderTimeout</code>, <code>ReadTimeout</code>, <code>WriteTimeout</code> and <code>IdleTimeout</code> on every <code>http.Server</code>; the zero values mean "no timeout" and allow slowloris-style connection exhaustion. <code>go vet</code> does not catch this, but linters such as <code>gosec</code> do.</li>
+    <li>Bound per-request fan-out, request body size (<code>http.MaxBytesReader</code>) and concurrent streams; unbounded goroutines per request are an amplification vector.</li>
+    <li>Never put secrets in context values that may be logged by generic middleware; never log entire contexts.</li>
+  </ul>
+</section>
+
+<section id="exercises">
+  <h2>14. Exercises</h2>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 1 · Warm-up</p>
+    <p>Predict what this program does, explain why in terms of the runtime, and give two different minimal fixes.</p>
+<pre data-file="ex1/main.go"><code class="language-go">package main
+
+import "fmt"
+
+func main() {
+	ch := make(chan int)
+	ch &lt;- 1 // blocks forever: no receiver exists yet
+	fmt.Println(&lt;-ch)
+}</code></pre>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>It crashes:</p>
+<pre><code class="language-plaintext">fatal error: all goroutines are asleep - deadlock!
+
+goroutine 1 [chan send]:
+main.main()
+	/src/ex1/main.go:7 +0x36
+exit status 2</code></pre>
+      <p>The send on an unbuffered channel parks <code>main</code> until a receiver arrives, but the only receive is the next statement in the same goroutine. The scheduler finds no runnable goroutine anywhere, and because <em>all</em> goroutines are blocked on runtime-managed operations (not syscalls or the netpoller), the runtime's deadlock check fires. Note how narrow that check is: if any other goroutine existed, for example an idle HTTP server, this program would hang silently instead.</p>
+      <p>Fix 1, give the channel a buffer so the send completes without a receiver: <code>ch := make(chan int, 1)</code>. Fix 2, send from another goroutine: <code>go func() { ch &lt;- 1 }()</code>. Fix 2 is the general one; fix 1 works only because exactly one value is sent before the receive.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 2 · Intermediate</p>
+    <p>Write a generic, order-preserving parallel map <code>Map[T, R any](ctx, in []T, limit int, fn func(context.Context, T) (R, error)) ([]R, error)</code>. Requirements: at most <code>limit</code> calls in flight; output order matches input; the first error cancels the remaining calls and is returned; no goroutine outlives the call; race-free. Write tests for ordering, the concurrency bound and cancellation, and run them with <code>-race</code>.</p>
+    <details class="solution"><summary>Solution</summary><div>
+<pre data-file="pmap/pmap.go"><code class="language-go">// Package pmap provides an order-preserving, bounded, cancellable parallel map.
+package pmap
+
+import (
+	"context"
+
+	"golang.org/x/sync/errgroup"
+)
+
+// Map applies fn to every element with at most limit calls in flight.
+// Results keep input order. The first error cancels ctx for the remaining calls
+// and is returned; no goroutine outlives the call.
+func Map[T, R any](ctx context.Context, in []T, limit int,
+	fn func(context.Context, T) (R, error)) ([]R, error) {
+
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(limit)
+	out := make([]R, len(in))
+	for i, v := range in {
+		if ctx.Err() != nil {
+			break // stop launching once something failed
+		}
+		g.Go(func() error {
+			r, err := fn(ctx, v)
+			if err != nil {
+				return err
+			}
+			out[i] = r // distinct index per goroutine: no data race
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}</code></pre>
+<pre data-file="pmap/pmap_test.go"><code class="language-go">package pmap
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestMapOrderAndLimit(t *testing.T) {
+	var inFlight, peak atomic.Int32
+	in := []int{5, 1, 4, 2, 3}
+	out, err := Map(context.Background(), in, 2, func(ctx context.Context, v int) (int, error) {
+		n := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for p := peak.Load(); n &gt; p &amp;&amp; !peak.CompareAndSwap(p, n); p = peak.Load() {
+		}
+		time.Sleep(time.Duration(v) * time.Millisecond)
+		return v * v, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []int{25, 1, 16, 4, 9}
+	for i := range want {
+		if out[i] != want[i] {
+			t.Fatalf("out=%v want %v", out, want)
+		}
+	}
+	if peak.Load() &gt; 2 {
+		t.Fatalf("peak concurrency %d &gt; 2", peak.Load())
+	}
+}
+
+func TestMapCancelsOnError(t *testing.T) {
+	boom := errors.New("boom")
+	var cancelled atomic.Int32
+	_, err := Map(context.Background(), []int{0, 1, 2, 3}, 4, func(ctx context.Context, v int) (int, error) {
+		if v == 0 {
+			return 0, boom
+		}
+		select {
+		case &lt;-ctx.Done():
+			cancelled.Add(1)
+			return 0, ctx.Err()
+		case &lt;-time.After(time.Second):
+			return v, nil
+		}
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("err = %v", err)
+	}
+	if cancelled.Load() == 0 {
+		t.Fatal("siblings were not cancelled")
+	}
+}</code></pre>
+      <p><code>go test -race -count=1 ./pmap</code> passes. Design notes: <code>errgroup.WithContext</code> gives first-error cancellation and joining; <code>SetLimit</code> makes <code>g.Go</code> block once <code>limit</code> tasks are running, so the loop itself is the backpressure; writing to distinct indices of a pre-sized slice needs no lock because each element is a separate memory location and <code>g.Wait()</code> provides the happens-before edge to the caller's reads. The early <code>break</code> avoids launching new work after a failure. The concurrency-bound test measures peak in-flight calls with a CAS loop. The Java analogue is a <code>Semaphore</code> plus virtual threads plus the first-failure plumbing from §7.6, or <code>StructuredTaskScope</code> with a shutdown-on-failure policy.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 3 · Intermediate</p>
+    <p>A colleague's service queries three replicas and returns the fastest answer, but its memory and goroutine count grow steadily. The code is <code>firstResponse</code> in §7.12. (a) Explain the leak precisely. (b) Give two fixes and the trade-off between them. (c) How would you have found this in production on Go 1.27, and how on Go 1.22?</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>(a) Three goroutines send on an unbuffered channel; the caller receives once and returns. The other two are parked in <code>chansend</code> forever, each holding its stack and anything it references. Because the channel is still referenced by the parked senders' stacks only, nothing can ever receive. Two goroutines leak per call, linear in traffic.</p>
+      <p>(b) Fix 1: <code>make(chan string, replicas)</code>. Every send succeeds immediately into the buffer, the senders exit, and the channel plus the unread values become garbage. Simple and always correct when the number of sends is known. Its cost: the slow replicas' work still runs to completion, wasting downstream capacity. Fix 2: derive <code>ctx, cancel := context.WithCancel(ctx)</code>, <code>defer cancel()</code>, pass it to each replica call, and make each sender <code>select { case results &lt;- r: case &lt;-ctx.Done(): }</code>. The losing calls are cancelled (their HTTP or gRPC requests aborted) and the senders exit. Production hedging uses both: a buffer so sends never block, and cancellation so losers stop consuming resources.</p>
+      <p>(c) On 1.27: the <code>goroutineleak</code> profile at <code>/debug/pprof/goroutineleak</code> reports these goroutines with their stack, because their channel is unreachable. On 1.22: a rising <code>go_goroutines</code> metric, then <code>/debug/pprof/goroutine?debug=1</code>, which groups identical stacks with counts; a stack in <code>main.firstResponse.func1</code> blocked in <code>chan send</code> with a count in the tens of thousands is the leak. In tests, <code>goleak.VerifyNone(t)</code> would have failed the unit test.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 4 · Advanced</p>
+    <p>Implement a minimal generic <code>singleflight</code>: <code>Group[K comparable, V any]</code> with <code>Do(key K, fn func() (V, error)) (V, error, bool)</code> such that concurrent callers with the same key share a single execution of <code>fn</code>. A panic in <code>fn</code> must not leave waiters blocked forever. Prove deduplication with a test that starts 50 callers simultaneously, under <code>-race</code>. Then explain which happens-before edges make the result visible to waiters.</p>
+    <details class="solution"><summary>Solution</summary><div>
+<pre data-file="sf/sf.go"><code class="language-go">// Package sf is a minimal singleflight: concurrent callers for the same key
+// share one execution of fn (cache-stampede protection).
+package sf
+
+import "sync"
+
+type call[V any] struct {
+	wg  sync.WaitGroup
+	val V
+	err error
+}
+
+type Group[K comparable, V any] struct {
+	mu sync.Mutex
+	m  map[K]*call[V]
+}
+
+// Do runs fn once per key among concurrent callers; shared reports whether
+// this caller received a result computed for someone else.
+func (g *Group[K, V]) Do(key K, fn func() (V, error)) (v V, err error, shared bool) {
+	g.mu.Lock()
+	if g.m == nil {
+		g.m = make(map[K]*call[V])
+	}
+	if c, ok := g.m[key]; ok {
+		g.mu.Unlock()
+		c.wg.Wait() // Done() below happens-before this Wait returns
+		return c.val, c.err, true
+	}
+	c := new(call[V])
+	c.wg.Add(1)
+	g.m[key] = c
+	g.mu.Unlock()
+
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				c.err = panicError{r}
+			}
+		}()
+		c.val, c.err = fn()
+	}()
+	c.wg.Done()
+
+	g.mu.Lock()
+	delete(g.m, key) // the next caller after this point triggers a fresh call
+	g.mu.Unlock()
+	return c.val, c.err, false
+}
+
+type panicError struct{ v any }
+
+func (p panicError) Error() string { return "singleflight: fn panicked" }</code></pre>
+<pre data-file="sf/sf_test.go"><code class="language-go">package sf
+
+import (
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestDoDeduplicates(t *testing.T) {
+	var g Group[string, int]
+	var executions atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	results := make([]int, 50)
+	for i := range 50 {
+		wg.Go(func() {
+			&lt;-start
+			v, err, _ := g.Do("user:42", func() (int, error) {
+				executions.Add(1)
+				time.Sleep(20 * time.Millisecond) // slow DB call
+				return 42, nil
+			})
+			if err != nil {
+				t.Error(err)
+			}
+			results[i] = v
+		})
+	}
+	close(start)
+	wg.Wait()
+	if n := executions.Load(); n != 1 {
+		t.Fatalf("fn executed %d times, want 1", n)
+	}
+	for _, r := range results {
+		if r != 42 {
+			t.Fatalf("got %d", r)
+		}
+	}
+}
+
+func TestDoRecoversPanic(t *testing.T) {
+	var g Group[int, int]
+	_, err, _ := g.Do(1, func() (int, error) { panic("db driver bug") })
+	if err == nil {
+		t.Fatal("expected error from panic")
+	}
+}</code></pre>
+      <p><code>go test -race -count=1 ./sf</code> passes; <code>fn</code> runs exactly once for 50 concurrent callers. Happens-before reasoning: the leader writes <code>c.val</code> and <code>c.err</code>, then calls <code>c.wg.Done()</code>; the memory model guarantees <code>Done</code> happens-before the return of any <code>Wait</code> it unblocks, so waiters reading <code>c.val</code> after <code>Wait</code> see the leader's writes. The mutex guards only the map, never the slow call, so different keys proceed in parallel. The panic is converted into an error inside a deferred recover <em>before</em> <code>Done</code>, so waiters are always released (the production <code>golang.org/x/sync/singleflight</code> re-panics in waiters instead and handles <code>runtime.Goexit</code> too). The <code>delete</code> after completion means a caller arriving later triggers a fresh call, which is the correct semantics for cache-miss deduplication; this is how you prevent a cache stampede when a hot key expires, the problem Caffeine's <code>AsyncLoadingCache</code> solves in Java.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 5 · Advanced</p>
+    <p>Write a service that accepts jobs over HTTP into a bounded queue processed by three workers, and that on <code>SIGTERM</code>: stops accepting connections, finishes in-flight HTTP requests, processes every job already accepted, and exits within a 10-second budget, or reports a forced exit. Accepting a job when the queue is full must return 503 rather than block. Demonstrate it by sending yourself <code>SIGTERM</code>.</p>
+    <details class="solution"><summary>Solution</summary><div>
+<pre data-file="shutdown/main.go"><code class="language-go">// Command shutdown runs an HTTP server plus a background worker pool and shuts
+// both down gracefully on SIGINT/SIGTERM (the Go version of Spring's
+// server.shutdown=graceful plus a SmartLifecycle executor drain).
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os/signal"
+	"sync"
+	"syscall"
+	"time"
+)
+
+func main() {
+	// ctx is cancelled on the first SIGINT/SIGTERM.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	jobs := make(chan int, 100)
+	var workers sync.WaitGroup
+	for id := range 3 {
+		workers.Go(func() {
+			for j := range jobs { // drains remaining jobs after close(jobs)
+				time.Sleep(30 * time.Millisecond)
+				fmt.Printf("worker %d finished job %d\n", id, j)
+			}
+		})
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /jobs", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case jobs &lt;- int(time.Now().UnixNano() % 1000):
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			http.Error(w, "queue full", http.StatusServiceUnavailable) // backpressure
+		}
+	})
+	srv := &amp;http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	go func() {
+		if err := srv.Serve(ln); err != nil &amp;&amp; !errors.Is(err, http.ErrServerClosed) {
+			panic(err)
+		}
+	}()
+
+	// Demo traffic, then simulate `kill -TERM` against ourselves.
+	for range 4 {
+		resp, err := http.Post("http://"+ln.Addr().String()+"/jobs", "text/plain", nil)
+		if err == nil {
+			resp.Body.Close()
+		}
+	}
+	syscall.Kill(syscall.Getpid(), syscall.SIGTERM)
+
+	&lt;-ctx.Done()
+	fmt.Println("signal received, shutting down")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// 1. stop accepting, wait for in-flight HTTP requests
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		fmt.Println("http shutdown:", err)
+	}
+	// 2. no more producers exist, so closing jobs is safe; workers drain and exit
+	close(jobs)
+	done := make(chan struct{})
+	go func() { workers.Wait(); close(done) }()
+	select {
+	case &lt;-done:
+		fmt.Println("clean exit")
+	case &lt;-shutdownCtx.Done():
+		fmt.Println("forced exit: workers did not drain in time")
+	}
+}</code></pre>
+<pre data-file="output (go run -race ./shutdown)"><code class="language-plaintext">signal received, shutting down
+worker 1 finished job 672
+worker 0 finished job 529
+worker 2 finished job 332
+worker 1 finished job 172
+clean exit</code></pre>
+      <p>The ordering is the whole exercise. <code>signal.NotifyContext</code> turns the signal into context cancellation. <code>srv.Shutdown</code> closes listeners and waits for active handlers; only after it returns are there provably no more producers, so closing <code>jobs</code> cannot cause a send on a closed channel. The workers' <code>range</code> loops drain the buffered jobs and exit; a <code>select</code> against the shutdown context enforces the overall budget. Set this budget below Kubernetes' <code>terminationGracePeriodSeconds</code> (30&nbsp;s by default) and add a short sleep before <code>Shutdown</code> if your load balancer needs time to deregister the pod. In Spring Boot, <code>server.shutdown=graceful</code> with <code>spring.lifecycle.timeout-per-shutdown-phase</code> and an executor's <code>awaitTermination</code> achieve the same; here every step is explicit.</p>
+    </div></details>
+  </div>
+</section>
+
+<section id="interview">
+  <h2>15. Interview Questions</h2>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> Explain the G/M/P model. Why does the P exist?</summary><div>
+    <p>G is a goroutine (stack plus saved registers and status), M is an OS thread, P is a scheduling context that an M must hold to run Go code; there are <code>GOMAXPROCS</code> Ps. Each P has a local run queue (256 slots plus a <code>runnext</code> slot), a memory allocation cache and timers. The P exists to decouple "a thread" from "the right and resources to run Go code". Before Go 1.1, the run queue lived in a global structure behind a lock and allocator caches were per-M, so blocked threads held useless caches and every scheduling decision contended on one mutex. With Ps, when an M blocks in a syscall its P (with its queue and cache) is handed to another M, parallelism is bounded by the number of Ps not threads, and per-P queues make scheduling mostly lock-free with work stealing for balance. Java's virtual-thread scheduler has the same split: carriers versus the <code>ForkJoinPool</code>'s parallelism.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> Goroutines versus Java virtual threads: what is the same and what is different?</summary><div>
+    <p>Same: both are M:N user-mode threads scheduled by the runtime over a pool of OS threads sized to the CPU count, both use work stealing, both make blocking socket I/O park the task rather than the thread, both make millions of mostly idle tasks practical, both let you write sequential blocking code. Different: goroutines are time-sliced and asynchronously preempted after about 10&nbsp;ms, virtual threads run until they block; goroutine stacks are contiguous and grow by copying, virtual-thread stacks are heap-allocated chunks copied on mount/unmount; Go has no pinning by monitors (Java had it with <code>synchronized</code> until JDK 24) though both pin on native code; Go's entire standard library has always assumed goroutines, while Java retrofitted the JDK and many libraries still use <code>ThreadLocal</code> caches that multiply with millions of threads; Go has no thread identity or thread-locals and uses <code>context</code> for cancellation and values, Java uses interruption and <code>ThreadLocal</code>/<code>ScopedValue</code>; a panic kills a Go process, an exception kills only a Java thread; Go has a built-in race detector.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> What does a send on an unbuffered channel do internally?</summary><div>
+    <p>It locks the channel's <code>hchan</code>. If the channel is closed it panics. If a receiver is parked in <code>recvq</code>, it dequeues that sudog, copies the value directly into the receiver's stack slot and marks the receiver runnable, placing it in the current P's <code>runnext</code>. Otherwise, with no buffer, it allocates a sudog pointing at the value, enqueues it on <code>sendq</code>, and parks the goroutine with <code>gopark</code>, which releases the channel lock atomically with parking. A later receiver dequeues the sender's sudog, copies the value out of the sender's stack, and readies the sender. If the channel is closed while the sender is parked, the sender wakes up and panics. The send happens-before the corresponding receive completes, making the handoff a synchronisation point.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> When would you use a mutex instead of a channel?</summary><div>
+    <p>When the problem is protecting state rather than transferring ownership: a cache, a counter, a connection's state machine, a struct whose fields must change together. A mutex is cheaper (tens of nanoseconds uncontended versus hundreds for a channel round trip), keeps the critical section visible at the call site, and adds no goroutine lifetime to manage. Channels are right for passing data between stages, distributing work, signalling completion or cancellation (closing broadcasts), and implementing semaphores. A goroutine whose only purpose is to own a map and serve requests over channels is usually a slower, leak-prone mutex. The ASPLOS 2019 study also showed message passing is not inherently safer: it caused more blocking bugs than shared memory in the projects studied.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> Compare the Go memory model with the Java Memory Model.</summary><div>
+    <p>Both define happens-before as the transitive closure of program order and synchronisation edges, and both promise DRF-SC: data-race-free programs behave sequentially consistently. The edges map one to one: <code>go</code> statement and <code>Thread.start</code>; unlock-to-lock; channel send-to-receive and <code>BlockingQueue</code> put-to-take; close-to-receive and latch countdown; <code>WaitGroup.Done</code>-to-<code>Wait</code> and <code>join</code>; <code>Once</code> and class initialisation; Go atomics are sequentially consistent like Java <code>volatile</code>. The difference is the semantics of racy programs. Java constrains them heavily (no out-of-thin-air values, atomic reference writes, <code>final</code> field freeze semantics enabling safe unsafe-publication of immutable objects). Go guarantees only that single-word races see some previously written value; races on multi-word values (strings, slices, interfaces) can observe torn values and corrupt memory. Go also has no acquire/release or relaxed atomics, and no <code>final</code>-field equivalent. Practically: in Go, every race is a bug.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> Design deadline propagation for a request that crosses an HTTP gateway and three gRPC services.</summary><div>
+    <p>At the edge, derive a context from <code>r.Context()</code> with the endpoint's SLO budget, for example <code>context.WithTimeoutCause(ctx, 800*time.Millisecond, errEdgeBudget)</code>, so client disconnects and the budget both cancel. Pass that context to every outbound call. gRPC-Go automatically encodes the remaining time as the <code>grpc-timeout</code> header; each downstream server's handler context carries the reduced deadline, and it passes it on unchanged or tightens it for sub-calls. Each service reserves a little time for its own work by deriving a slightly shorter context for downstream calls, and fails fast if the remaining budget is below what the call needs (check <code>ctx.Deadline()</code>). Cancellation also propagates: a cancelled client context sends <code>RST_STREAM</code> and cancels the server handler's context, which cancels its database query via <code>QueryContext</code>. For plain HTTP hops, propagate the deadline in a header your middleware converts back into a context. Values such as trace IDs travel through OpenTelemetry propagators, not custom context keys. Async side effects use <code>context.WithoutCancel</code> plus their own timeout. Metrics: count <code>DeadlineExceeded</code> by cause and by hop to find which service consumes the budget.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Coding</span> Implement a function that returns the first successful result from several replicas, cancels the rest, and leaks nothing.</summary><div>
+<pre><code class="language-go">// Partial snippet: imports context and errors.
+func First[T any](ctx context.Context, calls ...func(context.Context) (T, error)) (T, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel() // cancels the losers when we return
+
+	type res struct {
+		v   T
+		err error
+	}
+	ch := make(chan res, len(calls)) // room for every sender: no goroutine can block
+	for _, call := range calls {
+		go func() {
+			v, err := call(ctx)
+			ch &lt;- res{v, err}
+		}()
+	}
+	var errs []error
+	for range calls {
+		r := &lt;-ch
+		if r.err == nil {
+			return r.v, nil
+		}
+		errs = append(errs, r.err)
+	}
+	var zero T
+	return zero, errors.Join(errs...)
+}</code></pre>
+    <p>Key points to say aloud: the buffer equals the number of senders, so losers can always complete their send and exit; <code>defer cancel()</code> aborts their in-flight work; errors are aggregated only if every call fails; the function returns as soon as one succeeds. Mention that in production you would usually delay the second and third calls (true hedging, for example after the p95 latency) rather than fire all at once, to avoid tripling load.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Coding</span> What is wrong with this code? <code>var wg sync.WaitGroup; for _, u := range urls { go func() { wg.Add(1); defer wg.Done(); fetch(u) }() }; wg.Wait()</code></summary><div>
+    <p><code>wg.Add(1)</code> runs inside the goroutine, so <code>wg.Wait()</code> can run before any goroutine has incremented the counter, see zero and return immediately while fetches are still running. <code>Add</code> must happen-before <code>Wait</code>, which means calling it in the launching goroutine before the <code>go</code> statement, or using <code>wg.Go(func() { fetch(u) })</code> on Go 1.25+. Secondary issues: the fan-out is unbounded in the number of URLs; errors are discarded (use <code>errgroup</code>); there is no context so fetches cannot be cancelled. On Go 1.21 and earlier, <code>u</code> would also be shared across iterations, so all goroutines might fetch the last URL; since 1.22 each iteration has its own variable.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> A Go service's memory grows 200 MB a day and goroutine count rises from 2,000 to 400,000 over a week. How do you investigate?</summary><div>
+    <p>A goroutine count rising monotonically with traffic is a goroutine leak until proven otherwise, and the memory growth is what those goroutines pin. Steps: (1) On Go 1.27, fetch <code>/debug/pprof/goroutineleak</code>; it lists goroutines that are provably unreachable-blocked with their stacks, often giving the answer immediately. (2) Otherwise fetch <code>/debug/pprof/goroutine?debug=1</code> twice an hour apart and diff: the stack whose count grows is the leak; the wait reason (<code>chan send</code>, <code>chan receive</code>, <code>select</code>, <code>sync.Mutex.Lock</code>, <code>IO wait</code>) says what it is blocked on. (3) Read the code at that frame for the usual causes: an unbuffered result channel abandoned after a timeout, a consumer goroutine waiting on a channel nobody closes, a ticker loop with no <code>ctx.Done()</code> case, an outbound HTTP call with no timeout stuck in <code>IO wait</code>, or a response body never closed. (4) Fix with buffered channels, context-aware selects, client timeouts, and add a <code>goleak</code> test for the component. (5) Add an alert on goroutine-count slope and a heap profile comparison to confirm memory returns to baseline. Meanwhile, if the leak is severe, a scheduled rolling restart buys time; it is a mitigation, not a fix.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> After migrating a service into Kubernetes with a 2-CPU limit on 64-core nodes, p99 latency triples. The service is on Go 1.23. What happened?</summary><div>
+    <p>Before Go 1.25, <code>GOMAXPROCS</code> defaulted to the node's 64 CPUs regardless of the cgroup limit. The runtime ran up to 64 threads executing Go code (and the GC's background workers sized from <code>GOMAXPROCS</code>), consuming the 2-CPU CFS quota early in each 100&nbsp;ms period, after which the kernel throttled every thread until the next period. Requests in flight during throttling stall for tens of milliseconds, which shows up as p99. Confirm with the container's <code>nr_throttled</code>/<code>throttled_time</code> cgroup stats and the <code>/sched/latencies</code> metric. Fix: upgrade to Go 1.25+ (container-aware default), or import <code>go.uber.org/automaxprocs</code>, or set <code>GOMAXPROCS</code> explicitly from the downward API. Also reconsider the CPU limit itself; many teams set requests but not limits for latency-sensitive services.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> A teammate says "we do not need the race detector, we use channels everywhere". How do you respond?</summary><div>
+    <p>Channels prevent races only on the values passed through them and only if the sender stops using what it sent. Real code shares a lot outside channels: closures capture variables, slices passed over channels still share a backing array, a pointer sent on a channel can still be mutated by the sender, maps in struct fields get read by handlers, and named error results are written by deferred functions. Uber's data-race study found these patterns at scale in a codebase that also used channels heavily. The race detector costs nothing in production (it is a test flag), finds races with no false positives, and the Go memory model gives racy multi-word values no safety guarantees at all. Run it in CI on every test, and occasionally under load.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Behavioral</span> Tell me about a time you had to choose between a Go rewrite and fixing a Java service's concurrency.</summary><div>
+    <p>A strong answer is structured as situation, options, evidence, decision, result. For example: a Spring MVC aggregator calling twelve downstreams exhausted its 200-thread Tomcat pool whenever one dependency slowed down. Options were a Go rewrite, WebFlux, or virtual threads. The evidence gathered: thread dumps showing all workers blocked on one client; the absence of per-call timeouts; a load test of a virtual-thread build. The decision: enable virtual threads (one property in Spring Boot 3.2+), add per-dependency timeouts and a bulkhead, and remove <code>synchronized</code> blocks around I/O that would pin carriers on the JDK version in use; a rewrite was rejected because the bottleneck was missing timeouts, which Go would not have fixed by itself. Result: stable p99 under the dependency-degradation test. The interviewer is checking that you diagnose before you choose a language, and that you understand that goroutines and virtual threads remove the thread-count limit but not the need for deadlines and bounds.</p>
+  </div></details>
+</section>
+
+<section id="knowledge-check">
+  <h2>16. Knowledge Check</h2>
+  <ul class="takeaways">
+    <li>The runtime multiplexes goroutines (G) over OS threads (M) using <code>GOMAXPROCS</code> scheduling contexts (P) with per-P run queues and work stealing; since 1.25 <code>GOMAXPROCS</code> respects container CPU limits.</li>
+    <li>Channel, mutex, timer and network waits park the goroutine, not the thread; blocking syscalls and cgo hold a thread and trigger P handoff.</li>
+    <li>Goroutines are preempted asynchronously (since 1.14) after ~10&nbsp;ms, unlike Java virtual threads, which run until they block.</li>
+    <li>A channel is a locked ring buffer with sender and receiver wait queues; unbuffered sends copy directly to a waiting receiver's stack.</li>
+    <li>Only the sender closes; sends on closed channels panic; nil channels block forever and disable <code>select</code> cases.</li>
+    <li>Every goroutine needs an owner that waits for it (<code>WaitGroup</code>, <code>errgroup</code>) and a cancellation path (<code>context</code>).</li>
+    <li>The Go memory model is DRF-SC like the JMM, but racy multi-word values can tear: there are no benign races. Run <code>-race</code> in CI.</li>
+    <li>Context carries cancellation, deadlines and request-scoped values down the call tree and across gRPC; always call <code>cancel</code>.</li>
+    <li>Goroutine leaks are blocked-forever goroutines; prevent them with buffered result channels and context-aware selects; find them with the <code>goroutineleak</code> profile (1.27) or goroutine profile diffs.</li>
+  </ul>
+
+  <div class="quiz" data-answer="c">
+    <p class="q">A goroutine performs a blocking read on a TCP socket. What happens to the OS thread it was running on?</p>
+    <ol>
+      <li data-k="a">It blocks in <code>read(2)</code> until data arrives, and sysmon starts a replacement thread.</li>
+      <li data-k="b">It spins until the data arrives to minimise latency.</li>
+      <li data-k="c">The goroutine is parked via the netpoller and the thread immediately runs another goroutine.</li>
+      <li data-k="d">The goroutine is moved to the global run queue and keeps polling.</li>
+    </ol>
+    <div class="explain">Network file descriptors are non-blocking and registered with epoll/kqueue/IOCP. On <code>EAGAIN</code> the goroutine parks with wait reason "IO wait" and the M continues with other work. Option a describes blocking syscalls such as file I/O, not sockets.</div>
+  </div>
+
+  <div class="quiz" data-answer="b">
+    <p class="q">Which statement about closing channels is correct?</p>
+    <ol>
+      <li data-k="a">Receivers should close a channel when they are done reading, to free its memory.</li>
+      <li data-k="b">Receiving from a closed channel returns any buffered values and then the zero value with ok == false.</li>
+      <li data-k="c">Closing a nil channel is a no-op.</li>
+      <li data-k="d">A channel must be closed or it will never be garbage collected.</li>
+    </ol>
+    <div class="explain">Closed channels drain their buffer first, then return zero values immediately. Receivers must not close (a sender would panic); closing nil panics; unreachable channels are collected whether closed or not.</div>
+  </div>
+
+  <div class="quiz" data-answer="d">
+    <p class="q">You call <code>g, ctx := errgroup.WithContext(parent)</code> and start five tasks. Task 2 returns an error. What happens?</p>
+    <ol>
+      <li data-k="a">The other four goroutines are killed immediately.</li>
+      <li data-k="b"><code>parent</code> is cancelled.</li>
+      <li data-k="c"><code>g.Wait()</code> returns immediately with the error while the others keep running in the background.</li>
+      <li data-k="d">The derived <code>ctx</code> is cancelled, and <code>g.Wait()</code> returns task 2's error after all five tasks have returned.</li>
+    </ol>
+    <div class="explain">errgroup cancels only the derived context (never the parent), cannot kill goroutines (cancellation is cooperative), and <code>Wait</code> joins all tasks before returning the first error. Tasks must honour <code>ctx</code> for the cancellation to have effect.</div>
+  </div>
+
+  <div class="quiz" data-answer="a">
+    <p class="q">Why could a loop like <code>for { x++ }</code> freeze a Go 1.13 program with GOMAXPROCS=1 but not a Go 1.27 one?</p>
+    <ol>
+      <li data-k="a">Go 1.14 added signal-based asynchronous preemption, so loops without function calls can be preempted.</li>
+      <li data-k="b">Go 1.27 runs each goroutine on its own OS thread.</li>
+      <li data-k="c">The compiler now inserts a yield into every loop iteration.</li>
+      <li data-k="d">GOMAXPROCS=1 is ignored by modern Go versions.</li>
+    </ol>
+    <div class="explain">Cooperative preemption relied on function-prologue stack checks, which a call-free loop never executes. Since 1.14 sysmon sends SIGURG and the handler preempts at an async safe point. The Go team explicitly rejected loop-check insertion because of its cost.</div>
+  </div>
+
+  <div class="quiz" data-answer="c">
+    <p class="q">Which pair of operations does NOT establish a happens-before edge in the Go memory model?</p>
+    <ol>
+      <li data-k="a">A send on a channel and the receive that gets that value.</li>
+      <li data-k="b"><code>mu.Unlock()</code> and a later <code>mu.Lock()</code> returning.</li>
+      <li data-k="c">A plain write to a bool flag and another goroutine's plain read that happens to see true.</li>
+      <li data-k="d"><code>wg.Done()</code> and the <code>wg.Wait()</code> it unblocks.</li>
+    </ol>
+    <div class="explain">Observing a value through a non-atomic access is a data race and creates no ordering; the reader may see the flag but not the data it was meant to publish. Use <code>atomic.Bool</code>, a channel or a mutex.</div>
+  </div>
+
+  <div class="quiz" data-answer="b">
+    <p class="q">A handler starts <code>go sendAuditEvent(r.Context(), evt)</code> and returns. Audit events are frequently lost with "context canceled". Best fix?</p>
+    <ol>
+      <li data-k="a">Use <code>context.Background()</code> so the goroutine is never cancelled.</li>
+      <li data-k="b">Use <code>context.WithoutCancel(r.Context())</code> plus a dedicated timeout, keeping trace values but not the request's cancellation.</li>
+      <li data-k="c">Make the handler sleep until the audit completes.</li>
+      <li data-k="d">Store the request context in a global variable.</li>
+    </ol>
+    <div class="explain">The request context is cancelled when the handler returns. <code>WithoutCancel</code> keeps values such as trace IDs, and a new timeout bounds the background work. <code>Background()</code> loses trace correlation and has no bound.</div>
+  </div>
+
+  <div class="quiz" data-answer="d">
+    <p class="q">Which tool reports a goroutine as leaked only when it can prove nothing can ever unblock it?</p>
+    <ol>
+      <li data-k="a">The race detector.</li>
+      <li data-k="b">The runtime's "all goroutines are asleep" deadlock check.</li>
+      <li data-k="c">The CPU profile.</li>
+      <li data-k="d">The goroutineleak profile, which uses GC reachability of the blocking object.</li>
+    </ol>
+    <div class="explain">The leak profile treats blocked goroutines as non-roots during a special GC; if the channel or lock they wait on is unreachable from live goroutines, they are reported. The deadlock check fires only when every goroutine is blocked; the race detector finds data races, not leaks.</div>
+  </div>
+</section>
+
+<section id="further-reading">
+  <h2>17. Further Reading</h2>
+  <ul class="refs">
+    <li><span class="ref-kind">Book</span> Alan A. A. Donovan and Brian W. Kernighan, <em>The Go Programming Language</em>, Addison-Wesley, 2015 — chapters 8 (goroutines and channels) and 9 (concurrency with shared variables).</li>
+    <li><span class="ref-kind">Book</span> Katherine Cox-Buday, <em>Concurrency in Go</em>, O'Reilly, 2017 — patterns, the "confinement" discipline, and the runtime chapter.</li>
+    <li><span class="ref-kind">Book</span> Teiva Harsanyi, <em>100 Go Mistakes and How to Avoid Them</em>, Manning, 2022 — chapters 8 and 9 on concurrency.</li>
+    <li><span class="ref-kind">Spec</span> <a href="https://go.dev/ref/mem">The Go Memory Model</a> (revised 2022).</li>
+    <li><span class="ref-kind">Paper</span> Russ Cox, <a href="https://research.swtch.com/mm">Memory Models</a> series (hardware, programming language and Go memory models), 2021.</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://go.dev/doc/articles/race_detector">Data Race Detector</a> — usage, report format, overheads.</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://pkg.go.dev/context">Package context</a> and <a href="https://go.dev/blog/context">Go Concurrency Patterns: Context</a> (Go blog, 2014).</li>
+    <li><span class="ref-kind">Blog</span> <a href="https://go.dev/blog/pipelines">Go Concurrency Patterns: Pipelines and cancellation</a> (Go blog, 2014).</li>
+    <li><span class="ref-kind">Blog</span> <a href="https://go.dev/blog/goroutine-leak-profiles">Goroutine Leak Profiles</a> (Go blog, 2026) and the <a href="https://go.dev/doc/go1.27">Go 1.27 release notes</a>.</li>
+    <li><span class="ref-kind">Blog</span> <a href="https://go.dev/blog/synctest">Testing concurrent code with testing/synctest</a> (Go blog).</li>
+    <li><span class="ref-kind">Spec</span> Dmitry Vyukov, <a href="https://docs.google.com/document/d/1TTj4T2JO42uD5ID9e89oa0sLKhJYD0Y_kqxDv3I3XMw/edit">Scalable Go Scheduler Design Doc</a>, 2012.</li>
+    <li><span class="ref-kind">Spec</span> Austin Clements, <a href="https://github.com/golang/proposal/blob/master/design/24543-non-cooperative-preemption.md">Proposal: Non-cooperative goroutine preemption</a>.</li>
+    <li><span class="ref-kind">Paper</span> Tu, Liu, Song, Zhang, <a href="https://songlh.github.io/paper/go-study.pdf">Understanding Real-World Concurrency Bugs in Go</a>, ASPLOS 2019.</li>
+    <li><span class="ref-kind">Paper</span> C. A. R. Hoare, <a href="https://dl.acm.org/doi/10.1145/359576.359585">Communicating Sequential Processes</a>, CACM 21(8), 1978.</li>
+    <li><span class="ref-kind">Talk</span> Rob Pike, <a href="https://go.dev/talks/2012/waza.slide">Concurrency is not Parallelism</a> (Heroku Waza, 2012).</li>
+    <li><span class="ref-kind">Repo</span> <a href="https://github.com/golang/go/tree/master/src/runtime">src/runtime</a> — <code>proc.go</code>, <code>chan.go</code>, <code>select.go</code>, <code>stack.go</code>, <code>netpoll.go</code>.</li>
+    <li><span class="ref-kind">Spec</span> <a href="https://openjdk.org/jeps/444">JEP 444: Virtual Threads</a> and <a href="https://openjdk.org/jeps/491">JEP 491: Synchronize Virtual Threads without Pinning</a> — for the Java side of every comparison.</li>
+  </ul>
+</section>
+
 </article>
 <script src="../assets/js/toc.js"></script>
 <script src="../assets/js/widgets.js"></script>
