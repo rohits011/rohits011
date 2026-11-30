@@ -4,20 +4,1339 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Attention, Transformers &amp; Embeddings — AI-Era Software Engineering</title>
-<meta name="description" content="Planned chapter: not yet written.">
+<meta name="description" content="From the seq2seq bottleneck to scaled dot-product attention, multi-head attention, positional encodings, the transformer block, efficient attention and embeddings, with worked numbers, tensor shapes and a from-scratch PyTorch transformer.">
 <link rel="stylesheet" href="../assets/css/book.css">
 <script src="../assets/js/theme-init.js"></script>
 </head>
-<body data-chapter="p7-03-attention-transformers-embeddings" data-root=".." data-status="planned">
+<body data-chapter="p7-03-attention-transformers-embeddings" data-root="..">
 <article class="chapter" id="content">
+
 <header class="chapter-head">
-  <p class="eyebrow">Part 7 — Deep Learning and Neural Networks</p>
+  <p class="eyebrow">Part 7 · Chapter 3</p>
   <h1>Attention, Transformers &amp; Embeddings</h1>
-  <p class="lede">This chapter is planned but not yet written.</p>
+  <p class="lede">Every large language model, every modern embedding model and most state-of-the-art vision and speech systems are built from one operation: a learned, differentiable lookup in which each token asks a question, every other token advertises what it holds, and the answer is a weighted average. This chapter derives that operation from the problem it solved, works it through by hand with real numbers, then builds it up into the full transformer block, the three model families, the efficiency tricks that make it affordable (FlashAttention, grouped-query attention, the KV cache) and the embedding models that power semantic search. It ends with a complete transformer you can train on a laptop.</p>
+  <ul class="chapter-meta">
+    <li><strong>Prerequisites:</strong> <a href="p6-01-math-for-ml.html">Mathematics for ML</a> (dot products, matrix multiplication, softmax, cross-entropy), <a href="p7-01-neural-network-fundamentals.html">Neural Network Fundamentals</a> (layers, backpropagation, Adam), and the RNN section of <a href="p7-02-cnn-rnn-lstm.html">CNNs, RNNs &amp; LSTMs</a>. The engineer-level recap in <a href="p8-01-llm-foundations.html">LLM Foundations</a> is optional; this chapter is the deep version it points to.</li>
+    <li><strong>You will be able to:</strong> compute scaled dot-product attention by hand; explain why scores are divided by \( \sqrt{d_k} \); trace tensor shapes through multi-head attention; compare sinusoidal, learned and rotary position encodings; draw a pre-norm transformer block with SwiGLU; explain causal masking, the KV cache, FlashAttention and GQA; count parameters and FLOPs of a transformer; explain how word2vec, BERT-style and contrastive sentence embeddings differ; and implement and train a small GPT from scratch in PyTorch.</li>
+  </ul>
 </header>
-<section id="planned">
-  <div class="callout note"><p class="callout-title">Coming later</p><p>The chapter will follow the same 17-section structure as the rest of the book. Until then, use the <a href="references.html">Reference Library</a> for this topic, and see the <a href="roadmap.html">12-month roadmap</a> for where it fits in the study plan.</p></div>
+
+<section id="introduction">
+  <h2>1. Introduction: The Operation Behind Modern AI</h2>
+  <p>Before 2017, if you wanted a neural network to read a sentence, you used a recurrent network: a loop that consumed one token at a time and carried a fixed-size "memory" vector forward. That design has two problems an engineer recognises immediately. It is <em>sequential</em>, so token 500 cannot be processed until tokens 1 to 499 are done, which wastes a GPU built for thousands of parallel operations. And it is a <em>lossy funnel</em>: everything the network knows about the first 499 tokens must squeeze through one vector of, say, 512 numbers. Long-range relationships ("the <em>keys</em> that I left on the table yesterday <em>are</em> missing") decay as they pass through hundreds of update steps.</p>
+  <p><strong>Attention</strong> removes the funnel. Instead of reading a summary, each position may look directly at every other position and decide, with learned weights, how much of each to blend into its own representation. The <strong>transformer</strong> (Vaswani et al., 2017) took the radical step of removing recurrence altogether: a stack of attention layers and small per-token neural networks, with every position processed in parallel. That made training embarrassingly parallel on GPUs, and the scaling era of language models followed.</p>
+  <p><strong>Embeddings</strong> are the other half of the story. A transformer's first act is to turn each token ID into a learned vector, and its internal states are themselves vectors that encode meaning in context. Pool or train those vectors suitably and you get sentence embeddings: fixed-length numeric fingerprints of text, where cosine similarity approximates semantic similarity. They are what your vector database stores and what retrieval-augmented generation (<a href="p8-04-rag-retrieval.html">Chapter 8.4</a>) retrieves with.</p>
+  <p>This chapter is deliberately mathematical. Every formula appears first as a small calculation you could do on paper, and every tensor carries its shape. The goal is that when you later read a model card ("32 layers, 32 query heads, 8 KV heads, RoPE θ = 500,000, SwiGLU, RMSNorm") every term is something you could implement.</p>
+
+  <div class="bridge">
+    <h4>Bridging from Java &amp; Spring Boot</h4>
+    <dl>
+      <dt>What you already know</dt><dd>You use <code>Map&lt;K, V&gt;</code> lookups constantly: a key either matches exactly or it does not, and you get one value back. You have built search with Elasticsearch, where a query is scored against every document and results are ranked by relevance. You have tuned thread pools and know the difference between a sequential pipeline and a parallel fan-out. You may have stored vectors in pgvector or Elasticsearch <code>dense_vector</code> fields for "semantic search".</dd>
+      <dt>Why that is not enough</dt><dd>Attention is a <em>soft</em> map lookup: every key matches a little, and you get a weighted blend of all values, where the weights are learned and differentiable. Understanding it requires linear algebra on batched tensors with four dimensions, numerical-stability tricks (max-subtraction in softmax, scaling by \( \sqrt{d_k} \)), and a feel for the memory and compute costs, which grow with the square of sequence length. Those costs drive every production decision about context length, GPU type and inference cost.</dd>
+      <dt>The modern approach</dt><dd>Models are defined and trained in PyTorch using building blocks such as <code>torch.nn.functional.scaled_dot_product_attention</code>, which dispatches to fused kernels like FlashAttention. Production LLM inference runs on specialised servers (vLLM, SGLang, TensorRT-LLM) that manage a KV cache in paged GPU memory. Embedding models are served behind an HTTP endpoint and their outputs indexed in a vector store.</dd>
+      <dt>Where Python and Go fit</dt><dd>Python and PyTorch own model definition, training and research. Inference servers are mostly Python orchestrating C++/CUDA kernels. Go and Java appear around the model: gateways, batching proxies, retrieval services, and occasionally in-process inference through ONNX Runtime's Java API or DJL for small encoder models (for example a 22M-parameter sentence-embedding model running on CPU inside a Spring Boot service).</dd>
+      <dt>In production</dt><dd>Attention's quadratic cost becomes your context-length limit and your per-request latency; the KV cache becomes the dominant consumer of GPU memory and thus the cap on concurrent users; embedding dimension becomes your vector-index RAM bill. Knowing the mechanics lets you reason about all three with arithmetic rather than vendor claims.</dd>
+      <dt>Use it when / avoid it when</dt><dd>Use transformers when relationships between distant parts of an input matter and you have enough data (or a pretrained model) to fine-tune. Prefer simpler models (gradient-boosted trees for tabular data, CNNs for small-image tasks on edge devices, BM25 for exact keyword search) when data is small, latency budgets are microseconds, or interpretability requirements are strict. <span class="tag opinion">Opinion</span></dd>
+    </dl>
+  </div>
 </section>
+
+<section id="history">
+  <h2>2. History: From Bottlenecks to Transformers</h2>
+  <p>The transformer did not appear from nowhere. Each row below fixed a concrete limitation of the row before it.</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Year</th><th>Development</th><th>What problem it solved</th></tr></thead>
+    <tbody>
+      <tr><td>2003</td><td>Bengio et al., "A Neural Probabilistic Language Model"</td><td>Learned word vectors jointly with a language model, replacing sparse n-gram counts with dense embeddings.</td></tr>
+      <tr><td>2013</td><td>Mikolov et al., word2vec (skip-gram, CBOW, negative sampling)</td><td>Made training word embeddings on billions of words cheap; showed vector arithmetic such as king − man + woman ≈ queen.</td></tr>
+      <tr><td>2014</td><td>Sutskever, Vinyals &amp; Le, sequence-to-sequence learning with LSTMs; Cho et al., RNN encoder-decoder</td><td>End-to-end neural machine translation, but the whole source sentence had to fit in one fixed-size vector.</td></tr>
+      <tr><td>2014 (ICLR 2015)</td><td>Bahdanau, Cho &amp; Bengio, "Neural Machine Translation by Jointly Learning to Align and Translate"</td><td>Additive attention: the decoder looks back at all encoder states at each step, removing the bottleneck.</td></tr>
+      <tr><td>2015</td><td>Luong et al., multiplicative (dot-product) attention variants</td><td>Cheaper attention scores via dot products.</td></tr>
+      <tr><td>2016</td><td>Ba, Kiros &amp; Hinton, Layer Normalization; He et al., residual connections (ResNet, 2015)</td><td>The two ingredients that make very deep stacks trainable.</td></tr>
+      <tr><td>2017</td><td>Vaswani et al., "Attention Is All You Need"</td><td>Removed recurrence; scaled dot-product, multi-head attention, sinusoidal positions; fully parallel training.</td></tr>
+      <tr><td>2018</td><td>Radford et al., GPT (decoder-only); Devlin et al., BERT (encoder-only, masked language modelling)</td><td>Pretrain-then-fine-tune becomes the default; contextual embeddings replace static ones.</td></tr>
+      <tr><td>2019</td><td>Reimers &amp; Gurevych, Sentence-BERT; Shazeer, multi-query attention; Raffel et al., T5</td><td>Efficient sentence embeddings for search; a smaller KV cache for faster decoding; the text-to-text encoder-decoder.</td></tr>
+      <tr><td>2020</td><td>Brown et al., GPT-3; Kaplan et al., scaling laws; Shazeer, GLU variants (SwiGLU); Chen et al., SimCLR; Dosovitskiy et al., ViT</td><td>Scale as a strategy; better feed-forward layers; contrastive learning; transformers for images.</td></tr>
+      <tr><td>2021</td><td>Su et al., RoFormer (rotary position embedding, RoPE); Radford et al., CLIP; Press et al., ALiBi</td><td>Relative positions encoded by rotation; contrastive image-text embeddings; length extrapolation.</td></tr>
+      <tr><td>2022</td><td>Dao et al., FlashAttention</td><td>IO-aware exact attention: same maths, far fewer memory round trips.</td></tr>
+      <tr><td>2023</td><td>Ainslie et al., grouped-query attention (GQA); Kwon et al., PagedAttention / vLLM; Dao, FlashAttention-2; Llama and Llama 2 open weights</td><td>Smaller KV cache with near multi-head quality; virtual-memory-style KV management; open decoder-only baselines.</td></tr>
+      <tr><td>2024</td><td>Llama 3 (Meta), FlashAttention-3 for Hopper GPUs</td><td>The "standard recipe" (pre-norm RMSNorm, SwiGLU, RoPE, GQA) at 405B parameters; attention kernels exploiting FP8 and asynchronous hardware.</td></tr>
+    </tbody>
+  </table></div>
+  <p>Notice the pattern: almost every advance after 2017 is either about <em>what to attend to</em> (positions, masks, retrieval) or about <em>the cost of attending</em> (memory traffic, KV cache size). The core equation has not changed since 2017. That stability is good news: learn it properly once.</p>
+</section>
+
+<section id="fundamentals">
+  <h2>3. Fundamentals</h2>
+
+  <h3>3.1 The seq2seq bottleneck</h3>
+  <p>A 2014-style translation model has two RNNs. The <em>encoder</em> reads the source sentence token by token, updating a hidden state \( h_t \) each time. After the last token, its final hidden state \( h_n \) is handed to the <em>decoder</em>, which generates the translation one token at a time. Picture translating a 40-word legal sentence while being allowed to remember only one 512-number vector. Short sentences work; long ones collapse. Translation quality of these early systems fell sharply as sentence length grew, which is exactly what you would predict from a fixed-capacity summary.</p>
+  <p>Shapes make the problem concrete. Source length n = 40, hidden size d = 512. The encoder produces 40 vectors, a (40, 512) matrix containing 20,480 numbers. The vanilla seq2seq decoder receives only the last row: (512,). Ninety-seven and a half percent of the computed information is thrown away before decoding starts.</p>
+  <pre class="ascii">
+ encoder:  x1 -&gt; [h1] -&gt; [h2] -&gt; [h3] -&gt; ... -&gt; [h40]
+                                                  |
+                                    only this (512,) vector
+                                                  v
+ decoder:                                       [s1] -&gt; [s2] -&gt; ... -&gt; y1 y2 ...
+  </pre>
+
+  <h3>3.2 Bahdanau attention: let the decoder look back</h3>
+  <p>The fix proposed by Bahdanau, Cho and Bengio is simple to state. Keep all encoder states \( h_1, \dots, h_n \). At each decoder step, compute a relevance score between the decoder's current state \( s \) and every encoder state, turn the scores into weights that sum to 1 with softmax, and feed the decoder a weighted average of the encoder states, called the <em>context vector</em>. When generating the French word for "keys", the weights concentrate on the encoder state for "keys".</p>
+  <p><strong>Numeric example.</strong> Three encoder states in 2-D: \( h_1 = (1, 0) \), \( h_2 = (0, 1) \), \( h_3 = (1, 1) \). Decoder state \( s = (0.5, -0.2) \). Bahdanau's score is a tiny neural network: \( e_i = v^\top \tanh(W s + U h_i) \). With \( W = I \), \( U = 0.5 I \), \( v = (1, 1) \):</p>
+  <ul>
+    <li>For \( h_1 \): \( Ws + Uh_1 = (0.5 + 0.5, -0.2 + 0) = (1.0, -0.2) \); tanh gives (0.762, −0.197); sum: \( e_1 = 0.564 \).</li>
+    <li>For \( h_2 \): (0.5, 0.3) → tanh (0.462, 0.291) → \( e_2 = 0.753 \).</li>
+    <li>For \( h_3 \): (1.0, 0.3) → tanh (0.762, 0.291) → \( e_3 = 1.053 \).</li>
+  </ul>
+  <p>Softmax of (0.564, 0.753, 1.053) gives weights \( \alpha = (0.261, 0.315, 0.425) \): they are positive and sum to 1. The context vector is \( 0.261\,h_1 + 0.315\,h_2 + 0.425\,h_3 = (0.685, 0.739) \). Formally:</p>
+  \[ e_{i} = v^\top \tanh(W s + U h_i), \qquad \alpha_i = \frac{\exp(e_i)}{\sum_{j=1}^{n} \exp(e_j)}, \qquad c = \sum_{i=1}^{n} \alpha_i h_i. \]
+  <p>This is called <em>additive</em> attention because the decoder state and encoder state are added inside the tanh. Every piece is differentiable, so the network learns, from translation examples alone, where to look. The weights \( \alpha \) were famously visualised as soft alignment matrices between English and French words: an interpretability bonus nobody had asked for.</p>
+
+  <h3>3.3 Queries, keys and values: attention as a soft dictionary</h3>
+  <p>Generalise Bahdanau's idea and you get the vocabulary every paper uses. Think of a <code>HashMap</code>. A <em>lookup</em> takes a query, compares it to every stored key, and returns the value whose key matches. Attention makes three changes:</p>
+  <ol>
+    <li><strong>Similarity instead of equality.</strong> The match between query \( q \) and key \( k \) is a real-valued score, typically the dot product \( q \cdot k \), large when the vectors point the same way.</li>
+    <li><strong>Blend instead of pick.</strong> Scores become weights via softmax, and the result is the weighted average of <em>all</em> values. A sharp softmax approximates a hard lookup; a flat one averages everything.</li>
+    <li><strong>Everything is learned.</strong> Queries, keys and values are produced from the input by learned linear projections \( W_Q, W_K, W_V \). The model learns what questions to ask and what to advertise.</li>
+  </ol>
+  <p>A useful mental model: each token publishes a <em>key</em> ("I am a plural noun, the subject of the clause") and a <em>value</em> ("here is my meaning, to be copied if you need it"), and asks a <em>query</em> ("I am a verb, where is my subject?"). Separating key from value matters: what makes a token <em>findable</em> is not the same as what it should <em>contribute</em> once found, just as a database index column is not the row payload.</p>
+  <div class="callout java"><p class="callout-title">Java analogy, and where it breaks</p><p><code>map.get(q)</code> is attention with a softmax of infinite sharpness and exact-match similarity. Attention is closer to an Elasticsearch query that returns the score-weighted average of all documents' payloads. Where the analogy breaks: in attention the "documents" (keys and values) and the "query" are all computed from the same input on every forward pass, and the scoring function itself is trained by gradient descent.</p></div>
+
+  <h3>3.4 Scaled dot-product attention, worked by hand</h3>
+  <p>The transformer's attention replaces Bahdanau's small network with a plain dot product, which is cheap and maps directly onto matrix multiplication. Let us compute one example completely. Three tokens, query/key dimension \( d_k = 2 \), value dimension \( d_v = 2 \). Stack each token's vector as a row:</p>
+  \[ Q = \begin{pmatrix} 1 &amp; 0 \\ 0 &amp; 1 \\ 1 &amp; 1 \end{pmatrix}, \quad K = \begin{pmatrix} 1 &amp; 0 \\ 0 &amp; 1 \\ 1 &amp; 1 \end{pmatrix}, \quad V = \begin{pmatrix} 10 &amp; 0 \\ 0 &amp; 10 \\ 5 &amp; 5 \end{pmatrix}. \]
+  <p><strong>Step 1, scores.</strong> Every query dotted with every key: \( QK^\top \) has shape (3, 2)·(2, 3) = (3, 3). Row 1 is query 1 = (1, 0) against keys (1, 0), (0, 1), (1, 1): scores 1, 0, 1. Row 2: 0, 1, 1. Row 3 is (1, 1) against the keys: 1, 1, 2.</p>
+  <p><strong>Step 2, scale.</strong> Divide by \( \sqrt{d_k} = \sqrt{2} \approx 1.414 \): row 1 becomes (0.707, 0, 0.707), row 2 (0, 0.707, 0.707), row 3 (0.707, 0.707, 1.414). Section 3.5 explains why.</p>
+  <p><strong>Step 3, softmax each row.</strong> Row 1: \( e^{0.707} = 2.028 \), \( e^{0} = 1 \), \( e^{0.707} = 2.028 \); total 5.056; weights (0.401, 0.198, 0.401). Row 2 by symmetry: (0.198, 0.401, 0.401). Row 3: \( e^{0.707} = 2.028 \) twice and \( e^{1.414} = 4.113 \); total 8.169; weights (0.248, 0.248, 0.503). Each row is a probability distribution over the three tokens: "how much should token i read from token j".</p>
+  <p><strong>Step 4, weighted sum of values.</strong> Output row 1 = 0.401·(10, 0) + 0.198·(0, 10) + 0.401·(5, 5) = (4.01 + 2.005, 1.98 + 2.005) = (6.017, 3.983). Output row 2 = (3.983, 6.017) by symmetry. Output row 3 = 0.248·(10, 0) + 0.248·(0, 10) + 0.503·(5, 5) = (5.0, 5.0). The output has shape (3, 2): one new vector per token, each a context-aware blend.</p>
+  <p>Token 1's query (1, 0) matched keys 1 and 3 equally well, so its output leans toward the first coordinate where those tokens' values are large. That is the whole mechanism. In matrix form:</p>
+  \[ \operatorname{Attention}(Q, K, V) = \operatorname{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}}\right) V, \qquad Q \in \mathbb{R}^{n_q \times d_k},\ K \in \mathbb{R}^{n_k \times d_k},\ V \in \mathbb{R}^{n_k \times d_v}. \]
+  <p>The softmax is applied to each row independently. The output has shape \( (n_q, d_v) \). The number of queries and keys can differ (in cross-attention they come from different sequences), but every key must have a matching value. These exact numbers are reproduced by the NumPy, Java and Go code in §7.</p>
+
+  <h3>3.5 Why divide by \( \sqrt{d_k} \)?</h3>
+  <p>Suppose the entries of a query and a key are independent random numbers with mean 0 and variance 1, which is roughly what good initialisation and normalisation give you. Their dot product is a sum of \( d_k \) products, each with mean 0 and variance 1. Variances of independent terms add, so the dot product has variance \( d_k \) and standard deviation \( \sqrt{d_k} \). For \( d_k = 4 \) scores typically lie within about ±2; for \( d_k = 512 \) the standard deviation is √512 ≈ 22.6, so scores of ±20 to ±45 are routine.</p>
+  <p>Why does that hurt? Softmax is exponential. A gap of 20 between the top score and the next means a weight ratio of \( e^{20} \approx 4.9 \times 10^8 \): one weight is essentially 1, the rest 0. A saturated softmax has gradients near zero (the derivative of a near-constant output), so the query and key projections stop learning. Dividing by \( \sqrt{d_k} \) restores unit variance whatever the head size. We measured it (real output from the NumPy code in §7):</p>
+  <pre class="ascii">
+d=   4  var(q.k)=     4.0  var(q.k/sqrt(d))=0.999
+d=  64  var(q.k)=    65.3  var(q.k/sqrt(d))=1.020
+d= 512  var(q.k)=   509.7  var(q.k/sqrt(d))=0.995
+softmax unscaled: [1. 0. 0. 0. 0. 0. 0. 0.]
+softmax scaled:   [0.524 0.303 0.012 0.017 0.017 0.07  0.017 0.04 ]
+  </pre>
+  <p>With 8 random keys at \( d = 512 \), the unscaled softmax is a hard one-hot; the scaled one is a soft distribution that still prefers some keys. Formally, for independent \( q_i, k_i \) with zero mean and unit variance:</p>
+  \[ \operatorname{Var}(q \cdot k) = \sum_{i=1}^{d_k} \operatorname{Var}(q_i k_i) = \sum_{i=1}^{d_k} \mathbb{E}[q_i^2]\,\mathbb{E}[k_i^2] = d_k, \qquad \operatorname{Var}\!\left(\frac{q \cdot k}{\sqrt{d_k}}\right) = 1. \]
+  <p>The scale is a heuristic calibrated to initialisation, not a law: some models add a learnable temperature, normalise queries and keys ("QK-norm") before the product, or use a different constant. The principle holds: keep pre-softmax logits in a range where gradients flow.</p>
+
+  <h3>3.6 Self-attention and cross-attention</h3>
+  <p>In <strong>self-attention</strong>, the queries, keys and values all come from the same sequence. Given input embeddings \( X \) of shape (n, d_model):</p>
+  \[ Q = XW_Q, \quad K = XW_K, \quad V = XW_V, \qquad W_Q, W_K \in \mathbb{R}^{d_{\text{model}} \times d_k},\ W_V \in \mathbb{R}^{d_{\text{model}} \times d_v}. \]
+  <p>Every token attends to every token, itself included. For the sentence "The animal didn't cross the street because it was too tired", a trained head can learn to put most of "it"'s weight on "animal"; change "tired" to "wide" and the weight shifts to "street". The resolution depends on context the RNN would have had to carry through many steps; attention connects the two tokens in one hop. Path length between any two positions is 1, versus up to n for an RNN.</p>
+  <p>In <strong>cross-attention</strong>, the queries come from one sequence and the keys and values from another. In a translation model, decoder positions (queries) attend over encoder outputs (keys and values): Bahdanau attention, modernised. In multimodal models, text tokens cross-attend to image patch embeddings. Shapes: \( Q \) is (n_target, d_k), \( K \) and \( V \) are (n_source, d_k) and (n_source, d_v), the weight matrix is (n_target, n_source).</p>
+  <p>One property deserves attention: self-attention is <strong>permutation-equivariant</strong>. Shuffle the input rows of \( X \) and the output rows shuffle identically; nothing else changes. Attention by itself sees a <em>set</em>, not a sequence. "Dog bites man" and "man bites dog" produce the same multiset of outputs. Positional information must be injected separately (§3.8).</p>
+
+  <h3>3.7 Multi-head attention</h3>
+  <p>One attention distribution per token is a single "question". Language needs several at once: which noun is my subject, which word does this adjective modify, what came immediately before me, where does this quotation close. <strong>Multi-head attention</strong> runs h independent attentions in parallel, each in a smaller subspace, and concatenates the results.</p>
+  <p>Concretely, with d_model = 512 and h = 8 heads, each head has \( d_k = d_v = 512 / 8 = 64 \). Rather than eight separate weight matrices, implementations do one big projection and reshape. Follow the shapes for a batch B = 2, sequence T = 5, d_model = 16, h = 4 (so d_head = 4), the configuration our NumPy code actually runs:</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Step</th><th>Operation</th><th>Shape</th></tr></thead>
+    <tbody>
+      <tr><td>Input</td><td>X</td><td>(B, T, d_model) = (2, 5, 16)</td></tr>
+      <tr><td>Project</td><td>X W_Q (and W_K, W_V), each W is (16, 16)</td><td>(2, 5, 16)</td></tr>
+      <tr><td>Split heads</td><td>reshape to (B, T, h, d_head), transpose to (B, h, T, d_head)</td><td>(2, 4, 5, 4)</td></tr>
+      <tr><td>Scores</td><td>Q K<sup>T</sup> / √d_head, batched over (B, h)</td><td>(2, 4, 5, 5)</td></tr>
+      <tr><td>Weights</td><td>mask, softmax over the last axis</td><td>(2, 4, 5, 5), each row sums to 1</td></tr>
+      <tr><td>Mix values</td><td>weights @ V</td><td>(2, 4, 5, 4)</td></tr>
+      <tr><td>Merge heads</td><td>transpose to (B, T, h, d_head), reshape</td><td>(2, 5, 16)</td></tr>
+      <tr><td>Output projection</td><td>@ W_O, W_O is (16, 16)</td><td>(2, 5, 16)</td></tr>
+    </tbody>
+  </table></div>
+  \[ \operatorname{MultiHead}(X) = \operatorname{Concat}(\text{head}_1, \dots, \text{head}_h)\, W_O, \qquad \text{head}_i = \operatorname{Attention}(XW_Q^{(i)}, XW_K^{(i)}, XW_V^{(i)}). \]
+  <p>The cost is the same as one big head, because the four d_model × d_model projections are identical in size; only the score computation is split. The output projection \( W_O \) mixes information across heads. Research on trained models finds heads that track the previous token, syntactic dependencies, or "induction" patterns that copy a token that followed an earlier occurrence of the current token; it also finds that many heads can be pruned with little loss, so do not over-romanticise any single head. <span class="tag opinion">Opinion</span></p>
+
+  <h3>3.8 Positional encodings: sinusoidal, learned, rotary</h3>
+  <p>Because attention is permutation-equivariant, the model must be told where each token sits. Three families dominate.</p>
+  <p><strong>Sinusoidal (2017).</strong> Add to each token embedding a fixed vector built from sines and cosines of different frequencies. Dimension pair i oscillates with wavelength \( 2\pi \cdot 10000^{2i/d} \): the first pair changes quickly with position (a second hand), later pairs slowly (an hour hand). Together they form a unique, smooth "clock reading" per position. For d = 4 the real values are:</p>
+  <pre class="ascii">
+pos 0: [ 0.     1.     0.     1.   ]
+pos 1: [ 0.841  0.54   0.01   1.   ]
+pos 2: [ 0.909 -0.416  0.02   1.   ]
+pos 3: [ 0.141 -0.99   0.03   1.   ]
+  </pre>
+  <p>Columns 0 and 1 are sin(pos) and cos(pos); columns 2 and 3 are sin(pos/100) and cos(pos/100), which barely move over four positions. Formally:</p>
+  \[ PE_{(pos,\,2i)} = \sin\!\left(\frac{pos}{10000^{2i/d}}\right), \qquad PE_{(pos,\,2i+1)} = \cos\!\left(\frac{pos}{10000^{2i/d}}\right). \]
+  <p>A nice property: for any fixed offset k, \( PE_{pos+k} \) is a linear function (a rotation) of \( PE_{pos} \), so relative offsets are learnable in principle.</p>
+  <p><strong>Learned absolute (BERT, GPT-2).</strong> Simply allocate a trainable embedding table of shape (max_len, d_model) and add row <code>pos</code>. Flexible and simple, but positions beyond max_len were never trained, so the model cannot extend its context without fine-tuning. GPT-2's table is (1024, 768).</p>
+  <p><strong>Rotary position embedding, RoPE (2021).</strong> The idea most modern LLMs use. Instead of adding anything to embeddings, rotate the query and key vectors inside each attention layer by an angle proportional to their position. Treat each consecutive pair of dimensions as a 2-D point. At position m, rotate pair i by angle \( m\theta_i \), where \( \theta_i = \text{base}^{-2i/d} \). In 2-D with one frequency θ = 1 radian: a query (1, 0) at position 1 becomes (cos 1, sin 1) = (0.540, 0.841); a key (1, 0) at position 3 becomes (cos 3, sin 3) = (−0.990, 0.141). Their dot product is cos(3 − 1) = cos 2 = −0.416. Move both forward by 10 positions (11 and 13): the dot product is still cos 2. The score depends only on the <em>relative</em> offset.</p>
+  \[ \text{RoPE}(x, m)_{[2i,\,2i+1]} = \begin{pmatrix} \cos m\theta_i &amp; -\sin m\theta_i \\ \sin m\theta_i &amp; \cos m\theta_i \end{pmatrix} \begin{pmatrix} x_{2i} \\ x_{2i+1} \end{pmatrix}, \qquad \langle \text{RoPE}(q, m), \text{RoPE}(k, n) \rangle = g(q, k, m - n). \]
+  <p>Our NumPy check with random 8-dimensional q and k gives a score of −0.108737 at positions (5, 3) and exactly the same at (12, 10). Because rotations preserve length, RoPE does not distort vector norms; because it acts only on q and k, values are untouched. Long-context variants (position interpolation, NTK-aware scaling, YaRN) work by changing the rotation frequencies, and Llama 3 raised the base from 10,000 to 500,000 to slow the rotations for longer contexts. <span class="tag version">Version-sensitive · checked Nov 2026</span></p>
+  <p><strong>ALiBi</strong> (attention with linear biases) is a fourth option: add a penalty to each score proportional to distance, with a different slope per head. It is simple and extrapolates to longer inputs, and appears in some model families (BLOOM, MPT).</p>
+
+  <h3>3.9 The transformer block: residuals, normalisation, feed-forward</h3>
+  <p>A transformer is a stack of identical <em>blocks</em>. Each block has two sub-layers, attention (tokens exchange information) and a feed-forward network (each token processes what it gathered, independently). Two plumbing ideas make deep stacks trainable.</p>
+  <p><strong>Residual connections.</strong> Each sub-layer computes a <em>change</em> that is added to its input: \( x \leftarrow x + f(x) \). The running vector x is called the <em>residual stream</em>; every layer reads from it and writes an update into it. The gradient of \( x + f(x) \) with respect to x is \( I + \partial f / \partial x \), so even if f's gradient is tiny, an identity path carries the signal from the loss back to the first layer. Without residuals, 32 layers of multiplied Jacobians tend to vanish or explode.</p>
+  <p><strong>Layer normalisation.</strong> Normalise each token's vector to zero mean and unit variance across its features, then apply a learned scale γ and shift β. Example: x = (1, 2, 3, 6) has mean 3 and variance (4 + 1 + 0 + 9) / 4 = 3.5, standard deviation 1.871, so the normalised vector is (−1.069, −0.535, 0, 1.604). <strong>RMSNorm</strong>, used by Llama-family models, skips the mean subtraction and the shift: divide by the root mean square, \( \sqrt{(1 + 4 + 9 + 36)/4} = 3.536 \), giving (0.283, 0.566, 0.849, 1.697). It is cheaper and works as well in practice.</p>
+  \[ \operatorname{LayerNorm}(x) = \gamma \odot \frac{x - \mu}{\sqrt{\sigma^2 + \epsilon}} + \beta, \qquad \operatorname{RMSNorm}(x) = \gamma \odot \frac{x}{\sqrt{\frac{1}{d}\sum_i x_i^2 + \epsilon}}. \]
+  <p>Unlike batch normalisation, which averages over the batch dimension, layer normalisation works per token, so it behaves identically at batch size 1 and with variable-length sequences: exactly what inference needs.</p>
+  <p><strong>Post-norm versus pre-norm.</strong> The original transformer normalised <em>after</em> adding the residual: \( x \leftarrow \operatorname{LN}(x + f(x)) \). That places a normalisation on the main residual path, and deep post-norm stacks need careful learning-rate warmup to train at all. Almost every modern LLM uses <strong>pre-norm</strong>: \( x \leftarrow x + f(\operatorname{LN}(x)) \). The residual stream is never normalised on its way through, so the identity gradient path is clean; a final norm is applied once before the output head. Xiong et al. (2020) analysed this and showed pre-norm trains stably with far less warmup.</p>
+  <p><strong>The feed-forward network (FFN).</strong> Applied to each position independently: expand to a wider hidden size, apply a non-linearity, project back. Classic form with GELU and expansion 4: d_model 768 → 3072 → 768. It holds two-thirds of a block's parameters and is often described as the model's key-value memory of facts. <strong>SwiGLU</strong> (Shazeer, 2020) adds a gate: two parallel projections, one passed through SiLU (\( x \cdot \sigma(x) \)), multiplied element-wise, then projected down.</p>
+  \[ \operatorname{FFN}_{\text{GELU}}(x) = W_2\,\operatorname{GELU}(W_1 x), \qquad \operatorname{FFN}_{\text{SwiGLU}}(x) = W_{\text{down}}\big(\operatorname{SiLU}(W_{\text{gate}} x) \odot W_{\text{up}} x\big). \]
+  <p>Numeric intuition for the gate: if \( W_{\text{gate}}x = (2, -3) \) and \( W_{\text{up}}x = (5, 5) \), SiLU gives (2 × 0.881, −3 × 0.047) = (1.762, −0.142), and the gated hidden vector is (8.81, −0.71): the gate lets the first feature through and nearly closes the second, a learned, input-dependent switch. Because SwiGLU has three matrices instead of two, the hidden size is usually set to about \( \tfrac{8}{3} d_{\text{model}} \) to keep the parameter count equal to a 4× GELU MLP (Llama 3 8B: d_model 4096, FFN hidden 14,336).</p>
+
+  <h3>3.10 Causal masking</h3>
+  <p>A language model is trained to predict token t+1 from tokens 1..t. If position t could attend to position t+1, it would simply copy the answer. The <strong>causal mask</strong> forbids it: before softmax, set the score for every key position j &gt; i to −∞. Since \( e^{-\infty} = 0 \), those positions receive exactly zero weight. Applied to our 3-token example, the real weights become:</p>
+  <pre class="ascii">
+causal weights:
+ [[1.    0.    0.   ]      token 1 can only see itself
+  [0.33  0.67  0.   ]      token 2 renormalises over tokens 1-2
+  [0.248 0.248 0.503]]     token 3 sees everything (unchanged)
+  </pre>
+  \[ \operatorname{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}} + M\right), \qquad M_{ij} = \begin{cases} 0 &amp; j \le i \\ -\infty &amp; j &gt; i \end{cases}. \]
+  <p>The mask is what makes decoder-only training efficient: one forward pass over a 4,096-token sequence yields 4,096 next-token predictions, each correctly blind to its future, all computed in parallel. This trick, often called <em>teacher forcing</em>, is impossible with an RNN, which must process positions in order. The same mechanism handles <strong>padding masks</strong> (hide pad tokens in a batch of unequal lengths) and document masks (prevent attention across packed, unrelated documents).</p>
+  <div class="callout warn"><p class="callout-title">Practical detail</p><p>Implementations rarely use true −∞ in half precision: a row that is fully masked would produce 0/0 = NaN. Libraries use a large negative finite number (for FP16, about −65,504 is the minimum) or handle fully masked rows explicitly. If you see NaNs only on padded batches, suspect a fully masked row.</p></div>
+
+  <h3>3.11 Three families: encoder-only, decoder-only, encoder-decoder</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Family</th><th>Attention pattern</th><th>Pretraining objective</th><th>Examples</th><th>Best at</th></tr></thead>
+    <tbody>
+      <tr><td>Encoder-only</td><td>Bidirectional self-attention: every token sees every token</td><td>Masked language modelling: hide ~15% of tokens, predict them</td><td>BERT, RoBERTa, DeBERTa, ModernBERT, most sentence-embedding models</td><td>Classification, NER, embeddings, reranking: understanding a whole input</td></tr>
+      <tr><td>Decoder-only</td><td>Causal self-attention</td><td>Next-token prediction</td><td>GPT family, Llama, Mistral, Qwen, Claude-class chat models (architecture details of closed models are not public)</td><td>Generation, and, at scale, almost everything via prompting</td></tr>
+      <tr><td>Encoder-decoder</td><td>Bidirectional encoder + causal decoder with cross-attention to encoder outputs</td><td>Span corruption (T5), denoising (BART)</td><td>T5, BART, Whisper (speech), many translation systems</td><td>Input-to-output transformation where the input is fully known: translation, summarisation, speech-to-text</td></tr>
+    </tbody>
+  </table></div>
+  <p>Why did decoder-only win for general LLMs? One objective over raw text, no need to decide what is "input" and "output", a single stack that is simple to scale and serve, and the KV cache makes generation efficient. Encoders remain the right tool when you need a fixed vector for a whole input and do not need to generate: they see both directions of context, which is strictly more information per token. <span class="tag opinion">Opinion</span></p>
+
+  <h3>3.12 Embeddings: from word2vec to contrastive sentence models</h3>
+  <p><strong>The embedding table.</strong> A token ID is an integer, say 3,817. A one-hot vector of vocabulary size V = 50,257 multiplied by a matrix \( E \in \mathbb{R}^{V \times d} \) selects row 3,817. That is all an embedding layer is: a learned lookup table, implemented as indexing rather than multiplication. GPT-2's table is 50,257 × 768 = 38.6 million parameters, about a third of the small model.</p>
+  <p><strong>word2vec (2013): meaning from context.</strong> The distributional hypothesis says words that appear in similar contexts have similar meanings. Skip-gram turns that into a training task: given a centre word, predict the words within a window around it. Each word has an input vector \( v_w \) and an output vector \( u_w \). With <em>negative sampling</em>, the model learns to give a high score \( \sigma(u_o \cdot v_c) \) to real (centre, context) pairs and a low score to k random "negative" words. Numeric example: real pair score \( u_o \cdot v_c = 2 \) gives \( \sigma(2) = 0.881 \), log 0.881 = −0.127; one negative with \( u_k \cdot v_c = 1 \) gives \( \sigma(-1) = 0.269 \), log = −1.313; the loss is 0.127 + 1.313 = 1.44, and the gradient pushes the negative's score down.</p>
+  \[ \mathcal{L}_{\text{SGNS}} = -\log \sigma(u_o^\top v_c) - \sum_{k=1}^{K} \log \sigma(-u_{k}^\top v_c). \]
+  <p>The result is one static vector per word in which directions carry meaning (gender, tense, country-capital). The limitation is <em>static</em>: "bank" has one vector whether it is a river bank or an investment bank.</p>
+  <p><strong>Contextual embeddings (2018 onward).</strong> In a transformer, each layer's output for a token depends on the whole sentence, so the hidden state for "bank" differs between the two sentences. These are <em>contextual</em> embeddings. They are what makes BERT fine-tuning so effective, but a raw BERT output is a per-token vector, not a sentence vector, and averaging raw BERT outputs makes a poor semantic-search embedding: unrelated sentences often score cosine 0.8 or more because the vectors occupy a narrow cone. The model was never trained to make cosine similarity meaningful.</p>
+  <p><strong>Sentence embeddings.</strong> Sentence-BERT (2019) fixed this by fine-tuning a BERT encoder in a <em>siamese</em> setup: encode two sentences separately with the same network, mean-pool token outputs into one vector each, and train so that cosine similarity tracks human similarity labels. Because each text is encoded independently, you can pre-compute document vectors once and compare a query to millions of them with a vector index. Its alternative, the <em>cross-encoder</em>, feeds query and document together into one BERT and outputs a relevance score: more accurate, because tokens of both texts attend to each other, but it must run once per (query, document) pair, so it is used to rerank the top 50–100 candidates (<a href="p8-04-rag-retrieval.html">Chapter 8.4</a>).</p>
+  <p><strong>Contrastive learning: InfoNCE.</strong> Modern embedding models (E5, BGE, GTE, OpenAI and Cohere embedding APIs, CLIP for images) are trained contrastively. Take a batch of N (query, positive document) pairs. Compute the N × N matrix of cosine similarities between every query and every document. The diagonal holds the true pairs; every off-diagonal entry is an "in-batch negative". Apply softmax along each row with a temperature τ and use cross-entropy with the diagonal as the label. Example with N = 3 and similarity matrix</p>
+  \[ S = \begin{pmatrix} 0.9 &amp; 0.2 &amp; 0.1 \\ 0.3 &amp; 0.8 &amp; 0.4 \\ 0.1 &amp; 0.5 &amp; 0.6 \end{pmatrix}. \]
+  <p>With τ = 1 the probabilities assigned to the correct document are only (0.514, 0.439, 0.398) and the loss is 0.803: similarities between −1 and 1 make for a very flat softmax. With τ = 0.1 the logits are multiplied by 10, the probabilities become (0.999, 0.976, 0.727), and the loss falls to 0.115. Row 3 is still the weakest because its positive (0.6) is close to a negative (0.5): the gradient concentrates exactly there. That is why the temperature matters so much, and why mining <em>hard negatives</em> (documents that look relevant but are not) improves embedding models.</p>
+  \[ \mathcal{L}_{\text{InfoNCE}} = -\frac{1}{N}\sum_{i=1}^{N} \log \frac{\exp(\operatorname{sim}(q_i, d_i)/\tau)}{\sum_{j=1}^{N} \exp(\operatorname{sim}(q_i, d_j)/\tau)}. \]
+  <p>Bigger batches mean more negatives per example and usually better embeddings, which is one reason embedding training is batch-size hungry. <strong>Matryoshka representation learning</strong> additionally trains the first 64, 128, 256... dimensions to be useful on their own, so you can truncate a 1,024-dimension vector to 256 to cut index memory by 4× at a modest quality cost.</p>
+</section>
+
+<section id="internals">
+  <h2>4. Internal Working: One Forward Pass, Training and Inference</h2>
+
+  <h3>4.1 A decoder-only forward pass, shape by shape</h3>
+  <p>Take a Llama-3-8B-shaped model <span class="tag version">Version-sensitive · checked Nov 2026</span>: vocabulary V = 128,256, d_model = 4,096, 32 layers, 32 query heads of size 128, 8 key/value heads, SwiGLU hidden 14,336. Feed a batch of B = 1 prompt of T = 6 tokens.</p>
+  <ol>
+    <li><strong>Tokenise.</strong> Text → integer IDs, shape (1, 6). (Tokenisation is covered in <a href="p8-01-llm-foundations.html">Chapter 8.1</a>.)</li>
+    <li><strong>Embed.</strong> Index the (128,256 × 4,096) table: x has shape (1, 6, 4096). No positional vector is added; RoPE is applied inside attention.</li>
+    <li><strong>For each of 32 blocks:</strong>
+      <ol>
+        <li>h = RMSNorm(x): (1, 6, 4096).</li>
+        <li>q = h W_Q: (1, 6, 4096) → view (1, 6, 32, 128) → transpose (1, 32, 6, 128). k = h W_K and v = h W_V: (1, 6, 1024) → (1, 8, 6, 128). The K/V projections are 4× smaller because there are only 8 KV heads (GQA, §4.5).</li>
+        <li>Rotate q and k with RoPE according to positions 0..5.</li>
+        <li>Each group of 4 query heads shares one KV head. Scores: (1, 32, 6, 6). Add the causal mask, softmax, multiply by v: (1, 32, 6, 128).</li>
+        <li>Merge heads: (1, 6, 4096); output projection W_O (4096 × 4096); add to x (residual).</li>
+        <li>h = RMSNorm(x); SwiGLU: gate and up projections to (1, 6, 14336), multiply, down projection to (1, 6, 4096); add to x.</li>
+      </ol>
+    </li>
+    <li><strong>Final norm and LM head.</strong> RMSNorm, then multiply by a (4096 × 128,256) matrix: logits of shape (1, 6, 128256). Row t is the unnormalised score of every vocabulary token as the token at position t+1.</li>
+  </ol>
+  <p>During training all 6 rows are used, each compared with the true next token via cross-entropy. During generation only the last row matters: softmax it, sample a token (<a href="p8-01-llm-foundations.html">Chapter 8.1</a> covers temperature and top-p), append, repeat.</p>
+
+  <h3>4.2 Training: next-token prediction in parallel</h3>
+  <p>Training data is a long stream of token IDs. Cut a window of T + 1 tokens; inputs are the first T, targets are the last T (the same window shifted by one). For the text "to be or" tokenised as characters, the input "to be o" and target "o be or" line up so that position 0 ('t') must predict 'o', position 1 ('o') must predict ' ', and so on. One forward pass gives T predictions; the loss is their mean cross-entropy. With the causal mask, no position can cheat. The backward pass computes gradients of every weight matrix, including \( W_Q, W_K, W_V, W_O \), which is how the model learns what to ask, advertise and copy. The loss for a uniformly random model over V tokens is ln V; for our 25-character toy vocabulary, ln 25 = 3.22, which is roughly where the training run in §7 starts.</p>
+
+  <h3>4.3 Inference: prefill, decode and the KV cache</h3>
+  <p>Generation has two phases with very different hardware behaviour.</p>
+  <p><strong>Prefill.</strong> The whole prompt (say 2,000 tokens) is processed in one forward pass, exactly like training. Thousands of tokens share each weight read, so the matrix multiplications are large and the GPU is compute-bound. This phase determines <em>time to first token</em>.</p>
+  <p><strong>Decode.</strong> Each new token needs its own forward pass. Naively, step 2,001 would recompute keys and values for all 2,000 previous tokens, wasting work. But in a causal model, the keys and values of past tokens never change (they cannot see the future). So we store them: the <strong>KV cache</strong>. At each decode step we compute q, k, v for the one new token only (shape (B, h, 1, d_head)), append the new k and v to the cache, and attend the single query over all cached keys. Compute per step drops from quadratic to linear in context length.</p>
+  <p>The price is memory. Per token, the cache holds one key and one value vector per layer per KV head:</p>
+  \[ \text{KV bytes per token} = 2 \times n_{\text{layers}} \times n_{\text{kv heads}} \times d_{\text{head}} \times \text{bytes per element}. \]
+  <p>For a Llama-3-70B-shaped model (80 layers, 8 KV heads, d_head 128, BF16 = 2 bytes): 2 × 80 × 8 × 128 × 2 = 327,680 bytes, 320 KiB per token. An 8,192-token conversation needs 2.5 GiB of cache; 32 such concurrent users need 80 GiB, more than the 70 GB or so of BF16 weights after they are sharded. Had the model used full multi-head attention with 64 KV heads, it would be 2.5 MiB per token and 20 GiB per 8k conversation. Decode reads the entire cache and all weights for every generated token while doing very little arithmetic per byte, so it is <strong>memory-bandwidth-bound</strong>; <a href="p7-04-gpu-training-evaluation.html">Chapter 7.4</a> quantifies this with the roofline model.</p>
+
+  <h3>4.4 FlashAttention: the same maths with fewer memory trips</h3>
+  <p>The naive implementation materialises the full score matrix S = QKᵀ in GPU main memory (HBM), reads it back for softmax, writes the probabilities P, then reads P again to multiply by V. For T = 8,192 and 32 heads, S alone is 32 × 8,192² × 2 bytes = 4.3 GB <em>per layer per sequence</em>. The arithmetic is cheap; the memory traffic dominates.</p>
+  <p>FlashAttention (Dao et al., 2022) never materialises S. It splits Q into blocks of rows and K, V into blocks of columns sized to fit in on-chip SRAM, and for each query block streams through the key/value blocks, keeping a running result. The obstacle is softmax: its denominator needs <em>all</em> scores in a row. The solution is the <strong>online softmax</strong>: keep a running maximum m, a running denominator l, and a running weighted output o; when a new block reveals a larger maximum, rescale what you have.</p>
+  <p>Numeric check, one row with scores split into two blocks [1, 2] and [3, 0]. Block 1: m = 2, l = e<sup>1−2</sup> + e<sup>2−2</sup> = 0.368 + 1 = 1.368. Block 2 has max 3 &gt; 2, so rescale the old denominator by e<sup>2−3</sup> = 0.368: l = 1.368 × 0.368 + e<sup>3−3</sup> + e<sup>0−3</sup> = 0.503 + 1 + 0.050 = 1.553, m = 3. Direct computation: e<sup>−2</sup> + e<sup>−1</sup> + e<sup>0</sup> + e<sup>−3</sup> = 0.135 + 0.368 + 1 + 0.050 = 1.553. Identical. The same rescaling is applied to the partial output o.</p>
+  \[ m^{(j)} = \max\!\big(m^{(j-1)}, \max_k s_k^{(j)}\big), \quad l^{(j)} = e^{m^{(j-1)} - m^{(j)}}\, l^{(j-1)} + \sum_k e^{s_k^{(j)} - m^{(j)}}, \quad o^{(j)} = e^{m^{(j-1)} - m^{(j)}}\, o^{(j-1)} + \sum_k e^{s_k^{(j)} - m^{(j)}}\, v_k. \]
+  <p>At the end, output = o / l. The result is <em>exact</em>, not an approximation. Memory for attention drops from O(T²) to O(T), and the backward pass recomputes S block by block rather than storing it (trading cheap FLOPs for expensive memory). In PyTorch you get this by calling <code>F.scaled_dot_product_attention</code>, which picks a FlashAttention or memory-efficient kernel when the inputs allow. <span class="tag version">Version-sensitive · checked Nov 2026</span></p>
+
+  <h3>4.5 MQA and GQA: shrinking the KV cache</h3>
+  <p>In standard multi-head attention (MHA) every query head has its own key and value head. <strong>Multi-query attention</strong> (MQA, Shazeer 2019) shares a single K/V head among all query heads: the cache shrinks by a factor of h (32× for 32 heads), at some quality cost. <strong>Grouped-query attention</strong> (GQA, Ainslie et al. 2023) is the middle ground: G groups of query heads, each group sharing one K/V head. Llama 3 8B uses 32 query heads and 8 KV heads, so the cache is 4× smaller than MHA. The GQA paper reports quality close to MHA with speed close to MQA, and showed that existing MHA checkpoints can be "uptrained" into GQA with a small fraction of the original compute.</p>
+  <pre class="ascii">
+ MHA  (h=8, kv=8)   Q: 1 2 3 4 5 6 7 8     K/V: 1 2 3 4 5 6 7 8
+ GQA  (h=8, kv=2)   Q: 1 2 3 4 | 5 6 7 8   K/V:    A    |    B
+ MQA  (h=8, kv=1)   Q: 1 2 3 4 5 6 7 8     K/V:        A
+  </pre>
+  <p>Implementation is a broadcast: reshape queries to (B, kv_heads, group, T, d_head) and keys to (B, kv_heads, 1, T, d_head), or simply <code>repeat_interleave</code> K and V along the head axis before attention (simple, but it materialises copies; fused kernels avoid that).</p>
+
+  <h3>4.6 Other efficiency ideas, briefly</h3>
+  <ul>
+    <li><strong>PagedAttention</strong> (vLLM): store the KV cache in fixed-size blocks with a per-sequence block table, like OS virtual memory, eliminating fragmentation from reserving max-length buffers and letting sequences share prefix blocks.</li>
+    <li><strong>Sliding-window / local attention</strong>: each token attends only to the last w tokens (Mistral 7B used w = 4,096); cost O(T·w). Stacked layers still propagate information further than w.</li>
+    <li><strong>Sparse patterns</strong> (Longformer, BigBird): local windows plus a few global tokens.</li>
+    <li><strong>Linear attention and state-space models</strong> (Performer, Mamba, RWKV): replace softmax attention with forms whose cost is linear in T, often with a recurrent inference mode and constant memory. Hybrids interleaving a few attention layers with these layers are an active area. <span class="tag opinion">Opinion</span>: for exact recall over long contexts, full attention remains the safest default.</li>
+    <li><strong>Multi-head latent attention</strong> (DeepSeek-V2/V3): compress keys and values into a low-rank latent vector that is cached instead of full K/V.</li>
+    <li><strong>Speculative decoding and prefix caching</strong> are inference-server optimisations covered in <a href="p10-03-ai-infrastructure-gpus.html">Chapter 10.3</a>.</li>
+  </ul>
+</section>
+
+<section id="architecture">
+  <h2>5. Architecture: Diagrams and an Interactive Heatmap</h2>
+
+  <figure class="diagram">
+<pre class="mermaid">
+flowchart TB
+  IN["token ids (B, T)"] --&gt; EMB["embedding table V x d"]
+  EMB --&gt; X0["residual stream x (B, T, d)"]
+  X0 --&gt; N1["RMSNorm"]
+  N1 --&gt; ATT["causal multi-head attention with RoPE and GQA"]
+  ATT --&gt; ADD1(("+"))
+  X0 --&gt; ADD1
+  ADD1 --&gt; N2["RMSNorm"]
+  N2 --&gt; FFN["SwiGLU feed-forward d to 8d/3 to d"]
+  FFN --&gt; ADD2(("+"))
+  ADD1 --&gt; ADD2
+  ADD2 --&gt; REP["repeat for L blocks"]
+  REP --&gt; NF["final RMSNorm"]
+  NF --&gt; HEAD["LM head d x V"]
+  HEAD --&gt; OUT["logits (B, T, V)"]
+</pre>
+  <figcaption>Figure 7.3.1 — A modern pre-norm decoder-only transformer block (Llama-style).</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> the vertical spine is the residual stream, a (B, T, d) tensor that flows through every block. Each sub-layer reads a <em>normalised copy</em> of the stream and writes its result back by addition (the circles). Notice that nothing normalises the spine itself until the very end: that is the pre-norm design that keeps gradients healthy in deep stacks. Attention is the only place where positions exchange information; RMSNorm and SwiGLU act on each token independently. The LM head is often tied to the embedding table (same weights, transposed), saving V × d parameters.</p>
+
+  <figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  subgraph ENC["Encoder-only (BERT)"]
+    E1["all tokens"] --&gt; E2["bidirectional self-attention x L"] --&gt; E3["vector per token or pooled vector"]
+  end
+  subgraph DEC["Decoder-only (GPT, Llama)"]
+    D1["prefix tokens"] --&gt; D2["causal self-attention x L"] --&gt; D3["next-token distribution"]
+  end
+  subgraph ED["Encoder-decoder (T5, Whisper)"]
+    S1["source"] --&gt; S2["bidirectional encoder"]
+    T1["target so far"] --&gt; T2["causal decoder"]
+    S2 -- "keys and values" --&gt; T2
+    T2 --&gt; T3["next target token"]
+  end
+</pre>
+  <figcaption>Figure 7.3.2 — The three transformer families and where information may flow.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> the families differ only in masks and wiring, not in the block itself. The encoder lets every token see the whole input, so it produces rich representations but cannot generate autoregressively. The decoder sees only the past, so it can generate. The encoder-decoder combines them: the decoder's cross-attention takes queries from the target side and keys/values from the encoder's final output, which is computed once per input.</p>
+
+  <figure class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  participant C as Client
+  participant E as InferenceEngine
+  participant KV as KVCache
+  C-&gt;&gt;E: prompt of 2000 tokens
+  E-&gt;&gt;E: prefill forward pass over all 2000 tokens
+  E-&gt;&gt;KV: store K and V for 2000 positions in every layer
+  E--&gt;&gt;C: first token
+  loop each new token
+    E-&gt;&gt;E: compute q k v for one token only
+    E-&gt;&gt;KV: append new k and v
+    KV--&gt;&gt;E: all cached keys and values
+    E-&gt;&gt;E: one query attends over cache then FFN and LM head
+    E--&gt;&gt;C: streamed token
+  end
+  E-&gt;&gt;KV: free blocks when the sequence finishes
+</pre>
+  <figcaption>Figure 7.3.3 — Prefill and decode with a KV cache.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> prefill is one large, parallel, compute-heavy pass that fills the cache and produces the first token. Each decode iteration is a small pass that adds exactly one row per layer to the cache and reads all of it back. That asymmetry explains why inference servers schedule prefill and decode differently, why time-to-first-token grows with prompt length while time-per-output-token grows with total context, and why cache memory, not FLOPs, usually caps how many users a GPU can serve concurrently.</p>
+
+  <figure class="diagram">
+    <div class="widget" data-widget="attention"></div>
+    <figcaption>Figure 7.3.4 — Interactive scaled dot-product self-attention heatmap over a sentence.</figcaption>
+  </figure>
+  <p><strong>What to try:</strong> each row of the heatmap is one query token's softmax distribution over key tokens, so every row sums to 1. Change the sentence and watch which tokens attract weight. Where the widget offers a temperature or scaling control, raise it to see rows flatten toward uniform averaging and lower it to watch them collapse to a near one-hot "hard lookup": the same effect §3.5 measured when the \( \sqrt{d_k} \) scale is removed. If a causal option is available, toggle it and confirm that the upper triangle goes to zero and each row renormalises over its past only, as in the 3-token example of §3.10.</p>
+</section>
+
+<section id="math">
+  <h2>6. The Mathematics: Parameters, FLOPs, Memory and Gradients</h2>
+
+  <h3>6.1 Counting parameters</h3>
+  <p>Start with GPT-2 small, whose published size is 124M: d = 768, 12 layers, vocabulary 50,257, context 1,024, GELU MLP with 4× expansion, biases and LayerNorm. Per block:</p>
+  <ul>
+    <li>Attention: fused QKV projection 768 × 2,304 + 2,304 bias = 1,771,776; output projection 768 × 768 + 768 = 590,592.</li>
+    <li>MLP: 768 × 3,072 + 3,072 = 2,362,368; 3,072 × 768 + 768 = 2,360,064.</li>
+    <li>Two LayerNorms: 2 × (768 + 768) = 3,072.</li>
+  </ul>
+  <p>That is 7,087,872 per block, 85,054,464 for 12 blocks. Add token embeddings 50,257 × 768 = 38,597,376, position embeddings 1,024 × 768 = 786,432, and the final LayerNorm 1,536: total 124,439,808. The LM head is tied to the token embedding, so it adds nothing. Ignoring biases and norms, the per-block count is the famous rule:</p>
+  \[ N_{\text{block}} \approx \underbrace{4d^2}_{Q,K,V,O} + \underbrace{8d^2}_{\text{MLP } d \to 4d \to d} = 12 d^2, \qquad N \approx 12\, L\, d^2 + V d. \]
+  <p>Check: 12 × 12 × 768² = 84.9M. With GQA and SwiGLU the constants change (Llama 3 8B: attention 4096² × (2 + 2 × 8/32) = 2.5 × 4096² ≈ 42M, SwiGLU 3 × 4096 × 14,336 ≈ 176M, so ≈ 218M per block, × 32 ≈ 7.0B, plus two untied 128,256 × 4,096 embedding/head matrices ≈ 1.05B, total ≈ 8.0B).</p>
+
+  <h3>6.2 Counting FLOPs</h3>
+  <p>A matrix-vector product with an m × n weight costs about 2mn FLOPs (one multiply, one add per weight). So a forward pass costs about <strong>2 FLOPs per parameter per token</strong> for all the projection and MLP work. The attention scores add work that does not correspond to parameters: per token per layer, the query is dotted with T keys (2·T·d FLOPs) and the weights multiply T values (another 2·T·d).</p>
+  \[ C_{\text{forward}} \approx 2N + 4\,L\,T\,d \ \text{ FLOPs per token (non-causal)}, \qquad C_{\text{train}} \approx 3 \times C_{\text{forward}} \approx 6N \text{ per token when } T \ll 6d. \]
+  <p>Put plainly: the backward pass costs about twice the forward pass (gradients with respect to both activations and weights), giving the 6N rule used throughout <a href="p7-04-gpu-training-evaluation.html">Chapter 7.4</a>. When is the attention term significant? For Llama 3 8B (L = 32, d = 4,096) at T = 8,192: 4 × 32 × 8,192 × 4,096 ≈ 4.3 GFLOPs per token versus 2N ≈ 16 GFLOPs, so attention is about a fifth of the forward cost (roughly half that with a causal mask, since each query sees on average T/2 keys). At T = 128k it would dominate, which is why long-context training is expensive.</p>
+
+  <h3>6.3 Complexity of attention</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Layer type</th><th>Compute per layer</th><th>Sequential ops</th><th>Max path length</th></tr></thead>
+    <tbody>
+      <tr><td>Self-attention</td><td>O(T² · d)</td><td>O(1)</td><td>O(1)</td></tr>
+      <tr><td>Recurrent (RNN/LSTM)</td><td>O(T · d²)</td><td>O(T)</td><td>O(T)</td></tr>
+      <tr><td>Convolution, kernel k</td><td>O(k · T · d²)</td><td>O(1)</td><td>O(log_k T)</td></tr>
+      <tr><td>Sliding-window attention, window w</td><td>O(T · w · d)</td><td>O(1)</td><td>O(T / w)</td></tr>
+    </tbody>
+  </table></div>
+  <p>Self-attention beats recurrence on compute when T &lt; d (typical for 2017 translation: sentences of ~50 tokens, d = 512), and always wins on parallelism and path length. Its weakness is the T² term: doubling the context quadruples the score work. Memory for the naive score matrix is also O(T²) per head, which FlashAttention reduces to O(T) without changing the compute.</p>
+
+  <h3>6.4 The softmax Jacobian, and why masking and scaling matter for gradients</h3>
+  <p>For p = softmax(z), the derivative of \( p_i \) with respect to \( z_j \) is \( p_i(\delta_{ij} - p_j) \). Intuition: increasing one logit raises its own probability and lowers the others in proportion to their size. Example: p = (0.7, 0.2, 0.1). The diagonal terms are 0.7 × 0.3 = 0.21, 0.2 × 0.8 = 0.16, 0.1 × 0.9 = 0.09; the off-diagonal term for (1, 2) is −0.7 × 0.2 = −0.14. Now take a saturated softmax p = (0.999, 0.0005, 0.0005): every entry of the Jacobian is below 0.001 in magnitude. Gradient through the attention weights all but vanishes, which is the formal version of §3.5's argument.</p>
+  \[ \frac{\partial p_i}{\partial z_j} = p_i(\delta_{ij} - p_j), \qquad J = \operatorname{diag}(p) - p\,p^\top. \]
+  <p>Masked positions have p = 0, so they receive exactly zero gradient, as intended.</p>
+
+  <h3>6.5 Memory of the attention computation</h3>
+  <p>For training, activations dominate memory. A naive attention layer stores the score/probability tensors of shape (B, h, T, T) for the backward pass: with B = 8, h = 32, T = 4,096 in BF16 that is 8 × 32 × 4,096² × 2 bytes = 8.6 GB per layer. FlashAttention stores only the output and the per-row softmax statistics (m and l), i.e. O(B·h·T), a few megabytes. This is the single largest reason that 32k–128k training contexts became practical.</p>
+
+  <h3>6.6 KV cache arithmetic</h3>
+  <p>Combining §4.3 with concurrency gives the formula an inference capacity planner actually uses:</p>
+  \[ M_{\text{KV}} = 2 \cdot L \cdot n_{\text{kv}} \cdot d_{\text{head}} \cdot b \cdot T_{\text{context}} \cdot N_{\text{concurrent}}. \]
+  <p>Worked example <span class="tag illus">Illustrative</span>: Llama-3-8B shape (L = 32, n_kv = 8, d_head = 128) in BF16 (b = 2): 131,072 bytes = 128 KiB per token. On an 80 GB GPU holding 16 GB of weights and reserving ~6 GB for activations and overhead, ~58 GB remains for cache: 58 × 2³⁰ / 131,072 ≈ 475,000 tokens. At an average of 4,000 tokens per conversation that is about 118 concurrent sequences. Quantising the cache to FP8 (b = 1) doubles that.</p>
+
+  <h3>6.7 Embedding similarity and the temperature</h3>
+  <p>For unit vectors, cosine similarity equals the dot product, and squared Euclidean distance is \( \|a - b\|^2 = 2 - 2\cos(a, b) \). So ranking by cosine, by dot product, or by Euclidean distance gives the same order for normalised embeddings, which is why vector databases can use whichever index metric is fastest. In InfoNCE (§3.12), the temperature τ divides similarities in [−1, 1]; with τ = 0.05 (a common value for sentence-embedding training) the logits span [−20, 20], enough dynamic range for the softmax to be sharp. Too small a τ makes the loss focus almost entirely on the hardest negative and can destabilise training; too large a τ gives weak gradients.</p>
+</section>
+
+<section id="code">
+  <h2>7. Code: Attention Three Ways, and a Transformer From Scratch</h2>
+
+  <h3>7.1 Reference implementation in NumPy (executed)</h3>
+  <p>This script reproduces every number in §3: the hand-worked example, the causal mask, the √d_k variance experiment, multi-head shapes, sinusoidal encodings and the RoPE relative-position property. It needs only NumPy (it was run with NumPy 2.5.3).</p>
+  <pre data-file="attn.py"><code class="language-python">import numpy as np
+np.set_printoptions(precision=3, suppress=True)
+
+def softmax(x, axis=-1):
+    x = x - x.max(axis=axis, keepdims=True)   # numerical stability
+    e = np.exp(x)
+    return e / e.sum(axis=axis, keepdims=True)
+
+def attention(Q, K, V, mask=None):
+    d_k = Q.shape[-1]
+    scores = Q @ K.swapaxes(-1, -2) / np.sqrt(d_k)      # (..., n_q, n_k)
+    if mask is not None:
+        scores = np.where(mask, scores, -1e9)
+    weights = softmax(scores, axis=-1)                    # rows sum to 1
+    return weights @ V, weights                           # (..., n_q, d_v)
+
+# --- 1. Hand-sized example: 3 tokens, d_k = d_v = 2 ---
+Q = np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+K = np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+V = np.array([[10.0, 0.0], [0.0, 10.0], [5.0, 5.0]])
+out, w = attention(Q, K, V)
+print("scores/sqrt(dk):\n", Q @ K.T / np.sqrt(2))
+print("weights:\n", w)
+print("output:\n", out)
+
+# --- 2. Causal mask ---
+n = 3
+causal = np.tril(np.ones((n, n), dtype=bool))
+out_c, w_c = attention(Q, K, V, causal)
+print("causal weights:\n", w_c)
+
+# --- 3. Why divide by sqrt(d_k) ---
+rng = np.random.default_rng(0)
+for d in (4, 64, 512):
+    q = rng.standard_normal((10000, d)); k = rng.standard_normal((10000, d))
+    dots = (q * k).sum(-1)
+    print(f"d={d:4d}  var(q.k)={dots.var():8.1f}  var(q.k/sqrt(d))={(dots/np.sqrt(d)).var():.3f}")
+row = rng.standard_normal((1, 8, 512)); keys = rng.standard_normal((1, 8, 512))
+raw = (row[0, :1] @ keys[0].T)
+print("softmax unscaled:", softmax(raw)[0])
+print("softmax scaled:  ", softmax(raw / np.sqrt(512))[0])
+
+# --- 4. Self-attention with projections + multi-head shapes ---
+B, T, d_model, h = 2, 5, 16, 4
+d_head = d_model // h
+X = rng.standard_normal((B, T, d_model))
+Wq, Wk, Wv, Wo = (rng.standard_normal((d_model, d_model)) / np.sqrt(d_model) for _ in range(4))
+def split(x):  # (B,T,d_model) -&gt; (B,h,T,d_head)
+    return x.reshape(B, T, h, d_head).transpose(0, 2, 1, 3)
+q, k, v = split(X @ Wq), split(X @ Wk), split(X @ Wv)
+mask = np.tril(np.ones((T, T), dtype=bool))
+o, att = attention(q, k, v, mask)
+print("q", q.shape, "att", att.shape, "o", o.shape)
+o = o.transpose(0, 2, 1, 3).reshape(B, T, d_model) @ Wo
+print("mha out", o.shape, "row sums", att[0, 0].sum(-1))
+
+# --- 5. Sinusoidal positional encoding ---
+def sinusoidal(T, d):
+    pos = np.arange(T)[:, None]; i = np.arange(d // 2)[None, :]
+    ang = pos / (10000 ** (2 * i / d))
+    pe = np.zeros((T, d)); pe[:, 0::2] = np.sin(ang); pe[:, 1::2] = np.cos(ang)
+    return pe
+pe = sinusoidal(4, 4)
+print("PE(T=4,d=4):\n", pe)
+
+# --- 6. RoPE: relative-position property ---
+def rope(x, pos, base=10000.0):
+    d = x.shape[-1]; i = np.arange(d // 2)
+    theta = pos * base ** (-2 * i / d)
+    x1, x2 = x[0::2], x[1::2]
+    out = np.empty_like(x)
+    out[0::2] = x1 * np.cos(theta) - x2 * np.sin(theta)
+    out[1::2] = x1 * np.sin(theta) + x2 * np.cos(theta)
+    return out
+qv = rng.standard_normal(8); kv = rng.standard_normal(8)
+print("RoPE q.k at (5,3):", round(rope(qv,5) @ rope(kv,3),6), " at (12,10):", round(rope(qv,12) @ rope(kv,10),6))</code></pre>
+  <p>Actual output:</p>
+  <pre><code class="language-plaintext">scores/sqrt(dk):
+ [[0.707 0.    0.707]
+ [0.    0.707 0.707]
+ [0.707 0.707 1.414]]
+weights:
+ [[0.401 0.198 0.401]
+ [0.198 0.401 0.401]
+ [0.248 0.248 0.503]]
+output:
+ [[6.017 3.983]
+ [3.983 6.017]
+ [5.    5.   ]]
+causal weights:
+ [[1.    0.    0.   ]
+ [0.33  0.67  0.   ]
+ [0.248 0.248 0.503]]
+d=   4  var(q.k)=     4.0  var(q.k/sqrt(d))=0.999
+d=  64  var(q.k)=    65.3  var(q.k/sqrt(d))=1.020
+d= 512  var(q.k)=   509.7  var(q.k/sqrt(d))=0.995
+softmax unscaled: [1. 0. 0. 0. 0. 0. 0. 0.]
+softmax scaled:   [0.524 0.303 0.012 0.017 0.017 0.07  0.017 0.04 ]
+q (2, 4, 5, 4) att (2, 4, 5, 5) o (2, 4, 5, 4)
+mha out (2, 5, 16) row sums [1. 1. 1. 1. 1.]
+PE(T=4,d=4):
+ [[ 0.     1.     0.     1.   ]
+ [ 0.841  0.54   0.01   1.   ]
+ [ 0.909 -0.416  0.02   1.   ]
+ [ 0.141 -0.99   0.03   1.   ]]
+RoPE q.k at (5,3): -0.108737  at (12,10): -0.108737</code></pre>
+  <p>Points to notice in the code: <code>softmax</code> subtracts the row maximum before exponentiating (without it, <code>exp(1000)</code> overflows to <code>inf</code> and the result is NaN; the subtraction does not change the answer because it cancels in the ratio). <code>K.swapaxes(-1, -2)</code> transposes only the last two axes, so the same function works for (T, d), (B, T, d) and (B, h, T, d) inputs: the leading axes are treated as a batch. The multi-head split is a reshape plus a transpose, with no data copied until the final <code>reshape</code>.</p>
+
+  <h3>7.2 The same computation in Java and Go (executed)</h3>
+  <p>Writing attention in a language without tensor libraries makes the loops explicit, and is a useful exercise before you trust any framework. Both programs print exactly the NumPy outputs (6.017, 3.983 / 3.983, 6.017 / 5.000, 5.000, and with the causal mask 10.000, 0.000 / 3.302, 6.698 / 5.000, 5.000).</p>
+  <div class="code-tabs">
+    <pre data-lang="Java" data-file="Attention.java"><code class="language-java">// Attention.java - scaled dot-product attention in plain Java 21 (no libraries).
+// Run: java Attention.java
+import java.util.Arrays;
+
+public final class Attention {
+
+    /** out[i][j] = sum_t a[i][t] * b[t][j]  -&gt;  (m x k)(k x n) = (m x n) */
+    static double[][] matmul(double[][] a, double[][] b) {
+        int m = a.length, k = b.length, n = b[0].length;
+        double[][] out = new double[m][n];
+        for (int i = 0; i &lt; m; i++)
+            for (int t = 0; t &lt; k; t++) {
+                double ait = a[i][t];
+                for (int j = 0; j &lt; n; j++) out[i][j] += ait * b[t][j];
+            }
+        return out;
+    }
+
+    static double[][] transpose(double[][] a) {
+        double[][] t = new double[a[0].length][a.length];
+        for (int i = 0; i &lt; a.length; i++)
+            for (int j = 0; j &lt; a[0].length; j++) t[j][i] = a[i][j];
+        return t;
+    }
+
+    /** Row-wise softmax with max-subtraction for numerical stability. */
+    static void softmaxRowsInPlace(double[][] s) {
+        for (double[] row : s) {
+            double max = Arrays.stream(row).max().orElseThrow(), sum = 0;
+            for (int j = 0; j &lt; row.length; j++) { row[j] = Math.exp(row[j] - max); sum += row[j]; }
+            for (int j = 0; j &lt; row.length; j++) row[j] /= sum;
+        }
+    }
+
+    /** softmax(Q K^T / sqrt(d_k) + mask) V ; causal=true hides future positions. */
+    static double[][] attention(double[][] q, double[][] k, double[][] v, boolean causal) {
+        double scale = 1.0 / Math.sqrt(q[0].length);
+        double[][] scores = matmul(q, transpose(k));            // (n_q x n_k)
+        for (int i = 0; i &lt; scores.length; i++)
+            for (int j = 0; j &lt; scores[0].length; j++) {
+                scores[i][j] *= scale;
+                if (causal &amp;&amp; j &gt; i) scores[i][j] = Double.NEGATIVE_INFINITY;
+            }
+        softmaxRowsInPlace(scores);                             // each row sums to 1
+        return matmul(scores, v);                               // (n_q x d_v)
+    }
+
+    public static void main(String[] args) {
+        double[][] q = {{1, 0}, {0, 1}, {1, 1}};
+        double[][] k = {{1, 0}, {0, 1}, {1, 1}};
+        double[][] v = {{10, 0}, {0, 10}, {5, 5}};
+        for (double[] row : attention(q, k, v, false))
+            System.out.printf("[%.3f, %.3f]%n", row[0], row[1]);
+        System.out.println("causal:");
+        for (double[] row : attention(q, k, v, true))
+            System.out.printf("[%.3f, %.3f]%n", row[0], row[1]);
+    }
+}</code></pre>
+    <pre data-lang="Go" data-file="attention.go"><code class="language-go">// attention.go - scaled dot-product attention in Go 1.22+ (standard library only).
+// Run: go run attention.go
+package main
+
+import (
+	"fmt"
+	"math"
+)
+
+type Matrix [][]float64
+
+func matmul(a, b Matrix) Matrix {
+	m, k, n := len(a), len(b), len(b[0])
+	out := make(Matrix, m)
+	for i := range out {
+		out[i] = make([]float64, n)
+		for t := 0; t &lt; k; t++ {
+			for j := 0; j &lt; n; j++ {
+				out[i][j] += a[i][t] * b[t][j]
+			}
+		}
+	}
+	return out
+}
+
+func transpose(a Matrix) Matrix {
+	t := make(Matrix, len(a[0]))
+	for j := range t {
+		t[j] = make([]float64, len(a))
+		for i := range a {
+			t[j][i] = a[i][j]
+		}
+	}
+	return t
+}
+
+// attention computes softmax(Q K^T / sqrt(d_k)) V, optionally with a causal mask.
+func attention(q, k, v Matrix, causal bool) Matrix {
+	scale := 1 / math.Sqrt(float64(len(q[0])))
+	s := matmul(q, transpose(k))
+	for i, row := range s {
+		maxV := math.Inf(-1)
+		for j := range row {
+			row[j] *= scale
+			if causal &amp;&amp; j &gt; i {
+				row[j] = math.Inf(-1)
+			}
+			maxV = math.Max(maxV, row[j])
+		}
+		sum := 0.0
+		for j := range row {
+			row[j] = math.Exp(row[j] - maxV)
+			sum += row[j]
+		}
+		for j := range row {
+			row[j] /= sum
+		}
+	}
+	return matmul(s, v)
+}
+
+func main() {
+	q := Matrix{{1, 0}, {0, 1}, {1, 1}}
+	k := Matrix{{1, 0}, {0, 1}, {1, 1}}
+	v := Matrix{{10, 0}, {0, 10}, {5, 5}}
+	for _, row := range attention(q, k, v, false) {
+		fmt.Printf("[%.3f, %.3f]\n", row[0], row[1])
+	}
+	fmt.Println("causal:")
+	for _, row := range attention(q, k, v, true) {
+		fmt.Printf("[%.3f, %.3f]\n", row[0], row[1])
+	}
+}</code></pre>
+  </div>
+  <p>Notice the loop order in <code>matmul</code>: i, t, j rather than i, j, t. The inner loop walks along a row of <code>b</code> and a row of <code>out</code>, both contiguous in memory, which is markedly faster on the JVM because of cache-line locality. This is a tiny version of the same concern (memory access patterns dominate arithmetic) that motivates FlashAttention. For real inference in Java, you would not hand-roll this: use ONNX Runtime's Java API or DJL, which call optimised native kernels. <span class="tag opinion">Opinion</span></p>
+
+  <h3>7.3 A minimal GPT in PyTorch: RoPE, RMSNorm, SwiGLU, pre-norm, weight tying</h3>
+  <p>This is a complete, trainable decoder-only transformer in about 150 lines, using exactly the components of Figure 7.3.1. Every tensor operation is annotated with its shape. It trains on a repeated snippet of text so it runs in about a minute on a laptop CPU; swap in a real corpus and a larger config to go further (Karpathy's nanoGPT is the natural next step).</p>
+  <div class="callout note"><p class="callout-title">Execution status</p><p>PyTorch could not be installed in the environment where this chapter was written, so this listing was not executed here. It uses only stable <code>torch.nn</code> APIs present throughout PyTorch 2.x and was checked by careful reading against PyTorch 2.10 documentation. Expected behaviour (not a captured output): the loss starts near ln(25) ≈ 3.2 and falls well below 1.0 within 300 steps on this repetitive text, and the sample reproduces fragments of the training snippet. <span class="tag version">Version-sensitive · checked Nov 2026</span></p></div>
+  <pre data-file="mini_gpt.py"><code class="language-python"># mini_gpt.py - a from-scratch decoder-only transformer (GPT-style) in plain PyTorch.
+# Requires: torch&gt;=2.2 (tested API surface: PyTorch 2.x). Runs on CPU in about a minute.
+import math, torch, torch.nn as nn, torch.nn.functional as F
+from dataclasses import dataclass
+
+@dataclass
+class Config:
+    vocab_size: int
+    block_size: int = 64      # max context length T
+    d_model: int = 128        # embedding width
+    n_head: int = 4           # heads; d_head = d_model / n_head = 32
+    n_layer: int = 4
+    dropout: float = 0.1
+
+class RMSNorm(nn.Module):
+    def __init__(self, d, eps=1e-6):
+        super().__init__(); self.eps = eps; self.weight = nn.Parameter(torch.ones(d))
+    def forward(self, x):                                   # x: (B, T, d)
+        return self.weight * x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+
+def rope_cache(T, d_head, base=10000.0):
+    inv_freq = base ** (-torch.arange(0, d_head, 2).float() / d_head)   # (d_head/2,)
+    ang = torch.outer(torch.arange(T).float(), inv_freq)               # (T, d_head/2)
+    return ang.cos(), ang.sin()
+
+def apply_rope(x, cos, sin):                                # x: (B, h, T, d_head)
+    x1, x2 = x[..., 0::2], x[..., 1::2]                     # (B, h, T, d_head/2) each
+    out = torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1)
+    return out.flatten(-2)                                  # back to (B, h, T, d_head)
+
+class CausalSelfAttention(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.h, self.dh = cfg.n_head, cfg.d_model // cfg.n_head
+        self.qkv = nn.Linear(cfg.d_model, 3 * cfg.d_model, bias=False)  # fused W_Q,W_K,W_V
+        self.proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)     # W_O
+        self.drop = nn.Dropout(cfg.dropout)
+        mask = torch.tril(torch.ones(cfg.block_size, cfg.block_size, dtype=torch.bool))
+        self.register_buffer("mask", mask, persistent=False)
+    def forward(self, x, cos, sin):
+        B, T, D = x.shape
+        q, k, v = self.qkv(x).split(D, dim=-1)              # 3 x (B, T, D)
+        q, k, v = (t.view(B, T, self.h, self.dh).transpose(1, 2) for t in (q, k, v))  # (B,h,T,dh)
+        q, k = apply_rope(q, cos[:T], sin[:T]), apply_rope(k, cos[:T], sin[:T])
+        att = (q @ k.transpose(-2, -1)) / math.sqrt(self.dh)            # (B, h, T, T)
+        att = att.masked_fill(~self.mask[:T, :T], float("-inf"))
+        att = self.drop(F.softmax(att, dim=-1))
+        y = att @ v                                                      # (B, h, T, dh)
+        y = y.transpose(1, 2).contiguous().view(B, T, D)                 # (B, T, D)
+        return self.drop(self.proj(y))
+
+class SwiGLU(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        hidden = int(8 * cfg.d_model / 3)                   # keeps params ~ a 4d GELU MLP
+        self.w_gate = nn.Linear(cfg.d_model, hidden, bias=False)
+        self.w_up = nn.Linear(cfg.d_model, hidden, bias=False)
+        self.w_down = nn.Linear(hidden, cfg.d_model, bias=False)
+        self.drop = nn.Dropout(cfg.dropout)
+    def forward(self, x):                                   # (B, T, D) -&gt; (B, T, D)
+        return self.drop(self.w_down(F.silu(self.w_gate(x)) * self.w_up(x)))
+
+class Block(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.n1, self.attn = RMSNorm(cfg.d_model), CausalSelfAttention(cfg)
+        self.n2, self.ffn = RMSNorm(cfg.d_model), SwiGLU(cfg)
+    def forward(self, x, cos, sin):                         # pre-norm residual block
+        x = x + self.attn(self.n1(x), cos, sin)
+        x = x + self.ffn(self.n2(x))
+        return x
+
+class MiniGPT(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self.tok = nn.Embedding(cfg.vocab_size, cfg.d_model)
+        self.blocks = nn.ModuleList(Block(cfg) for _ in range(cfg.n_layer))
+        self.norm = RMSNorm(cfg.d_model)
+        self.head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
+        self.head.weight = self.tok.weight                  # weight tying
+        cos, sin = rope_cache(cfg.block_size, cfg.d_model // cfg.n_head)
+        self.register_buffer("cos", cos, persistent=False)
+        self.register_buffer("sin", sin, persistent=False)
+        self.apply(self._init)
+    def _init(self, m):
+        if isinstance(m, (nn.Linear, nn.Embedding)):
+            nn.init.normal_(m.weight, mean=0.0, std=0.02)
+    def forward(self, idx, targets=None):                   # idx: (B, T) int64
+        x = self.tok(idx)                                   # (B, T, D)
+        for blk in self.blocks:
+            x = blk(x, self.cos, self.sin)
+        logits = self.head(self.norm(x))                    # (B, T, V)
+        loss = None
+        if targets is not None:
+            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
+        return logits, loss
+    @torch.no_grad()
+    def generate(self, idx, max_new_tokens, temperature=1.0):
+        for _ in range(max_new_tokens):
+            ctx = idx[:, -self.cfg.block_size:]             # crop to context window
+            logits, _ = self(ctx)
+            probs = F.softmax(logits[:, -1, :] / temperature, dim=-1)   # (B, V)
+            idx = torch.cat([idx, torch.multinomial(probs, 1)], dim=1)
+        return idx
+
+if __name__ == "__main__":
+    torch.manual_seed(1337)
+    text = ("to be or not to be that is the question whether tis nobler in the mind "
+            "to suffer the slings and arrows of outrageous fortune or to take arms "
+            "against a sea of troubles and by opposing end them ") * 40
+    chars = sorted(set(text)); stoi = {c: i for i, c in enumerate(chars)}
+    data = torch.tensor([stoi[c] for c in text], dtype=torch.long)
+    n = int(0.9 * len(data)); train, val = data[:n], data[n:]
+    cfg = Config(vocab_size=len(chars))
+    model = MiniGPT(cfg)
+    print(f"params: {sum(p.numel() for p in model.parameters()):,}")
+    def batch(split, B=32):
+        d = train if split == "train" else val
+        ix = torch.randint(len(d) - cfg.block_size - 1, (B,))
+        x = torch.stack([d[i:i + cfg.block_size] for i in ix])           # (B, T)
+        y = torch.stack([d[i + 1:i + 1 + cfg.block_size] for i in ix])   # shifted by one
+        return x, y
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=0.1)
+    for step in range(301):
+        x, y = batch("train")
+        _, loss = model(x, y)
+        opt.zero_grad(set_to_none=True); loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        if step % 100 == 0:
+            model.eval()
+            with torch.no_grad():
+                vl = model(*batch("val"))[1].item()
+            model.train()
+            print(f"step {step:3d}  train {loss.item():.3f}  val {vl:.3f}")
+    model.eval()
+    start = torch.tensor([[stoi["t"]]])
+    print(repr("".join(chars[i] for i in model.generate(start, 60, 0.8)[0].tolist())))</code></pre>
+  <p>Walk-through of the design decisions:</p>
+  <ul>
+    <li><strong>Fused QKV.</strong> One <code>nn.Linear(d, 3d)</code> instead of three: one larger matmul is more efficient on GPUs than three small ones. <code>split</code> then views it as Q, K, V.</li>
+    <li><strong>RoPE applied after the head split</strong>, to q and k only, using precomputed cos/sin tables of shape (T, d_head/2) that broadcast over (B, h). The interleaved-pair convention here (dimensions 0,1 form a pair) matches the RoFormer paper; Hugging Face Llama code pairs dimension i with i + d/2 ("rotate half"). Both are valid, but weights trained with one convention will not work with the other: a classic porting bug.</li>
+    <li><strong>The mask is a registered buffer</strong>: it moves with <code>model.to(device)</code> but is not a parameter, so the optimiser ignores it, and <code>persistent=False</code> keeps it out of checkpoints.</li>
+    <li><strong>Dropout</strong> on attention probabilities and sub-layer outputs. Large LLM pretraining runs often set dropout to 0 because they see each token roughly once; small data needs it.</li>
+    <li><strong>Weight tying</strong>: <code>self.head.weight = self.tok.weight</code> makes the output layer reuse the embedding matrix, saving V × d parameters and often improving small models.</li>
+    <li><strong>Initialisation</strong> with standard deviation 0.02, the GPT-2 convention. GPT-2 additionally scales residual-output projections by \( 1/\sqrt{2L} \) so that the residual stream's variance does not grow with depth; add that for deeper models.</li>
+    <li><strong>Gradient clipping at 1.0 and AdamW with weight decay 0.1</strong>: standard transformer hygiene, explained in <a href="p7-04-gpu-training-evaluation.html">Chapter 7.4</a>.</li>
+    <li><strong>No KV cache in <code>generate</code></strong>: it recomputes the whole context each step, which is quadratic but simple. Exercise 4 adds a cache.</li>
+  </ul>
+  <p>To use the fused kernel, replace the four lines from <code>att = (q @ ...</code> to <code>y = att @ v</code> with <code>y = F.scaled_dot_product_attention(q, k, v, is_causal=True, dropout_p=self.drop.p if self.training else 0.0)</code>. On a CUDA GPU with BF16 inputs this dispatches to a FlashAttention-style kernel.</p>
+
+  <h3>7.4 Checking against PyTorch's fused attention, with GQA</h3>
+  <pre data-file="sdpa_check.py"><code class="language-python"># sdpa_check.py - verify our hand-written attention against PyTorch's fused kernel,
+# and show GQA by repeating K/V heads. Requires torch&gt;=2.5 (enable_gqa flag).
+import math, torch, torch.nn.functional as F
+
+torch.manual_seed(0)
+B, Hq, Hkv, T, Dh = 2, 8, 2, 16, 32               # 8 query heads share 2 KV heads (GQA)
+q = torch.randn(B, Hq, T, Dh)
+k = torch.randn(B, Hkv, T, Dh)
+v = torch.randn(B, Hkv, T, Dh)
+
+# Manual: expand each KV head to its group of Hq/Hkv = 4 query heads
+k_rep = k.repeat_interleave(Hq // Hkv, dim=1)     # (B, 8, T, Dh)
+v_rep = v.repeat_interleave(Hq // Hkv, dim=1)
+scores = q @ k_rep.transpose(-2, -1) / math.sqrt(Dh)                 # (B, 8, T, T)
+causal = torch.ones(T, T, dtype=torch.bool).tril()
+scores = scores.masked_fill(~causal, float("-inf"))
+manual = scores.softmax(-1) @ v_rep                                    # (B, 8, T, Dh)
+
+# Fused: FlashAttention / memory-efficient kernel when available (CUDA), math kernel on CPU
+fused = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+print(manual.shape, fused.shape, torch.allclose(manual, fused, atol=1e-5))</code></pre>
+  <p>Expected output (not executed here): <code>torch.Size([2, 8, 16, 32]) torch.Size([2, 8, 16, 32]) True</code>. The <code>enable_gqa</code> argument was added in PyTorch 2.5 <span class="tag version">Version-sensitive · checked Nov 2026</span>; on older versions, pass the repeated <code>k_rep</code>/<code>v_rep</code>. Writing a manual reference and asserting <code>allclose</code> against the optimised path is a habit worth keeping: it is the unit test for every custom attention variant.</p>
+
+  <h3>7.5 Sentence embeddings and a contrastive loss</h3>
+  <pre data-file="embed_demo.py"><code class="language-python"># embed_demo.py - sentence embeddings and a contrastive (InfoNCE) loss.
+# pip install "sentence-transformers&gt;=3" torch
+import torch, torch.nn.functional as F
+from sentence_transformers import SentenceTransformer
+
+model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")   # 384-dim, ~22M params
+docs = ["How do I reset my password?",
+        "Steps to recover a forgotten login credential",
+        "Quarterly revenue grew by 12 percent",
+        "The river bank flooded after the storm"]
+emb = model.encode(docs, normalize_embeddings=True, convert_to_tensor=True)   # (4, 384)
+sim = emb @ emb.T                                                              # cosine, (4, 4)
+print(sim.round(decimals=2))
+# Expect docs 0 and 1 to be the most similar off-diagonal pair even with no shared keywords.
+
+def info_nce(q: torch.Tensor, d: torch.Tensor, tau: float = 0.05) -&gt; torch.Tensor:
+    """q, d: (N, dim) embeddings of N positive pairs. Other rows act as in-batch negatives."""
+    q, d = F.normalize(q, dim=-1), F.normalize(d, dim=-1)
+    logits = q @ d.T / tau                      # (N, N)
+    labels = torch.arange(q.size(0))            # the diagonal is the positive
+    return F.cross_entropy(logits, labels)
+
+S = torch.tensor([[0.9, 0.2, 0.1], [0.3, 0.8, 0.4], [0.1, 0.5, 0.6]])
+for tau in (1.0, 0.1):                          # reproduces the 0.803 and 0.115 of section 3.12
+    print(tau, F.cross_entropy(S / tau, torch.arange(3)).item())</code></pre>
+  <p>The model name refers to a widely used public checkpoint on the Hugging Face Hub (384 dimensions, 6 layers). This listing was not executed here because it downloads weights and needs PyTorch; the InfoNCE values it prints for the toy matrix (0.803 and 0.115) were verified with the equivalent NumPy code. <code>normalize_embeddings=True</code> makes the dot product equal cosine similarity, so the (4, 4) matrix can be read directly. <span class="tag version">Version-sensitive · checked Nov 2026</span></p>
+
+  <h3>7.6 Serving side: top-k semantic search in Java (executed)</h3>
+  <p>Once embeddings exist, retrieval is a dot product and a heap. This is what a vector index computes exactly for small collections and approximates (HNSW, IVF) for large ones.</p>
+  <pre data-file="TopK.java"><code class="language-java">// TopK.java - brute-force semantic search over normalised embeddings (Java 21).
+// In production the vectors come from an embedding endpoint and live in a vector index;
+// this shows the exact computation the index approximates. Run: java TopK.java
+import java.util.*;
+
+public final class TopK {
+    record Doc(String id, float[] vec) {}
+    record Hit(String id, double score) {}
+
+    static float[] normalise(float[] v) {
+        double n = 0; for (float x : v) n += x * x;
+        float inv = (float) (1.0 / Math.sqrt(n));
+        float[] out = new float[v.length];
+        for (int i = 0; i &lt; v.length; i++) out[i] = v[i] * inv;
+        return out;
+    }
+
+    static double dot(float[] a, float[] b) {
+        double s = 0; for (int i = 0; i &lt; a.length; i++) s += a[i] * b[i];
+        return s;                                   // equals cosine for unit vectors
+    }
+
+    /** O(N*d) scan with a size-k min-heap: O(N log k) heap work. */
+    static List&lt;Hit&gt; topK(float[] query, List&lt;Doc&gt; docs, int k) {
+        PriorityQueue&lt;Hit&gt; heap = new PriorityQueue&lt;&gt;(Comparator.comparingDouble(Hit::score));
+        for (Doc d : docs) {
+            heap.offer(new Hit(d.id(), dot(query, d.vec())));
+            if (heap.size() &gt; k) heap.poll();       // evict the current worst
+        }
+        List&lt;Hit&gt; out = new ArrayList&lt;&gt;(heap);
+        out.sort(Comparator.comparingDouble(Hit::score).reversed());
+        return out;
+    }
+
+    public static void main(String[] args) {
+        List&lt;Doc&gt; docs = List.of(
+            new Doc("reset-password", normalise(new float[]{0.9f, 0.1f, 0.0f})),
+            new Doc("recover-login",  normalise(new float[]{0.8f, 0.3f, 0.1f})),
+            new Doc("revenue-q3",     normalise(new float[]{0.0f, 0.2f, 0.9f})));
+        float[] q = normalise(new float[]{1.0f, 0.2f, 0.0f});
+        topK(q, docs, 2).forEach(h -&gt; System.out.printf("%-15s %.3f%n", h.id(), h.score()));
+    }
+}</code></pre>
+  <p>Output: <code>reset-password 0.996</code> then <code>recover-login 0.980</code>. A brute-force scan of 1 million 384-dimensional float vectors is about 384M multiply-adds, tens of milliseconds on a modern CPU core with SIMD: perfectly acceptable for many internal tools before you need a vector database. <span class="tag illus">Illustrative</span></p>
+</section>
+
+<section id="applications">
+  <h2>8. Applications: How Teams Use Attention and Embeddings</h2>
+  <ul>
+    <li><strong>Generative assistants and agents.</strong> Decoder-only LLMs behind chat, code completion and tool-using agents (<a href="p8-06-agents-mcp-security.html">Chapter 8.6</a>). The engineering problems are KV-cache capacity, context-length cost and latency.</li>
+    <li><strong>Semantic search and RAG.</strong> A bi-encoder embeds documents offline and queries online; a cross-encoder reranks the top candidates; an LLM writes the answer. Every stage is a transformer used differently (<a href="p8-04-rag-retrieval.html">Chapter 8.4</a>).</li>
+    <li><strong>Classification and extraction at scale.</strong> Fine-tuned encoder models (BERT-class, 100M–400M parameters) for intent detection, toxicity filtering, PII detection and named-entity recognition, often running on CPUs at thousands of requests per second, far cheaper than calling an LLM per item. <span class="tag opinion">Opinion</span></li>
+    <li><strong>Recommendation.</strong> Sequential recommenders treat a user's interaction history as a token sequence and use self-attention to predict the next item (SASRec, BERT4Rec); two-tower models embed users and items into a shared space for retrieval.</li>
+    <li><strong>Deduplication and clustering.</strong> Near-duplicate detection of tickets, documents or product listings by embedding similarity thresholds.</li>
+    <li><strong>Speech, vision, multimodal.</strong> Whisper (encoder-decoder) for transcription, ViT-based image encoders, and CLIP-style shared image-text embeddings for image search.</li>
+    <li><strong>Code intelligence.</strong> Code embeddings for "find similar function" and repository-aware retrieval feeding coding assistants.</li>
+  </ul>
+</section>
+
+<section id="case-studies">
+  <h2>9. Case Studies</h2>
+  <h3>9.1 Google Search adopts BERT (2019)</h3>
+  <p>Google announced in October 2019 that it was applying BERT models to ranking and featured snippets, describing it as one of the biggest leaps in Search in five years, and illustrating how bidirectional context lets the model understand prepositions such as "to" in "2019 brazil traveler to usa need a visa". The post also notes the use of Cloud TPUs to serve the models. <span class="tag fact">Verified</span> Source: <a href="https://blog.google/products/search/search-language-understanding-bert/">Google, "Understanding searches better than ever before"</a>. Lesson: encoder models delivered value in production years before generative LLMs, precisely where whole-input understanding matters.</p>
+  <h3>9.2 Sentence-BERT makes similarity search feasible</h3>
+  <p>The Sentence-BERT paper reports that finding the most similar pair in a collection of 10,000 sentences with a BERT cross-encoder requires about 50 million inference computations (~65 hours), whereas with SBERT's independently computed embeddings it takes about 5 seconds, while maintaining accuracy. <span class="tag fact">Verified</span> Source: <a href="https://arxiv.org/abs/1908.10084">Reimers &amp; Gurevych, 2019</a>. Lesson: the bi-encoder versus cross-encoder trade-off is a complexity-class decision (O(N) encodings plus cheap comparisons versus O(N²) model calls), not a tuning detail.</p>
+  <h3>9.3 FlashAttention: IO-awareness beats FLOP-counting</h3>
+  <p>The FlashAttention paper reports a 15% end-to-end wall-clock speedup on BERT-large (sequence length 512) versus the MLPerf 1.1 training record, 3× on GPT-2 (sequence length 1K), and 2.4× on long-range arena benchmarks, while computing exact attention, and enables longer contexts because memory becomes linear in sequence length. <span class="tag fact">Verified</span> Source: <a href="https://arxiv.org/abs/2205.14135">Dao et al., 2022</a>. Lesson: on modern accelerators, counting memory traffic predicts performance better than counting FLOPs.</p>
+  <h3>9.4 vLLM and PagedAttention</h3>
+  <p>Kwon et al. observed that existing serving systems wasted much of KV-cache memory through fragmentation and over-reservation, and that managing the cache in pages (as operating systems manage virtual memory) improved throughput of popular LLMs by 2–4× at the same latency compared with prior systems such as FasterTransformer and Orca. <span class="tag fact">Verified</span> Source: <a href="https://arxiv.org/abs/2309.06180">Kwon et al., SOSP 2023</a>. Lesson: once the model is fixed, inference throughput is a memory-management problem, a domain backend engineers already understand.</p>
+  <h3>9.5 Character.AI: attacking the KV cache directly</h3>
+  <p>Character.AI described serving at high volume by shrinking the KV cache: multi-query attention, a hybrid of local (sliding-window) and global attention layers, and sharing KV caches across neighbouring layers, which together they reported reduced KV cache size by more than 20× without regressing quality, plus caching of conversation-history KV state between turns. <span class="tag fact">Verified</span> Source: <a href="https://research.character.ai/optimizing-inference/">Character.AI, "Optimizing AI Inference at Character.AI" (2024)</a>. Lesson: architecture choices made at training time (MQA/GQA, local attention) set the economics of serving.</p>
+  <h3>9.6 Llama 3: the standard recipe at 405B</h3>
+  <p>Meta's Llama 3 paper describes a dense decoder-only transformer with GQA (8 key-value heads), RoPE with base frequency raised to 500,000 to support long contexts, SwiGLU and RMSNorm, scaling to 405B parameters trained on about 15 trillion tokens. <span class="tag fact">Verified</span> Source: <a href="https://arxiv.org/abs/2407.21783">Llama Team, "The Llama 3 Herd of Models", 2024</a>. Lesson: every component in this chapter's minimal GPT is the same component used at frontier scale; what changes is size, data and engineering.</p>
+</section>
+
+<section id="tradeoffs-limits">
+  <h2>10. Advantages and Limitations</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Aspect</th><th>Advantage</th><th>Limitation / operational cost</th></tr></thead>
+    <tbody>
+      <tr><td>Parallelism</td><td>All positions processed at once in training; maps onto large matmuls that GPUs excel at</td><td>Generation is still sequential, one token per forward pass</td></tr>
+      <tr><td>Long-range dependencies</td><td>Path length 1 between any two tokens</td><td>Compute O(T²); quality often degrades for information in the middle of very long contexts</td></tr>
+      <tr><td>Memory</td><td>FlashAttention makes training memory linear in T</td><td>KV cache grows linearly with context × concurrency and dominates inference memory</td></tr>
+      <tr><td>Generality</td><td>Same block for text, code, audio, images, proteins</td><td>Weak inductive bias: needs large data or pretraining; small-data tasks may prefer CNNs or trees</td></tr>
+      <tr><td>Position handling</td><td>RoPE gives relative positions cheaply</td><td>Extrapolation beyond trained length needs tricks (scaling, fine-tuning)</td></tr>
+      <tr><td>Embeddings</td><td>Fixed vectors enable sub-linear retrieval over millions of items</td><td>Single-vector compression loses detail; exact-match terms (IDs, error codes) often better served by BM25</td></tr>
+      <tr><td>Interpretability</td><td>Attention maps are inspectable</td><td>Attention weights are not reliable explanations of model decisions</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section id="tradeoffs">
+  <h2>11. Engineering Trade-offs: Choosing an Architecture and Attention Variant</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Decision</th><th>Option A</th><th>Option B</th><th>Choose A when</th><th>Choose B when</th></tr></thead>
+    <tbody>
+      <tr><td>Model family for a task</td><td>Fine-tuned encoder (BERT-class)</td><td>Prompted decoder LLM</td><td>Fixed label set, high volume, tight latency/cost, labelled data available</td><td>Open-ended output, few labels, task changes often</td></tr>
+      <tr><td>Retrieval scoring</td><td>Bi-encoder embeddings</td><td>Cross-encoder</td><td>First-stage recall over millions of documents</td><td>Reranking top 20–200 candidates where precision matters</td></tr>
+      <tr><td>Attention heads (training a model)</td><td>MHA</td><td>GQA (or MQA)</td><td>Small models, research baselines, training-only use</td><td>Anything served at scale with long contexts: almost always GQA <span class="tag opinion">Opinion</span></td></tr>
+      <tr><td>Normalisation placement</td><td>Post-norm</td><td>Pre-norm</td><td>Reproducing the 2017 or BERT architecture exactly</td><td>New deep models: stabler, less warmup</td></tr>
+      <tr><td>Position encoding</td><td>Learned absolute</td><td>RoPE</td><td>Short fixed-length encoders</td><td>Decoders that may need longer contexts later</td></tr>
+      <tr><td>Embedding dimension</td><td>Small (256–384)</td><td>Large (1024–3072)</td><td>Index RAM and latency dominate, domain is narrow</td><td>Heterogeneous corpora where recall quality is worth the memory; or use Matryoshka truncation to get both</td></tr>
+      <tr><td>Long inputs</td><td>Long-context model, put everything in</td><td>Retrieve relevant chunks (RAG)</td><td>Whole-document reasoning, few requests</td><td>Large corpora, high QPS, cost sensitivity</td></tr>
+    </tbody>
+  </table></div>
+  <figure class="diagram">
+<pre class="mermaid">
+flowchart TD
+  A["Need text understanding or generation?"] --&gt; B{"Must generate free text?"}
+  B -- "yes" --&gt; C["Decoder-only LLM, prompted or fine-tuned"]
+  B -- "no" --&gt; D{"Need a vector for search or clustering?"}
+  D -- "yes" --&gt; E["Contrastively trained bi-encoder, plus cross-encoder rerank if precision matters"]
+  D -- "no" --&gt; F{"Fixed labels and over 1000 labelled examples?"}
+  F -- "yes" --&gt; G["Fine-tune a small encoder"]
+  F -- "no" --&gt; H["Prompt an LLM, then distil into an encoder once volume grows"]
+</pre>
+  <figcaption>Figure 7.3.5 — Choosing a transformer family for a text task.</figcaption>
+  </figure>
+  <p><strong>Reading the diagram:</strong> generation forces a decoder; vectors for retrieval call for a contrastive encoder; classification with enough labels is usually cheapest with a fine-tuned encoder. The last branch is a common production path <span class="tag opinion">Opinion</span>: start with an LLM to ship quickly, log its outputs, and later train a small encoder on those labels to cut cost and latency by orders of magnitude.</p>
+</section>
+
+<section id="mistakes">
+  <h2>12. Common Mistakes and Misconceptions</h2>
+  <ul>
+    <li><strong>"Attention weights explain the prediction."</strong> They show where information was read from in one layer and one head, not what mattered for the output, which passes through many layers, value vectors and MLPs. Jain &amp; Wallace (2019) showed attention distributions can often be changed substantially without changing predictions. Use gradient- or ablation-based attribution for explanations.</li>
+    <li><strong>Forgetting the causal mask</strong> (or using the wrong orientation). Training loss drops suspiciously fast toward zero; generation is garbage. The model learned to copy the next token. Always test that changing a future token leaves earlier outputs unchanged.</li>
+    <li><strong>Mask applied after softmax</strong>, by multiplying probabilities by 0: rows no longer sum to 1, and information still leaks through the normaliser. Mask <em>before</em> softmax with −∞ (or a large negative).</li>
+    <li><strong>Softmax over the wrong axis.</strong> Normalising over queries (axis −2) instead of keys (axis −1) produces plausible-looking but wrong models. Assert that rows sum to 1.</li>
+    <li><strong>Reshaping heads without transposing.</strong> <code>x.view(B, h, T, d_head)</code> directly from (B, T, d) silently scrambles tokens and features. The correct sequence is <code>view(B, T, h, d_head).transpose(1, 2)</code>, and the reverse needs <code>.contiguous()</code> before <code>view</code>.</li>
+    <li><strong>Mixing RoPE conventions</strong> (interleaved pairs versus rotate-half) when porting weights: the model loads, runs and produces nonsense.</li>
+    <li><strong>Comparing embeddings from different models</strong>, or re-embedding queries with an upgraded model while the index holds old vectors. The spaces are unrelated. Version embedding models like database schemas and re-index on change.</li>
+    <li><strong>Raw BERT mean-pooling as a sentence embedding.</strong> Without contrastive fine-tuning, cosine similarities are high and poorly ordered.</li>
+    <li><strong>Ignoring embedding model instructions</strong>, such as the "query: " / "passage: " prefixes some models (E5 family) were trained with; omitting them measurably degrades retrieval.</li>
+    <li><strong>Padding on the wrong side for generation.</strong> Decoder-only batched generation needs left padding (so the last position is a real token) plus an attention mask; right padding makes the model continue from pad tokens.</li>
+    <li><strong>Assuming context length is free.</strong> A 128k-token prompt costs prefill compute roughly proportional to its length plus a quadratic attention term, and occupies KV cache for the whole generation.</li>
+  </ul>
+</section>
+
+<section id="production">
+  <h2>13. Production Concerns</h2>
+  <h3>13.1 Performance</h3>
+  <ul>
+    <li>Use fused attention (<code>F.scaled_dot_product_attention</code>, FlashAttention kernels) and BF16; check with the profiler that the fused path is actually selected (it falls back silently for unsupported masks, dtypes or head sizes).</li>
+    <li>Prefer models with GQA/MQA for serving; quantise the KV cache (FP8) where quality allows.</li>
+    <li>Batch embeddings: encoder throughput scales strongly with batch size up to GPU saturation; sort by length to minimise padding.</li>
+  </ul>
+  <h3>13.2 Capacity planning</h3>
+  <p>Use §6.6's formula: weights + KV cache per token × expected concurrent context. Track the ratio of prefill to decode tokens in your traffic; chat with long histories and short replies is prefill-heavy, while generation of long reports is decode-heavy and bandwidth-bound.</p>
+  <h3>13.3 Monitoring</h3>
+  <ul>
+    <li>Inference: time to first token, time per output token, KV-cache utilisation, preemptions/evictions, queue depth.</li>
+    <li>Embeddings: index recall@k against an exact brute-force baseline on a sample; distribution drift of query embeddings (mean cosine to centroid); embedding model version on every vector.</li>
+    <li>Training: attention-logit magnitude (exploding logits precede loss spikes; QK-norm or logit soft-capping are mitigations), gradient norms, loss spikes.</li>
+  </ul>
+  <h3>13.4 Security</h3>
+  <ul>
+    <li>Attention has no notion of trust: instructions inside retrieved documents are attended to exactly like the system prompt, which is the root cause of indirect prompt injection (<a href="p11-05-ai-llm-security.html">Chapter 11.5</a>). Defences belong in the application layer.</li>
+    <li>Embeddings are not anonymised data: research has shown text can be partially reconstructed from embedding vectors (embedding inversion), so protect vector stores with the same access controls as the source documents.</li>
+    <li>Multi-tenant prefix/KV caching must be keyed by tenant to avoid cross-tenant timing side channels.</li>
+  </ul>
+  <h3>13.5 Maintainability</h3>
+  <p>Pin model revisions (Hugging Face commit hashes), store tokenizer and model config with every checkpoint, keep a numerical regression test (fixed input, expected logits within tolerance) to catch silent changes in kernels or library upgrades.</p>
+</section>
+
+<section id="exercises">
+  <h2>14. Exercises</h2>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 1 · Beginner — Attention by hand</p>
+    <p>One query \( q = (2, 0) \), two keys \( k_1 = (1, 0), k_2 = (0, 1) \), values \( v_1 = (1, 2), v_2 = (3, 4) \), \( d_k = 2 \). (a) Compute the scaled scores, the weights and the output. (b) Repeat without the \( \sqrt{d_k} \) scaling and describe the difference. (c) If this query is at position 1 and key 2 is at position 2 in a causal model, what is the output?</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>(a) Raw scores: \( q\cdot k_1 = 2 \), \( q \cdot k_2 = 0 \). Scaled by √2: (1.414, 0). Exponentials: \( e^{1.414} = 4.113 \), \( e^0 = 1 \); total 5.113; weights (0.804, 0.196). Output = 0.804·(1, 2) + 0.196·(3, 4) = (0.804 + 0.588, 1.608 + 0.784) = <strong>(1.392, 2.392)</strong>.</p>
+      <p>(b) Unscaled scores (2, 0): \( e^2 = 7.389 \); weights (0.881, 0.119); output (0.881 + 0.357, 1.762 + 0.476) = <strong>(1.238, 2.238)</strong>. The distribution is sharper and the output closer to \( v_1 \). At \( d_k = 2 \) the effect is mild; at \( d_k = 512 \) the same omission produces near one-hot weights and vanishing gradients (§3.5).</p>
+      <p>(c) Key 2 is in the future, so its score becomes −∞ and its weight 0. The query's weights are (1, 0) and the output is exactly \( v_1 = (1, 2) \).</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 2 · Intermediate — Size a model and its KV cache</p>
+    <p>A decoder has d_model = 2,048, 24 layers, 16 query heads (d_head = 128), 4 KV heads, SwiGLU hidden size 5,632, vocabulary 32,000, untied embedding and LM head, RMSNorm, no biases. (a) Count the parameters. (b) Compute the BF16 KV-cache bytes per token. (c) How much cache do 64 concurrent 4,096-token sequences need? (d) How much would (b) be with full MHA?</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>(a) Per layer: W_Q and W_O are 2,048 × 2,048 each = 8,388,608 together. W_K and W_V map 2,048 → 4 × 128 = 512: 2 × 2,048 × 512 = 2,097,152. SwiGLU: 3 × 2,048 × 5,632 = 34,603,008. Two RMSNorm weight vectors: 4,096. Layer total: 45,092,864. Times 24: 1,082,228,736. Embedding 32,000 × 2,048 = 65,536,000; LM head the same; final norm 2,048. <strong>Total ≈ 1,213,302,784 ≈ 1.21B.</strong> (If tied, subtract 65.5M.)</p>
+      <p>(b) 2 (K and V) × 24 layers × 4 heads × 128 × 2 bytes = <strong>49,152 bytes = 48 KiB per token</strong>.</p>
+      <p>(c) 64 × 4,096 = 262,144 tokens × 49,152 bytes = 12,884,901,888 bytes = <strong>12 GiB</strong>. The BF16 weights are 2.43 GB, so at this concurrency the cache is about five times the size of the model.</p>
+      <p>(d) With 16 KV heads, 4× more: 192 KiB per token, 48 GiB for the same workload. GQA is what makes this workload fit on a single 80 GB GPU with room to spare.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 3 · Intermediate — Write a causality test</p>
+    <p>Write a pytest test for <code>MiniGPT</code> from §7.3 that fails if any position can see the future. Then explain what the test would show if the mask were accidentally <code>torch.triu</code> instead of <code>torch.tril</code>.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>The idea: change only the token at position j and assert that logits at positions &lt; j are unchanged, while positions ≥ j may change. Run in eval mode so dropout does not inject randomness.</p>
+      <pre data-file="test_causal.py"><code class="language-python">import torch
+from mini_gpt import Config, MiniGPT
+
+def test_no_future_leakage():
+    torch.manual_seed(0)
+    cfg = Config(vocab_size=50, block_size=16, d_model=32, n_head=4, n_layer=2, dropout=0.0)
+    model = MiniGPT(cfg).eval()
+    x = torch.randint(0, 50, (1, 16))
+    j = 10
+    x2 = x.clone()
+    x2[0, j] = (x[0, j] + 1) % 50                  # perturb one future token
+    with torch.no_grad():
+        a, _ = model(x)
+        b, _ = model(x2)
+    assert torch.allclose(a[:, :j], b[:, :j], atol=1e-6), "positions before j saw token j"
+    assert not torch.allclose(a[:, j], b[:, j]), "position j should see its own token"
+</code></pre>
+      <p>With <code>triu</code>, position i could attend only to positions ≥ i, i.e. itself and the future. The first assertion fails (earlier positions change when token 10 changes), and in training the loss would collapse quickly because each position can read its target. Note that position 0 would see everything, and the last position only itself: the inverse of a causal model. This test costs milliseconds and belongs in CI for any custom attention code.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 4 · Advanced — Add a KV cache to MiniGPT</p>
+    <p>Modify <code>CausalSelfAttention</code>, <code>Block</code> and <code>MiniGPT</code> so that <code>generate</code> runs one prefill pass and then processes one token per step using cached keys and values. Handle RoPE positions correctly. Assume total length stays within <code>block_size</code>.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>Three changes. Attention accepts an optional <code>past = (k, v)</code> and returns the updated pair; RoPE must rotate new tokens by their <em>absolute</em> positions, which start at the cache length; and the mask must select rows for the new queries against all keys.</p>
+      <pre data-file="mini_gpt_kv.py"><code class="language-python"># Replace CausalSelfAttention.forward:
+def forward(self, x, cos, sin, past=None):
+    B, T, D = x.shape
+    q, k, v = self.qkv(x).split(D, dim=-1)
+    q, k, v = (t.view(B, T, self.h, self.dh).transpose(1, 2) for t in (q, k, v))  # (B,h,T,dh)
+    start = 0 if past is None else past[0].size(2)          # tokens already cached
+    q = apply_rope(q, cos[start:start + T], sin[start:start + T])
+    k = apply_rope(k, cos[start:start + T], sin[start:start + T])
+    if past is not None:
+        k = torch.cat([past[0], k], dim=2)                   # (B, h, start+T, dh)
+        v = torch.cat([past[1], v], dim=2)
+    S = k.size(2)
+    att = (q @ k.transpose(-2, -1)) / math.sqrt(self.dh)    # (B, h, T, S)
+    att = att.masked_fill(~self.mask[start:start + T, :S], float("-inf"))
+    y = self.drop(F.softmax(att, dim=-1)) @ v                # (B, h, T, dh)
+    y = y.transpose(1, 2).contiguous().view(B, T, D)
+    return self.drop(self.proj(y)), (k, v)
+
+# Replace Block.forward:
+def forward(self, x, cos, sin, past=None):
+    a, present = self.attn(self.n1(x), cos, sin, past)
+    x = x + a
+    x = x + self.ffn(self.n2(x))
+    return x, present
+
+# Replace MiniGPT.forward and generate:
+def forward(self, idx, targets=None, past=None):
+    x = self.tok(idx)
+    presents = []
+    for i, blk in enumerate(self.blocks):
+        x, p = blk(x, self.cos, self.sin, None if past is None else past[i])
+        presents.append(p)
+    logits = self.head(self.norm(x))
+    loss = None
+    if targets is not None:
+        loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
+    return logits, loss, presents
+
+@torch.no_grad()
+def generate(self, idx, max_new_tokens, temperature=1.0):
+    logits, _, past = self(idx)                              # prefill: whole prompt
+    for _ in range(max_new_tokens):
+        if idx.size(1) &gt;= self.cfg.block_size:
+            break                                            # no sliding window in this version
+        probs = F.softmax(logits[:, -1, :] / temperature, dim=-1)
+        nxt = torch.multinomial(probs, 1)                    # (B, 1)
+        idx = torch.cat([idx, nxt], dim=1)
+        logits, _, past = self(nxt, past=past)               # decode: one token
+    return idx
+</code></pre>
+      <p>Update the training loop to unpack three return values (<code>_, loss, _ = model(x, y)</code>). Verification: with a fixed seed and greedy decoding (replace <code>multinomial</code> with <code>argmax</code>), the cached and uncached versions must produce identical tokens. Complexity: each decode step now does O(S·d) attention work per layer instead of O(S²·d), and the projection/MLP work drops from S tokens to 1. The cache uses 2 × L × B × h × S × d_head floats, which is why production servers manage it in pages.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 5 · Advanced — Design an embedding index</p>
+    <p>You must serve semantic search over 50 million support articles with a 768-dimension embedding model, p95 latency under 100 ms. Estimate raw vector memory in float32, propose two ways to cut it by at least 10×, and explain how you would measure the quality cost.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>Raw size: 50M × 768 × 4 bytes = 153.6 GB, plus graph overhead for HNSW (typically tens of bytes per vector per layer-0 link list, e.g. M = 16 neighbours × 2 × 4-byte IDs ≈ 128 bytes per vector ≈ 6.4 GB). <span class="tag illus">Illustrative</span></p>
+      <p>Reductions: (1) <strong>Matryoshka truncation</strong> to 256 dimensions (if the model was trained for it): 3× smaller. (2) <strong>Scalar quantisation to int8</strong>: 4× smaller; together 12×: 50M × 256 × 1 byte = 12.8 GB. (3) Alternatively <strong>product quantisation</strong> (e.g. 64 sub-vectors × 1 byte = 64 bytes per vector, 3.2 GB, 48×) with re-scoring of the top few hundred candidates against full-precision vectors stored on SSD.</p>
+      <p>Measurement: build a labelled evaluation set (queries with known relevant articles, from search logs or annotation); compute recall@10 and nDCG@10 for the exact float32 brute-force baseline, then for each compressed configuration. Also measure ANN recall (overlap of approximate top-k with exact top-k) separately from end-to-end relevance, so you know whether losses come from compression or from the index. Choose the smallest configuration within an agreed tolerance (say 1–2 points of recall@10) and re-run on every embedding-model upgrade.</p>
+    </div></details>
+  </div>
+</section>
+
+<section id="interview">
+  <h2>15. Interview Questions</h2>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> Why does scaled dot-product attention divide by √d_k?</summary><div>
+    <p>If query and key components are roughly independent with zero mean and unit variance, their dot product is a sum of d_k terms each with variance 1, so its variance is d_k and its standard deviation √d_k. With d_k = 128, typical logits are around ±11, and differences of that size push softmax into saturation: one weight near 1, the rest near 0. A saturated softmax has a Jacobian close to zero, so gradients to W_Q and W_K vanish and learning stalls. Dividing by √d_k restores unit variance regardless of head size, keeping the softmax in its sensitive range. It is a calibration to initialisation statistics, which is why alternatives such as QK-normalisation or learned temperatures also work.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> What are queries, keys and values, and why are keys and values separate?</summary><div>
+    <p>All three are learned linear projections of token representations. The query encodes what a position is looking for, the key encodes how a position can be found, and the value encodes what it contributes when found. Scores are query-key dot products; outputs are weighted sums of values. Separating key and value decouples addressability from content: a token can be found because it is "the subject noun" while contributing its semantic content. If keys equalled values, the model would be forced to use the same vector for matching and for information transfer, which restricts what each head can express. The analogy is a database index column versus the row payload.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> Self-attention is permutation-equivariant. What does that mean, and how do RoPE and absolute encodings fix it differently?</summary><div>
+    <p>Permuting input tokens permutes the outputs in the same way and changes nothing else, so without position information a transformer cannot distinguish "dog bites man" from "man bites dog". Absolute encodings (sinusoidal or learned) add a position-dependent vector to each token embedding at the input; the model must learn to extract relative offsets from them, and learned tables cannot represent positions beyond their size. RoPE rotates each query and key 2-D pair by an angle proportional to its position inside every attention layer; since the dot product of two rotated vectors depends only on the angle difference, scores depend on relative distance by construction. RoPE leaves values and vector norms untouched, adds no parameters, and its frequencies can be rescaled to extend context length, which is why most modern decoders use it.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> Pre-norm versus post-norm: which would you choose for a new 48-layer model and why?</summary><div>
+    <p>Pre-norm. In post-norm, x ← LN(x + f(x)), the normalisation sits on the residual path, so the gradient to early layers must pass through every LayerNorm's Jacobian; at initialisation the gradient magnitudes near the output are large, and training needs long learning-rate warmup and careful tuning to avoid divergence. In pre-norm, x ← x + f(LN(x)), the residual stream is an unobstructed identity path from the loss to the embeddings, so gradients are well-scaled at every depth and training is stable with little warmup. The cost is that the residual stream's magnitude can grow with depth, which is handled by a final norm before the head and often by scaled initialisation of output projections. Some post-norm variants (DeepNorm) can match pre-norm quality with special scaling, but pre-norm with RMSNorm is the default for good reason.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> Explain the KV cache. How large is it, and how do MQA and GQA help?</summary><div>
+    <p>In autoregressive decoding, past tokens' keys and values do not change because of the causal mask, so we store them per layer and per KV head instead of recomputing them; each new token only computes its own q, k, v and attends over the cache. Size per token is 2 × layers × KV heads × head dim × bytes, e.g. 320 KiB for a 70B-class model with 80 layers, 8 KV heads, head dim 128 in BF16; multiply by context length and concurrency, and it quickly exceeds the weight memory. Because decode reads the entire cache every step, it also dominates memory bandwidth. MQA shares one K/V head across all query heads (cache shrinks by the head count), GQA shares one per group (Llama 3: 32 query heads, 8 KV heads, 4× smaller) with quality close to full MHA. The result is more concurrent sequences per GPU and faster decode steps. Further levers: FP8 cache quantisation, paged allocation, sliding-window layers, and latent compression.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Coding</span> Implement multi-head self-attention in PyTorch, with a causal mask, and state the shapes.</summary><div>
+<pre><code class="language-python">import math, torch, torch.nn as nn, torch.nn.functional as F
+
+class MHA(nn.Module):
+    def __init__(self, d_model: int, n_head: int):
+        super().__init__()
+        assert d_model % n_head == 0
+        self.h, self.dh = n_head, d_model // n_head
+        self.qkv = nn.Linear(d_model, 3 * d_model)
+        self.out = nn.Linear(d_model, d_model)
+
+    def forward(self, x: torch.Tensor) -&gt; torch.Tensor:      # x: (B, T, D)
+        B, T, D = x.shape
+        q, k, v = self.qkv(x).chunk(3, dim=-1)                 # 3 x (B, T, D)
+        q, k, v = (t.view(B, T, self.h, self.dh).transpose(1, 2) for t in (q, k, v))  # (B, h, T, dh)
+        s = q @ k.transpose(-2, -1) / math.sqrt(self.dh)       # (B, h, T, T)
+        mask = torch.ones(T, T, dtype=torch.bool, device=x.device).tril()
+        s = s.masked_fill(~mask, float("-inf"))
+        y = s.softmax(dim=-1) @ v                              # (B, h, T, dh)
+        y = y.transpose(1, 2).contiguous().view(B, T, D)       # (B, T, D)
+        return self.out(y)
+</code></pre>
+    <p>Talking points: a single fused projection; the view-then-transpose order for head splitting; masking before softmax; <code>.contiguous()</code> before the final <code>view</code>; and that in production you would call <code>F.scaled_dot_product_attention(q, k, v, is_causal=True)</code> to get a fused kernel. Complexity O(B·h·T²·dh) compute and, in this naive form, O(B·h·T²) memory.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> How does FlashAttention speed up attention without approximating it?</summary><div>
+    <p>Standard attention is bound by memory traffic, not arithmetic: it writes the T × T score matrix to HBM, reads it for softmax, writes probabilities, reads them again for the value product. FlashAttention tiles Q, K and V into blocks that fit in on-chip SRAM, computes scores for one block pair at a time, and combines blocks with the online-softmax recurrence: keep a running max and running denominator per row, and rescale the partial output when a new block raises the max. The final result is mathematically identical to standard softmax attention. The T × T matrix never touches HBM, so memory falls from O(T²) to O(T) and wall-clock time drops substantially; in the backward pass it recomputes block scores rather than storing them, trading extra FLOPs (cheap) for less memory traffic (expensive). Later versions improved parallelism across the sequence dimension and exploited Hopper features such as asynchronous copies and FP8.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> Bi-encoder versus cross-encoder: how would you use each in a search system?</summary><div>
+    <p>A bi-encoder embeds query and document independently into vectors and scores by cosine similarity; documents can be embedded offline and indexed, so retrieval over millions is sub-linear with ANN indexes. A cross-encoder concatenates query and document and runs one transformer over both, so every query token attends to every document token; it is more accurate but needs one forward pass per pair and cannot pre-compute anything. So: bi-encoder (often combined with BM25 in hybrid retrieval) for first-stage recall of the top 100–200 candidates, then a cross-encoder reranker on those candidates for precision, within the latency budget. Sentence-BERT's reported 65 hours versus 5 seconds for a 10,000-sentence similarity search is the canonical illustration of why the first stage cannot be a cross-encoder.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> Your semantic search works well for natural-language questions but fails on queries containing order IDs and error codes like "ERR-4471". What do you do?</summary><div>
+    <p>Dense embeddings compress text into a meaning-oriented vector; rare identifiers are split into sub-word tokens with little semantic content, so exact matches are not reliably preserved. First confirm with an evaluation set segmented by query type. Then add a lexical retriever (BM25 in OpenSearch/Elasticsearch or Postgres full-text) and fuse the rankings, e.g. reciprocal rank fusion, so exact identifier matches surface. Optionally route queries that match identifier patterns (regex) to exact lookups first. Keep the cross-encoder reranker on the fused candidates. Measure recall@k per segment before and after, and keep both retrievers in the monitoring dashboard. Fine-tuning the embedding model on your domain helps semantic queries but will not make it an exact-match engine.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> You trained a small language model and the training loss dropped to almost zero within a few hundred steps, but generations are gibberish. Diagnose it.</summary><div>
+    <p>Classic future leakage: each position can see its target. Likely causes: missing or inverted causal mask; mask applied after softmax; targets not shifted (inputs equal targets, so the model learns identity, which also gives near-zero loss) or shifted the wrong way; or a fused attention call without <code>is_causal=True</code>. At generation time there is no future to copy, so output collapses. Verify with the perturbation test from Exercise 3 (changing token j must not affect outputs before j), print a batch of (input, target) pairs to confirm the one-position shift, and compare validation loss against the ln V baseline. A healthy small char-level model decreases loss gradually; near-zero loss on natural text is almost always a bug, not success.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> Your LLM inference service runs out of GPU memory at peak traffic, even though the model fits comfortably. What is happening and what are your options?</summary><div>
+    <p>The KV cache, not the weights, is the variable component: it grows with tokens in flight (concurrent requests × their context lengths). Peak traffic with long conversations exhausts it. Short-term: cap max context and max output tokens, limit concurrent sequences in the server, and enable request queuing and preemption (vLLM swaps or recomputes evicted sequences). Medium-term: use a paged KV allocator if not already, quantise the cache to FP8, enable prefix caching so shared system prompts are stored once, and use tensor parallelism across more GPUs so each holds a fraction of heads. Model-level: choose models with GQA/MQA or sliding-window layers. Capacity plan with the formula per-token KV bytes × expected tokens in flight, and alert on cache utilisation and preemption rate rather than raw GPU memory, which is preallocated and always looks full.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> Why did decoder-only models become the default for general-purpose LLMs, and when would you still pick an encoder?</summary><div>
+    <p>Decoder-only models train with a single, dense objective (every token is a prediction target), on raw text with no need to define inputs and outputs, and any task can be expressed as continuation of a prompt; the architecture is one homogeneous stack that is simple to scale and shard, and the KV cache makes generation efficient. Empirically, scaling them yielded in-context learning and instruction following. Encoders still win when you need a representation of a whole input rather than generation: classification, NER, embeddings, reranking. They attend bidirectionally, so a 100M–400M-parameter encoder often matches much larger decoders on such tasks at a fraction of the cost and latency, and runs on CPU.</p>
+  </div></details>
+</section>
+
+<section id="knowledge-check">
+  <h2>16. Knowledge Check</h2>
+  <ul class="takeaways">
+    <li>Attention is a differentiable soft lookup: softmax(QKᵀ/√d_k)V. Each output row is a weighted average of values, with weights from query-key similarity.</li>
+    <li>Dividing by √d_k keeps logits at unit variance so softmax does not saturate and gradients flow.</li>
+    <li>Self-attention is permutation-equivariant; positions come from sinusoidal or learned vectors, or from RoPE rotations of q and k that make scores depend on relative position.</li>
+    <li>A modern block is pre-norm: x + Attn(Norm(x)), then x + SwiGLU(Norm(x)), with RMSNorm; residuals give an identity gradient path.</li>
+    <li>The causal mask lets one pass train on every position in parallel; the KV cache makes decoding linear per step but costs 2·L·n_kv·d_head·bytes per token of memory.</li>
+    <li>FlashAttention computes exact attention with O(T) memory by tiling and online softmax; GQA/MQA shrink the KV cache by sharing K/V heads.</li>
+    <li>Parameters ≈ 12·L·d² + V·d (GELU MLP); training compute ≈ 6 FLOPs per parameter per token, plus an attention term that grows with context length.</li>
+    <li>Static (word2vec), contextual (BERT hidden states) and sentence embeddings (contrastively trained bi-encoders) are different things; only the last is meant for cosine-similarity search.</li>
+  </ul>
+
+  <div class="quiz" data-answer="c">
+    <p class="q">Query/key components have unit variance and d_k = 256. Without scaling, what is the standard deviation of the attention logits?</p>
+    <ol>
+      <li data-k="a">1</li>
+      <li data-k="b">256</li>
+      <li data-k="c">16</li>
+      <li data-k="d">√2</li>
+    </ol>
+    <div class="explain">The variance of a sum of 256 unit-variance products is 256, so the standard deviation is √256 = 16. Dividing by √d_k = 16 brings it back to 1.</div>
+  </div>
+
+  <div class="quiz" data-answer="b">
+    <p class="q">In a causal decoder, how is the mask applied correctly?</p>
+    <ol>
+      <li data-k="a">Multiply the softmax probabilities of future positions by zero</li>
+      <li data-k="b">Add −∞ (or a large negative number) to future positions' scores before softmax</li>
+      <li data-k="c">Zero out the value vectors of future tokens</li>
+      <li data-k="d">Remove future tokens from the batch</li>
+    </ol>
+    <div class="explain">Masking before softmax gives future positions exactly zero weight while the remaining weights still sum to 1. Multiplying afterwards breaks normalisation; zeroing values still leaks information through the denominator.</div>
+  </div>
+
+  <div class="quiz" data-answer="d">
+    <p class="q">A model has 64 layers, 8 KV heads, head dimension 128, and stores the KV cache in FP8 (1 byte). How large is the cache per token?</p>
+    <ol>
+      <li data-k="a">64 KiB</li>
+      <li data-k="b">256 KiB</li>
+      <li data-k="c">1 MiB</li>
+      <li data-k="d">128 KiB</li>
+    </ol>
+    <div class="explain">2 × 64 × 8 × 128 × 1 = 131,072 bytes = 128 KiB.</div>
+  </div>
+
+  <div class="quiz" data-answer="a">
+    <p class="q">What property makes RoPE encode relative position?</p>
+    <ol>
+      <li data-k="a">The dot product of two rotated vectors depends only on the difference of their rotation angles</li>
+      <li data-k="b">It adds a learned bias for each pair of positions</li>
+      <li data-k="c">It concatenates the position index to every value vector</li>
+      <li data-k="d">It scales attention logits by distance</li>
+    </ol>
+    <div class="explain">Rotating q by mθ and k by nθ gives a score that depends on (m − n)θ. Option d describes ALiBi; option b describes T5-style relative biases.</div>
+  </div>
+
+  <div class="quiz" data-answer="c">
+    <p class="q">Which statement about FlashAttention is true?</p>
+    <ol>
+      <li data-k="a">It approximates softmax with a low-rank kernel to reach linear compute</li>
+      <li data-k="b">It only helps at inference, not training</li>
+      <li data-k="c">It computes exact attention while avoiding writing the T × T score matrix to HBM</li>
+      <li data-k="d">It requires multi-query attention</li>
+    </ol>
+    <div class="explain">FlashAttention is exact and IO-aware: tiling plus online softmax keeps scores in SRAM. Compute is still O(T²), but memory is O(T) and memory traffic drops sharply, in both forward and backward passes.</div>
+  </div>
+
+  <div class="quiz" data-answer="b">
+    <p class="q">You need to rank 5 million product descriptions against a user query within 50 ms. Which approach fits?</p>
+    <ol>
+      <li data-k="a">Run a cross-encoder on every (query, product) pair</li>
+      <li data-k="b">Pre-compute bi-encoder embeddings, retrieve candidates with an ANN index, optionally rerank the top 100 with a cross-encoder</li>
+      <li data-k="c">Average word2vec vectors and scan linearly with a cross-encoder</li>
+      <li data-k="d">Prompt an LLM with all 5 million descriptions</li>
+    </ol>
+    <div class="explain">Only pre-computed embeddings with sub-linear search fit the budget; a cross-encoder is affordable only on a small candidate set.</div>
+  </div>
+
+  <div class="quiz" data-answer="a">
+    <p class="q">In InfoNCE training, lowering the temperature τ from 1.0 to 0.05 mainly...</p>
+    <ol>
+      <li data-k="a">Sharpens the softmax so the loss concentrates on hard negatives that score close to the positive</li>
+      <li data-k="b">Reduces the number of negatives per example</li>
+      <li data-k="c">Normalises embeddings to unit length</li>
+      <li data-k="d">Has no effect because cosine similarity is scale-invariant</li>
+    </ol>
+    <div class="explain">Dividing similarities in [−1, 1] by a small τ widens the logit range, sharpening the distribution. Our N = 3 example went from loss 0.803 to 0.115 between τ = 1 and τ = 0.1, with the remaining loss concentrated on the hardest row.</div>
+  </div>
+</section>
+
+<section id="further-reading">
+  <h2>17. Further Reading</h2>
+  <ul class="refs">
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/1706.03762">Vaswani et al., "Attention Is All You Need" (2017)</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/1409.0473">Bahdanau, Cho &amp; Bengio, "Neural Machine Translation by Jointly Learning to Align and Translate" (2014)</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/1409.3215">Sutskever, Vinyals &amp; Le, "Sequence to Sequence Learning with Neural Networks" (2014)</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/1310.4546">Mikolov et al., "Distributed Representations of Words and Phrases and their Compositionality" (2013)</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/1810.04805">Devlin et al., "BERT" (2018)</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/2104.09864">Su et al., "RoFormer: Enhanced Transformer with Rotary Position Embedding" (2021)</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/2002.04745">Xiong et al., "On Layer Normalization in the Transformer Architecture" (2020)</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/2002.05202">Shazeer, "GLU Variants Improve Transformer" (2020)</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/1910.07467">Zhang &amp; Sennrich, "Root Mean Square Layer Normalization" (2019)</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/2205.14135">Dao et al., "FlashAttention" (2022)</a> and <a href="https://arxiv.org/abs/2307.08691">FlashAttention-2 (2023)</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/1911.02150">Shazeer, "Fast Transformer Decoding: One Write-Head is All You Need" (MQA, 2019)</a> and <a href="https://arxiv.org/abs/2305.13245">Ainslie et al., "GQA" (2023)</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/2309.06180">Kwon et al., "Efficient Memory Management for Large Language Model Serving with PagedAttention" (2023)</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/1908.10084">Reimers &amp; Gurevych, "Sentence-BERT" (2019)</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/2103.00020">Radford et al., "Learning Transferable Visual Models From Natural Language Supervision" (CLIP, 2021)</a></li>
+    <li><span class="ref-kind">Paper</span> <a href="https://arxiv.org/abs/2407.21783">Llama Team, "The Llama 3 Herd of Models" (2024)</a></li>
+    <li><span class="ref-kind">Book</span> <a href="https://d2l.ai/chapter_attention-mechanisms-and-transformers/index.html">Zhang, Lipton, Li &amp; Smola, <em>Dive into Deep Learning</em>, ch. 11: Attention Mechanisms and Transformers</a></li>
+    <li><span class="ref-kind">Video</span> <a href="https://www.youtube.com/watch?v=kCc8FmEb1nY">Andrej Karpathy, "Let's build GPT: from scratch, in code, spelled out"</a></li>
+    <li><span class="ref-kind">Repo</span> <a href="https://github.com/karpathy/nanoGPT">karpathy/nanoGPT</a></li>
+    <li><span class="ref-kind">Blog</span> <a href="https://nlp.seas.harvard.edu/annotated-transformer/">The Annotated Transformer (Harvard NLP)</a> and <a href="https://jalammar.github.io/illustrated-transformer/">Jay Alammar, The Illustrated Transformer</a></li>
+    <li><span class="ref-kind">Docs</span> <a href="https://pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html">PyTorch: torch.nn.functional.scaled_dot_product_attention</a></li>
+    <li><span class="ref-kind">Docs</span> <a href="https://sbert.net/">Sentence Transformers documentation</a></li>
+  </ul>
+  <p>Next: <a href="p7-04-gpu-training-evaluation.html">Chapter 7.4, GPU Computing, Model Training &amp; Evaluation</a>, turns the FLOP and memory formulas of §6 into training budgets, and <a href="p8-01-llm-foundations.html">Chapter 8.1</a> builds on this chapter to cover tokenisation, pretraining and sampling.</p>
+</section>
+
 </article>
 <script src="../assets/js/toc.js"></script>
 <script src="../assets/js/widgets.js"></script>

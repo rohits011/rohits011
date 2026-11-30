@@ -71,8 +71,8 @@ window.BOOK_TOC = [
     chapters: [
       { id: "p5-01-go-runtime-concurrency", title: "The Go Runtime, Goroutines, Channels & Context", mins: 90 },
       { id: "p5-02-go-memory-interfaces-errors", title: "Go Memory, Garbage Collection, Interfaces & Errors", mins: 70 },
-      { id: "p5-03-go-services-grpc", planned: true, title: "Go Services: HTTP, Middleware, gRPC, Databases & Worker Pools", mins: 90 },
-      { id: "p5-04-go-production-comparison", planned: true, title: "Production Go, Profiling & the Java vs Go vs Python Decision", mins: 70 }
+      { id: "p5-03-go-services-grpc", title: "Go Services: HTTP, Middleware, gRPC, Databases & Worker Pools", mins: 90 },
+      { id: "p5-04-go-production-comparison", title: "Production Go, Profiling & the Java vs Go vs Python Decision", mins: 70 }
     ]
   },
   {

@@ -4,20 +4,1883 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Production Go, Profiling &amp; the Java vs Go vs Python Decision — AI-Era Software Engineering</title>
-<meta name="description" content="Planned chapter: not yet written.">
+<meta name="description" content="Profiling Go with pprof and the execution tracer, benchmarking with testing.B, b.Loop and benchstat, testing with table tests, fuzzing, httptest and testcontainers-go, profile-guided optimisation, static binaries, distroless images, GOMAXPROCS and GOMEMLIMIT in containers, graceful shutdown and observability, finishing the ingestgw project, and a rigorous Java vs Go vs Python comparison with a decision flowchart.">
 <link rel="stylesheet" href="../assets/css/book.css">
 <script src="../assets/js/theme-init.js"></script>
 </head>
-<body data-chapter="p5-04-go-production-comparison" data-root=".." data-status="planned">
+<body data-chapter="p5-04-go-production-comparison" data-root="..">
 <article class="chapter" id="content">
+
 <header class="chapter-head">
-  <p class="eyebrow">Part 5 — Go for High-Performance Backend Engineering</p>
+  <p class="eyebrow">Part 5 · Chapter 4</p>
   <h1>Production Go, Profiling &amp; the Java vs Go vs Python Decision</h1>
-  <p class="lede">This chapter is planned but not yet written.</p>
+  <p class="lede">Go ships the tools a JVM engineer assembles from JFR, async-profiler, JMH, JUnit and Jib inside one toolchain: <code>go test</code> runs unit tests, benchmarks and fuzzers; <code>pprof</code> and the execution tracer explain where time and memory go; profile-guided optimisation feeds production profiles back into the compiler; and <code>go build</code> emits a static binary that fits in a 36 MB distroless image. This chapter uses all of them to finish <strong>ingestgw</strong> from Chapter 5.3, with real measurements, and then answers the question every Spring Boot team eventually asks: when should a service be Java, Go or Python, and when is Go the wrong choice?</p>
+  <ul class="chapter-meta">
+    <li><strong>Prerequisites:</strong> Chapters 5.1–5.3 (the ingestgw code is used throughout); JUnit 5, Testcontainers, JMH, JFR or async-profiler; Docker and Kubernetes basics; Prometheus and OpenTelemetry (Chapter 12.5).</li>
+    <li><strong>You will be able to:</strong> collect and read CPU, heap, goroutine, block and mutex profiles and execution traces from a live service; write benchmarks that measure what you think they measure and compare them with benchstat; build a test suite with table tests, fuzzing, httptest, in-memory gRPC and container-backed integration tests; apply PGO and judge its effect honestly; ship a static, non-root, distroless image with correct <code>GOMAXPROCS</code>, <code>GOMEMLIMIT</code>, probes and shutdown budget; and make and defend a language choice across throughput, latency, memory, startup, concurrency model, ecosystem, AI/ML and team productivity.</li>
+  </ul>
 </header>
-<section id="planned">
-  <div class="callout note"><p class="callout-title">Coming later</p><p>The chapter will follow the same 17-section structure as the rest of the book. Until then, use the <a href="references.html">Reference Library</a> for this topic, and see the <a href="roadmap.html">12-month roadmap</a> for where it fits in the study plan.</p></div>
+
+<section id="introduction">
+  <h2>1. Introduction: The Toolchain Is the Platform</h2>
+  <p>In Chapter 5.3 we built a gateway that works. Production asks harder questions. Why is p99 latency 13 ms when p50 is 1.7 ms? Where do the 2 GB per minute of allocations come from? Does the worker pool leak goroutines when it shuts down? Is the new validator really faster, or did the laptop's fan just stop? Will the pod's memory limit be respected, or will the kernel kill it during a burst? Will a rolling deploy drop accepted events?</p>
+  <p>Answering these questions in Java means assembling a toolkit: JFR or async-profiler for CPU and allocation profiles, JMH for microbenchmarks, JUnit 5 and Testcontainers for tests, Jib or Buildpacks for images, JVM flags such as <code>-XX:MaxRAMPercentage</code> for container memory, and Actuator for health. Go answers them with the toolchain itself: <code>go test</code> runs tests, benchmarks and fuzzers and can emit profiles; <code>net/http/pprof</code> serves the same profiles from a live process; <code>go tool pprof</code> and <code>go tool trace</code> analyse them; <code>go build -pgo</code> feeds them back into the compiler. The consistency is a real productivity advantage: every Go engineer on every team uses the same commands.</p>
+  <p>The second half of the chapter steps back. Having now built the same kind of service in Spring Boot (Parts 2 and 4 of this book) and in Go, you can compare the three ecosystems on evidence rather than slogans. The comparison is deliberately even-handed, and it ends with a section on when Go is <em>not</em> the right choice, because that is the part most language comparisons leave out.</p>
+
+<div class="bridge">
+  <h4>Bridging from Java &amp; Spring Boot</h4>
+  <dl>
+    <dt>What you already know</dt><dd>JFR and JDK Mission Control; async-profiler flame graphs; heap dumps with Eclipse MAT; thread dumps (<code>jstack</code>); JMH with forks, warm-up and blackholes; JUnit 5 <code>@ParameterizedTest</code>, Mockito, <code>MockMvc</code>/<code>WebTestClient</code>, Testcontainers; JIT warm-up and tiered compilation; container-aware JVM ergonomics (<code>-XX:MaxRAMPercentage</code>, <code>ActiveProcessorCount</code>); Spring Boot graceful shutdown (<code>server.shutdown=graceful</code>), Actuator probes; Jib and distroless Java images; GraalVM native image.</dd>
+    <dt>Why that is not enough</dt><dd>Go has no JIT and no warm-up, so benchmarks behave differently; its GC is non-moving and non-generational with a single knob plus a memory limit; goroutines replace thread dumps with goroutine profiles; and there is no Spring Boot to wire graceful shutdown for you. The tools are simpler, but you have to know they exist and how their numbers are produced.</dd>
+    <dt>The modern approach</dt><dd><code>pprof</code> endpoints on an admin port, continuous profiling in production, the execution tracer and the Go 1.25 flight recorder for latency mysteries, <code>b.Loop</code> benchmarks compared with benchstat, table tests plus fuzzing plus testcontainers-go, PGO from production CPU profiles, <code>CGO_ENABLED=0</code> static binaries on distroless, container-aware <code>GOMAXPROCS</code> (Go 1.25+) and an explicit <code>GOMEMLIMIT</code>.</dd>
+    <dt>Where Python and Go fit</dt><dd>Python's equivalents (py-spy, Scalene, memray, pytest, Hypothesis) were covered in Chapter 4.4; they are excellent but external to the interpreter. Go's are built into the runtime and toolchain. The comparison in §10–11 places all three languages on the same axes.</dd>
+    <dt>In production</dt><dd>A Go service is a single binary with its profiler built in, started in milliseconds, sized by two environment variables, and observable through the same Prometheus and OpenTelemetry pipeline as your Spring services.</dd>
+    <dt>Use it when / avoid it when</dt><dd>Use these practices for any Go service other teams depend on. Avoid optimising from intuition: in this chapter, a profile-guided build that "should" have been faster measured slower in one run and faster in another, and only interleaved, repeated measurement told the truth.</dd>
+  </dl>
+</div>
+  <div class="callout note"><p class="callout-title">How the numbers in this chapter were produced</p><p><span class="tag illus">Illustrative</span> All measurements come from one 4-vCPU Linux VM (Intel Xeon @ 2.10 GHz) running the gateway, PostgreSQL 17 in Docker and the load generator <em>on the same machine</em>, with Go 1.26.0. They are real, reproducible with the commands shown, and useful for relative comparisons and for learning to read the tools. They are not a benchmark of Go, and absolute numbers on your hardware will differ. <span class="tag version">Version-sensitive · checked Nov 2026</span></p></div>
 </section>
+
+<section id="history">
+  <h2>2. History: How Go's Production Tooling Grew Up</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Year</th><th>Event</th><th>Why it matters</th></tr></thead>
+    <tbody>
+      <tr><td>2009–2012</td><td><code>runtime/pprof</code> and the <code>pprof</code> tool, derived from Google's gperftools; <code>go test</code> with benchmarks in Go 1.0 (2012)</td><td>Profiling and benchmarking were in the toolchain from the beginning.</td></tr>
+      <tr><td>2015</td><td>Go 1.5: concurrent garbage collector (sub-10 ms pauses), execution tracer (<code>go tool trace</code>), <code>GOMAXPROCS</code> defaults to the CPU count</td><td>The start of Go as a low-latency server language.</td></tr>
+      <tr><td>2016</td><td>Go 1.7 subtests and sub-benchmarks (<code>t.Run</code>, <code>b.Run</code>); benchstat in <code>golang.org/x/perf</code>; Go 1.8 sub-millisecond GC pauses and <code>http.Server.Shutdown</code> (2017)</td><td>Table-driven tests become idiomatic; graceful shutdown becomes standard.</td></tr>
+      <tr><td>2017</td><td>Google distroless images; Uber <code>automaxprocs</code> library</td><td>Minimal runtime images; the first widely used fix for <code>GOMAXPROCS</code> in CPU-limited containers.</td></tr>
+      <tr><td>2018</td><td>Go 1.11 user annotations for the tracer (tasks, regions); <code>pprof -http</code> web UI with flame graphs</td><td>Application-level spans in traces; interactive analysis.</td></tr>
+      <tr><td>2019</td><td>Twitch publishes the "memory ballast" workaround; testcontainers-go starts</td><td>Evidence that a GC heap-size knob was missing.</td></tr>
+      <tr><td>2022</td><td>Go 1.18 native fuzzing (March); Go 1.19 soft memory limit <code>GOMEMLIMIT</code> (August)</td><td>Fuzzing joins the standard test runner; ballast hacks become obsolete.</td></tr>
+      <tr><td>2023</td><td>Go 1.20 PGO preview (February); Go 1.21 PGO generally available, on by default via <code>default.pgo</code> (August)</td><td>Production profiles feed the compiler.</td></tr>
+      <tr><td>2024</td><td>Go 1.22 new low-overhead execution tracer; Go 1.23 flight recorder in <code>golang.org/x/exp</code></td><td>Tracing becomes cheap enough to leave on.</td></tr>
+      <tr><td>2025</td><td>Go 1.24: <code>testing.B.Loop</code>, <code>testing/synctest</code> experiment; Go 1.25: container-aware <code>GOMAXPROCS</code>, <code>runtime/trace.FlightRecorder</code>, <code>synctest</code> stable; Uber publishes fleet-wide PGO automation</td><td>Benchmarks, containers and tail-latency debugging get first-class support.</td></tr>
+      <tr><td>2026</td><td>Go 1.26: Green Tea GC on by default, <code>pprof -http</code> opens on the flame graph</td><td>Lower GC overhead for allocation-heavy services without code changes.</td></tr>
+    </tbody>
+  </table></div>
+  <p>The pattern mirrors the JVM's history in reverse. Java started with a sophisticated runtime (JIT, generational GC, many tuning flags) and spent the 2010s making it container-aware and observable (JFR open-sourced in JDK 11, container support in JDK 10, then virtual threads in 21). Go started with a simple runtime and a strong toolchain, and spent the same decade making the runtime smarter (concurrent GC, memory limit, PGO, container awareness) without adding many knobs. Both ecosystems converged on the same operational goals; they kept different philosophies about how many decisions the operator should make.</p>
+</section>
+
+<section id="fundamentals">
+  <h2>3. Fundamentals</h2>
+
+  <h3>3.1 The profile types</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Profile</th><th>What it measures</th><th>How it is collected</th><th>Default</th><th>Java analogue</th></tr></thead>
+    <tbody>
+      <tr><td><code>profile</code> (CPU)</td><td>Where on-CPU time is spent</td><td>Sampling at 100 Hz via a per-thread CPU timer signal</td><td>Off until requested for N seconds</td><td>async-profiler <code>cpu</code>, JFR execution samples</td></tr>
+      <tr><td><code>heap</code></td><td>Live heap (in-use) and cumulative allocations at the last GC</td><td>Sampling about one allocation per 512 KiB allocated</td><td>Always on</td><td>JFR allocation samples, heap histogram</td></tr>
+      <tr><td><code>allocs</code></td><td>Same data as heap, defaulting to the allocation view</td><td>Same</td><td>Always on</td><td>async-profiler <code>alloc</code></td></tr>
+      <tr><td><code>goroutine</code></td><td>Stacks of all current goroutines</td><td>Stop-the-world snapshot</td><td>On demand</td><td><code>jstack</code> thread dump</td></tr>
+      <tr><td><code>block</code></td><td>Time goroutines spend blocked on channels, mutexes, <code>select</code>, <code>sync.Cond</code></td><td>Records blocking events above a rate threshold</td><td>Off (<code>runtime.SetBlockProfileRate</code>)</td><td>JFR thread park / monitor wait</td></tr>
+      <tr><td><code>mutex</code></td><td>Contention on <code>sync.Mutex</code>/<code>RWMutex</code>, charged to the goroutine that <em>unlocks</em></td><td>Samples 1/N contention events</td><td>Off (<code>runtime.SetMutexProfileFraction</code>)</td><td>JFR monitor enter, async-profiler <code>lock</code></td></tr>
+      <tr><td><code>threadcreate</code></td><td>Stacks that created OS threads</td><td>Always on</td><td>On</td><td>—</td></tr>
+      <tr><td><code>trace</code></td><td>Every scheduling, GC, syscall, network and user-annotated event over a time window</td><td>Event tracing, not sampling</td><td>On demand</td><td>JFR recording with all events</td></tr>
+    </tbody>
+  </table></div>
+  <p>The CPU profile shows <em>on-CPU</em> time only. A request that spends 20 ms waiting for PostgreSQL contributes nothing to it. For wall-clock questions ("why is this request slow?") use the execution tracer, block profile or distributed tracing; for "why is this pod using 3 cores?" use the CPU profile. ingestgw exposes all of these on its admin port and enables block and mutex profiling via <code>INGESTGW_BLOCK_PROFILE_RATE</code> and <code>INGESTGW_MUTEX_PROFILE_FRACTION</code>, off by default because they add overhead proportional to the rate.</p>
+
+  <h3>3.2 Collecting profiles</h3>
+  <pre><code class="language-bash"># from a live service (ingestgw admin port)
+curl -o cpu.pprof  'http://localhost:9090/debug/pprof/profile?seconds=30'
+curl -o heap.pprof 'http://localhost:9090/debug/pprof/heap'
+curl -s 'http://localhost:9090/debug/pprof/goroutine?debug=1' | head      # text stacks, grouped
+curl -s 'http://localhost:9090/debug/pprof/goroutine?debug=2' &gt; dump.txt  # full dump, like jstack
+curl -o trace.out  'http://localhost:9090/debug/pprof/trace?seconds=5'
+
+# or point pprof straight at the URL
+go tool pprof -http=:8081 http://localhost:9090/debug/pprof/profile?seconds=30
+
+# from tests and benchmarks
+go test -run='^$' -bench=Allow -cpuprofile=cpu.out -memprofile=mem.out \
+        -blockprofile=block.out -mutexprofile=mutex.out ./internal/ratelimit</code></pre>
+  <p>In production, two practices replace ad-hoc <code>curl</code>: <strong>continuous profiling</strong> (Grafana Pyroscope, Parca, Datadog, Google Cloud Profiler) scrapes these endpoints every minute and keeps history, so you can compare "before the deploy" with "after"; and the <strong>flight recorder</strong> (Go 1.25+, Exercise 4) keeps the last few seconds of execution trace in memory and dumps it when something slow happens.</p>
+
+  <h3>3.3 Reading a profile: flat, cum, and the four views</h3>
+  <p><strong>flat</strong> is time (or bytes) attributed to a function's own code; <strong>cum</strong> includes everything it called. Sort by flat to find hot leaf code, by cum to find which high-level operation is expensive. The views: <code>top</code> (table), <code>list Func</code> (annotated source lines), <code>peek Func</code> (callers and callees), and the flame graph in <code>-http</code> mode, where width is cum and you read from the bottom up. Useful options: <code>-sample_index=alloc_space</code> versus <code>inuse_space</code> on heap profiles (allocation rate versus retained memory: the first drives GC CPU, the second drives RSS), <code>-diff_base=old.pprof</code> to subtract one profile from another, <code>-focus</code>/<code>-ignore</code> regexes to cut noise, and <code>-tags</code> to see profiler labels set with <code>pprof.Do</code>.</p>
+
+  <h3>3.4 The execution tracer</h3>
+  <p>A trace records every goroutine state transition (runnable, running, blocked on what), every GC phase, every syscall and network wait, and per-P activity, with nanosecond timestamps. <code>go tool trace trace.out</code> opens a browser UI with a timeline per processor, goroutine analysis, and latency histograms for network, sync and scheduler waits. It answers questions profiles cannot: "this request took 40 ms but used 2 ms of CPU; was it waiting for the network, a lock, the scheduler, or a GC assist?" User annotations (<code>trace.NewTask</code>, <code>trace.WithRegion</code>, <code>trace.Log</code>) mark application operations in the timeline. Since Go 1.22 the tracer's overhead is low enough (a few percent) to run in production for short windows, and the flight recorder makes it continuous.</p>
+
+  <h3>3.5 Benchmarks: <code>testing.B</code> and <code>b.Loop</code></h3>
+  <p>A benchmark is a function <code>func BenchmarkX(b *testing.B)</code> that the runner calls with increasing iteration counts until the run lasts about a second (<code>-benchtime</code>). Since Go 1.24, the body is written as <code>for b.Loop() { ... }</code>:</p>
+  <pre><code class="language-go">func BenchmarkValidate(b *testing.B) {
+	e := validEvent()          // setup: excluded from timing automatically
+	b.ReportAllocs()
+	for b.Loop() {             // replaces: b.ResetTimer(); for i := 0; i &lt; b.N; i++ {
+		if err := e.Validate(now); err != nil {
+			b.Fatal(err)
+		}
+	}
+}</code></pre>
+  <p><code>b.Loop</code> fixes the three classic mistakes of the old <code>b.N</code> loop: setup before the loop is excluded without <code>ResetTimer</code>; the function under test is not inlined into the loop in a way that lets the compiler delete it as dead code (the JMH <code>Blackhole</code> problem); and the benchmark function body runs only once, so expensive setup is not repeated for each <code>b.N</code> probe. <code>b.RunParallel</code> runs the body on <code>GOMAXPROCS</code> goroutines for contention benchmarks, <code>b.Run</code> creates sub-benchmarks for parameter sweeps, and <code>-cpu=1,2,4</code> repeats under different <code>GOMAXPROCS</code>.</p>
+  <p>Unlike JMH, Go benchmarks need no warm-up iterations or forks: there is no JIT to warm up, and the code that runs in the benchmark is the code that runs in production (modulo PGO). That makes Go microbenchmarks easier to write correctly, but noise from the machine is the same, which is what benchstat is for.</p>
+
+  <h3>3.6 Comparing benchmarks: benchstat</h3>
+  <p>One run of a benchmark is an anecdote. benchstat takes several runs of the old and new code (<code>-count=10</code>), reports the median and a confidence interval for each, and tests whether the difference is statistically significant with a Mann-Whitney U test, printing <code>~</code> when it is not. The workflow: run the old code with <code>-count=10</code> into <code>old.txt</code>, run the new code into <code>new.txt</code>, then <code>benchstat old.txt new.txt</code>. Interleaving runs (old, new, old, new) reduces the effect of slow drift such as thermal throttling; <code>-col /impl</code> compares sub-benchmarks within one file. §6 explains the statistics.</p>
+
+  <h3>3.7 Tests: table-driven, parallel, deterministic</h3>
+  <p>Go's test runner is part of the toolchain: files ending in <code>_test.go</code>, functions <code>TestXxx(t *testing.T)</code>, assertions written as plain <code>if</code> statements with <code>t.Errorf</code>/<code>t.Fatalf</code>. The dominant idiom is the <strong>table-driven test</strong>: a slice of anonymous structs, one per case, iterated with <code>t.Run(tt.name, ...)</code> so each case is a named subtest that can be selected with <code>-run 'TestValidate/zero_time'</code>. It is <code>@ParameterizedTest</code> with <code>@MethodSource</code>, without the annotation. <code>t.Parallel()</code> runs subtests concurrently; since Go 1.22 the loop variable is per-iteration, so the old <code>tt := tt</code> line is no longer needed. <code>t.Cleanup</code> replaces <code>@AfterEach</code>, <code>t.TempDir</code> and <code>t.Setenv</code> clean up after themselves, and <code>TestMain</code> replaces <code>@BeforeAll</code> for package-wide setup.</p>
+  <p>Determinism comes from injection, not mocking frameworks: ingestgw injects <code>Now func() time.Time</code> and <code>getenv func(string) string</code>, and declares small interfaces at the consumer (<code>Submitter</code>, <code>Sink</code>) so tests pass hand-written fakes. Mock generators (gomock, mockery) exist and are useful for large interfaces, but a ten-line fake is usually clearer. For time-dependent concurrent code, Go 1.25's <code>testing/synctest</code> runs a test in a "bubble" with a fake clock that advances when all goroutines are blocked, making tests of timeouts and tickers instant and deterministic.</p>
+
+  <h3>3.8 The race detector</h3>
+  <p><code>go test -race</code> instruments memory accesses (it is ThreadSanitizer) and reports any pair of accesses to the same location from different goroutines without a happens-before relationship. It finds only races that actually occur during the run, costs roughly 5–10x CPU and memory, and has no false positives. Run every test in CI with <code>-race</code>; there is no Java equivalent in common use, and it is one of the strongest arguments for Go's concurrency tooling.</p>
+
+  <h3>3.9 Fuzzing</h3>
+  <p>A fuzz test, <code>func FuzzX(f *testing.F)</code>, seeds a corpus with <code>f.Add</code> and declares a target with <code>f.Fuzz(func(t *testing.T, data []byte) {...})</code>. Under plain <code>go test</code> it runs only the seeds (a fast regression test). Under <code>go test -fuzz=FuzzX</code>, the coverage-guided engine mutates inputs, keeps those that reach new code, and stops at the first failure, writing the input to <code>testdata/fuzz/FuzzX/</code> so it becomes a permanent regression case. Fuzz targets assert invariants ("never panics", "every failure is a 4xx", "accepted events have object payloads") rather than specific outputs, the same mindset as property-based testing with jqwik or Hypothesis (Chapter 4.4).</p>
+
+  <h3>3.10 HTTP and gRPC tests without ports</h3>
+  <p><code>httptest.NewRecorder</code> is a <code>ResponseWriter</code> that records the status, headers and body; call <code>handler.ServeHTTP(rec, req)</code> directly, the equivalent of <code>MockMvc</code>. <code>httptest.NewServer</code> starts a real server on a loopback port with a matching <code>Client()</code>, the equivalent of <code>@SpringBootTest(webEnvironment = RANDOM_PORT)</code>. For gRPC, <code>google.golang.org/grpc/test/bufconn</code> provides an in-memory listener, so the real server, interceptors and generated client run without a network, faster than an in-process grpc-java server.</p>
+
+  <h3>3.11 Integration tests with testcontainers-go</h3>
+  <p>testcontainers-go has the same model as the Java library: start a container from a module (<code>postgres.Run(ctx, "postgres:17-alpine", ...)</code>), wait for readiness, get a connection string, and terminate in cleanup. Keep these tests behind a build tag (<code>//go:build integration</code>) so <code>go test ./...</code> stays fast and hermetic, and run <code>go test -tags=integration ./...</code> in a CI job that has Docker.</p>
+
+  <h3>3.12 Profile-guided optimisation</h3>
+  <p>PGO gives the compiler a CPU profile of a representative production run. The compiler uses it to inline functions on hot call paths beyond the normal inlining budget, and to devirtualise hot interface method calls (adding a fast path with a type check for the most common concrete type). Place the profile at <code>cmd/&lt;binary&gt;/default.pgo</code> and the default <code>-pgo=auto</code> picks it up; <code>go version -m binary</code> shows <code>-pgo=default.pgo</code> in the build settings. The Go team's documentation reports typical improvements of 2–14% CPU; the profile should come from production, and stale profiles degrade gracefully because the compiler matches by function and call-site position.</p>
+
+  <h3>3.13 Static binaries and minimal images</h3>
+  <p>With <code>CGO_ENABLED=0</code>, Go produces a statically linked binary: no libc, no dynamic loader, no runtime to install. It needs CA certificates for outbound TLS, timezone data if you use <code>time.LoadLocation</code> (or <code>import _ "time/tzdata"</code> to embed it), and a non-root user, which is exactly what <code>gcr.io/distroless/static-debian12:nonroot</code> provides. <code>-trimpath</code> removes local file paths for reproducible builds, <code>-ldflags="-s -w"</code> strips symbol tables and DWARF to shrink the binary (pprof still works because Go keeps its own function tables), and <code>-X main.version=...</code> stamps the version. Cross-compilation is <code>GOOS=linux GOARCH=arm64 go build</code>, with no toolchain to install.</p>
+
+  <h3>3.14 GOMAXPROCS, GOGC and GOMEMLIMIT in containers</h3>
+  <p><strong><code>GOMAXPROCS</code></strong> is the number of OS threads that execute Go code simultaneously. Before Go 1.25 it defaulted to the host's CPU count, so a pod limited to 2 CPUs on a 64-core node ran 64 Ps, burned its CFS quota in a fraction of each 100 ms period and was throttled, producing latency spikes; the fix was <code>go.uber.org/automaxprocs</code> or setting the variable. Since Go 1.25, on Linux, the runtime reads the cgroup CPU limit, uses the lower of the limit and the CPU count (rounded up), and re-checks periodically, unless <code>GOMAXPROCS</code> is set explicitly. It ignores CPU <em>requests</em>. <span class="tag version">Version-sensitive · checked Nov 2026</span> Our container test with <code>docker run --cpus=1</code> logged <code>gomaxprocs: 2</code> rather than 1: check the release notes for the exact rounding and minimum on your Go version, and set <code>GOMAXPROCS</code> explicitly if you need a specific value.</p>
+  <p><strong><code>GOGC</code></strong> (default 100) sets the heap growth target: the next GC starts when the heap reaches live heap × (1 + GOGC/100). <strong><code>GOMEMLIMIT</code></strong> (Go 1.19+) is a soft limit on total Go runtime memory: as the process approaches it, the GC runs more often regardless of <code>GOGC</code>. Set it to about 80–90% of the container memory limit, leaving room for non-heap memory (goroutine stacks, OS buffers, cgo). This is the Go counterpart of <code>-XX:MaxRAMPercentage</code>, with an important difference: it is soft. If the live heap genuinely exceeds the limit, the GC will not kill the process; it will run continuously (with a cap on GC CPU of about 50% to avoid a death spiral) and the kernel OOM killer has the final word.</p>
+
+  <h3>3.15 Graceful shutdown on Kubernetes</h3>
+  <p>When Kubernetes deletes a pod, two things happen <em>concurrently</em>: the kubelet sends <code>SIGTERM</code> to the container, and the endpoints controller removes the pod from Service endpoints, which kube-proxy, ingress controllers and service meshes learn about over the following seconds. A process that exits immediately on <code>SIGTERM</code> drops requests that are still being routed to it. The correct sequence, implemented in ingestgw's <code>main.go</code>, is: fail readiness, keep serving for a drain delay, then <code>Shutdown</code> the HTTP server (which closes listeners and waits for in-flight requests), <code>GracefulStop</code> the gRPC server (bounded by a timeout, since streams can be long), drain the worker pool, and flush telemetry, all within <code>terminationGracePeriodSeconds</code>. Spring Boot does the middle part with <code>server.shutdown=graceful</code> and <code>spring.lifecycle.timeout-per-shutdown-phase</code>; the drain delay is usually a <code>preStop</code> sleep there too.</p>
+
+  <h3>3.16 Configuration and observability</h3>
+  <p>Configuration follows twelve-factor: environment variables parsed once into a typed struct, all errors reported together, secrets from Kubernetes Secrets or a secrets manager (never a ConfigMap), and no hot reload unless a specific setting requires it. Observability is the same three pillars as in Spring: <code>log/slog</code> JSON logs with request and trace IDs (Logback JSON encoder plus MDC), Prometheus metrics from <code>client_golang</code> with the Go runtime collector (Micrometer with JVM metrics), and OpenTelemetry traces through <code>otelhttp</code> and <code>otelgrpc</code> exported over OTLP (the OpenTelemetry Java agent). The difference is that Go has no agent that instruments bytecode: instrumentation is explicit wrapping in code, which ingestgw does in <code>main.go</code> and <code>grpcapi.NewServer</code>.</p>
+</section>
+
+<section id="internals">
+  <h2>4. Internal Working: How the Tools and the Runtime Produce Their Numbers</h2>
+
+  <h3>4.1 How the CPU profiler samples</h3>
+  <p>When you request a CPU profile, the runtime arms a per-thread CPU-time timer on Linux (<code>timer_create</code> with <code>CLOCK_THREAD_CPUTIME_ID</code>, used since Go 1.18; earlier versions used a process-wide <code>setitimer</code>, which under-sampled busy multi-threaded programs). Each time a thread consumes 10 ms of CPU, the kernel delivers <code>SIGPROF</code> to it; the signal handler walks the goroutine's stack using the runtime's frame tables and writes the stack into a lock-free buffer; a background goroutine aggregates stacks into counts and writes the protobuf-encoded profile when the duration ends. Two consequences: the profile includes runtime work (GC, scheduler, syscalls) attributed to <code>runtime.*</code> frames, and frames are exact for Go code, including inlined functions, because the compiler records inlining information.</p>
+  <p>In our load-test profile, <code>internal/runtime/syscall/linux.Syscall6</code> was the top flat entry at 15–18%: that is the <code>read</code> and <code>write</code> system calls of the network path. Only about 17% of cumulative time was spent in our handler (<code>handleIngest</code>), and about 42% inside <code>otelhttp</code>'s wrapper (which includes everything beneath it). The lesson matches most I/O services: the business logic is cheap; the per-request overheads (syscalls, header parsing, allocations, instrumentation) dominate.</p>
+
+  <h3>4.2 How heap profiling samples</h3>
+  <p>The allocator decides, on average once per <code>runtime.MemProfileRate</code> bytes (512 KiB by default), to record the stack of an allocation, using a randomised interval so small and large allocations are sampled proportionally. Recorded samples are scaled up by the sampling probability when the profile is written. The profile reports, per stack, objects and bytes allocated in total (<code>alloc_*</code>) and still live (<code>inuse_*</code>) <em>as of the most recent completed GC</em>; freshly allocated garbage does not appear as in-use until a GC has run. Because the profile is always on at low cost, you can fetch <code>/debug/pprof/heap</code> from production at any time.</p>
+
+  <h3>4.3 Block and mutex profiles</h3>
+  <p>With <code>SetBlockProfileRate(rate)</code>, every blocking event (channel operation, <code>select</code>, <code>sync.Mutex</code> wait, <code>sync.Cond</code>, <code>WaitGroup</code>) lasting <code>rate</code> nanoseconds or more is recorded, and shorter ones are sampled proportionally; rate 1 records everything and is expensive. With <code>SetMutexProfileFraction(n)</code>, one in <code>n</code> contention events is recorded, and the delay is attributed to the stack of the goroutine that <strong>releases</strong> the lock, because that is the code holding others up. Our rate-limiter benchmark showed exactly this: 99% of contention delay attributed to <code>sync.(*Mutex).Unlock</code> inside <code>(*Keyed).Allow</code>, which pointed straight at the single global map lock.</p>
+
+  <h3>4.4 What the execution tracer records</h3>
+  <p>The Go 1.22+ tracer writes per-thread event batches into buffers with timestamps from the CPU's cycle counter, partitioned into generations so a trace can be split and parsed incrementally (which is what makes the flight recorder possible: it keeps the last generations in a ring and discards older ones). Events include goroutine create/start/block/unblock with reason codes, P start/stop, GC start/end and mark assists, syscall enter/exit, heap size changes and user annotations. The UI reconstructs from these the per-goroutine time breakdown: execution, scheduler wait (runnable but not running), sync block, network wait, syscall and GC assist.</p>
+
+  <h3>4.5 How PGO changes code generation</h3>
+  <p>The compiler builds a weighted call graph from the profile's stacks. Call sites whose edges carry a significant share of samples ("hot" edges) get a larger inlining budget, so a function that is too big to inline normally can be inlined where it matters, and only there. For hot indirect calls through an interface, the compiler adds a guarded direct call to the most frequent concrete type (<code>if t, ok := x.(*Concrete); ok { t.M() } else { x.M() }</code>), which enables inlining of the concrete method. Hot functions are also laid out with better block ordering. The binary is slightly larger (ours grew from 22.34 MB to 22.45 MB) and builds are slower (our PGO build took 26 s versus a few seconds with a warm cache), which is why Uber's write-up spends much of its effort on build-time cost.</p>
+
+  <h3>4.6 The GC pacer, GOGC and GOMEMLIMIT</h3>
+  <p>Go's collector is concurrent, tri-colour mark-and-sweep, non-moving and non-generational. The pacer decides when to start a cycle so that marking finishes just as the heap reaches its target. Goroutines that allocate during marking may be drafted into <em>mark assists</em> proportional to their allocation, which is how a high allocation rate turns directly into request latency: the allocating request does GC work. Since Go 1.26 the default collector is Green Tea, which scans memory span by span rather than object by object for better cache locality; the Go team estimates 10–40% less GC overhead for GC-heavy programs. <span class="tag version">Version-sensitive · checked Nov 2026</span> With a memory limit set, the pacer computes the heap target as the minimum of the <code>GOGC</code> target and the limit minus non-heap memory, and a GC CPU limiter caps GC at about 50% of CPU to avoid a death spiral.</p>
+
+  <h3>4.7 Container-aware GOMAXPROCS</h3>
+  <p>At startup and periodically afterwards, the Go 1.25+ runtime on Linux reads the cgroup v1 or v2 CPU bandwidth limit (<code>cpu.max</code> quota/period), divides, rounds up, and uses the lower of that and the number of CPUs in the affinity mask. Changing it later (for example through in-place pod resize) updates <code>GOMAXPROCS</code> without a restart. Setting <code>GOMAXPROCS</code> in the environment, or calling <code>runtime.GOMAXPROCS(n)</code>, disables the automatic behaviour, and <code>GODEBUG</code> settings can disable it for compatibility. The behaviour is gated on the module's <code>go</code> directive being 1.25 or later. <span class="tag version">Version-sensitive · checked Nov 2026</span></p>
+
+  <h3>4.8 What happens during a rolling update</h3>
+  <p>Step by step for one ingestgw pod, with the manifest in §7.9 (<code>terminationGracePeriodSeconds: 35</code>, drain delay 5 s, shutdown timeout 25 s):</p>
+  <ol>
+    <li>t=0: the API server marks the pod Terminating. In parallel, the kubelet sends SIGTERM and the endpoints controller removes the pod from EndpointSlices.</li>
+    <li><code>signal.NotifyContext</code> cancels <code>ctx</code>; the errgroup context follows; the shutdown goroutine sets readiness false and sets gRPC health to NOT_SERVING.</li>
+    <li>t=0–5 s: the drain delay. Requests still arriving from proxies that have not yet seen the endpoint removal are served normally.</li>
+    <li>t=5 s: <code>httpSrv.Shutdown</code> closes the listener, closes idle keep-alive connections, and waits for active requests; <code>stopGRPC</code> sends GOAWAY and waits for in-flight RPCs, falling back to <code>Stop</code> at the deadline.</li>
+    <li><code>pool.Close</code> closes the queue; workers flush everything; the store pool closes.</li>
+    <li>Telemetry flushes; <code>run</code> returns; the process exits 0, typically well inside the 35 s grace period. If anything overran, the kubelet's SIGKILL at t=35 s is the backstop.</li>
+  </ol>
+  <p>Our local run showed the sequence in the JSON logs: <code>shutdown started</code> at 12:28:57.551 and <code>shutdown complete</code> at 12:28:58.552, exactly the 1 s drain delay configured for that run plus a few milliseconds of draining.</p>
+</section>
+
+<section id="architecture">
+  <h2>5. Architecture: The Production Lifecycle of ingestgw</h2>
+  <h3>5.1 From commit to running pod</h3>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  A["git push"] --> B["CI: go vet, staticcheck, govulncheck"]
+  B --> C["go test -race ./..."]
+  C --> D["go test -tags=integration with testcontainers"]
+  D --> E["fuzz seeds + short fuzz run"]
+  E --> F["benchmarks vs main, benchstat gate"]
+  F --> G["docker build: static binary with default.pgo, distroless nonroot"]
+  G --> H["sign image, SBOM"]
+  H --> I["deploy: rolling update, readiness gates"]
+  I --> J["production: Prometheus, OTel traces, continuous profiling"]
+  J -->|"weekly CPU profile export"| K["refresh cmd/ingestgw/default.pgo"]
+  K --> A
+</pre>
+<figcaption>Figure 5.4.1 — The build, verification and feedback loop. Production profiles flow back into the next build through PGO.</figcaption>
+</figure>
+  <p><strong>Reading the diagram:</strong> every box is a standard Go command or a thin wrapper around one; there is no build plugin ecosystem to maintain. The loop at the bottom is what distinguishes a mature Go deployment: profiles from production are both a diagnostic tool and a build input. The benchmark gate should compare against the main branch on the same CI machine type and fail only on statistically significant regressions in the benchmarks you care about, otherwise it becomes noise that everyone learns to ignore.</p>
+
+  <h3>5.2 Graceful shutdown under Kubernetes</h3>
+<figure class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  participant K as Kubelet
+  participant EP as Endpoints and proxies
+  participant P as ingestgw process
+  participant Q as Worker pool
+  participant DB as PostgreSQL
+  K->>P: SIGTERM
+  K->>EP: pod removed from EndpointSlice
+  P->>P: readiness false, gRPC health NOT_SERVING
+  Note over P: drain delay 5s, still serving late-routed requests
+  EP-->>P: traffic stops arriving
+  P->>P: http Shutdown and gRPC GracefulStop
+  P->>Q: Close, no new submits
+  Q->>DB: flush remaining batches
+  Q-->>P: drained
+  P->>P: flush spans, exit 0
+  Note over K: SIGKILL only if still running after 35s
+</pre>
+<figcaption>Figure 5.4.2 — Shutdown ordering. Intake stops before the queue drains, and the queue drains before the process exits.</figcaption>
+</figure>
+  <p><strong>Reading the diagram:</strong> the first two arrows happen at the same time, which is the whole reason for the drain delay: the process cannot know when every proxy has stopped routing to it. The budget must satisfy drain delay + HTTP/gRPC drain + queue drain + telemetry flush &lt; <code>terminationGracePeriodSeconds</code>; §6.4 computes it.</p>
+
+  <h3>5.3 Diagnosing a latency problem</h3>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart TD
+  S["p99 latency regression"] --> A{"CPU near the limit or throttled?"}
+  A -->|Yes| B["CPU profile: what grew? diff against last week"]
+  A -->|No| C{"Time spent off-CPU?"}
+  C -->|"waiting on DB or downstream"| D["Distributed trace spans, pool wait metrics"]
+  C -->|"waiting on locks or channels"| E["Block and mutex profiles"]
+  C -->|"unclear, spiky"| F["Execution trace or flight recorder snapshot"]
+  B --> G{"GC or allocation heavy?"}
+  G -->|Yes| H["Heap profile alloc_space, reduce allocations, set GOMEMLIMIT"]
+  G -->|No| I["Optimise hot code, then consider PGO"]
+</pre>
+<figcaption>Figure 5.4.3 — Which tool answers which latency question.</figcaption>
+</figure>
+  <p><strong>Reading the diagram:</strong> the first question is always on-CPU versus off-CPU, because the CPU profile is blind to waiting. Throttling shows up as <code>container_cpu_cfs_throttled_periods_total</code> in cAdvisor metrics; a CPU-bound regression shows up as a fatter flame graph; anything else needs wall-clock tools. Spiky tail latency with no obvious culprit (GC assists, scheduler latency, a burst of syscalls) is exactly what execution traces were built for.</p>
+</section>
+
+<section id="math">
+  <h2>6. The Math: Statistics, GC Cost and Budgets</h2>
+  <h3>6.1 Why one benchmark run proves nothing</h3>
+  <p>Intuition: if two runs of the same binary differ by 5%, a 5% "improvement" between two binaries is indistinguishable from noise. Benchmarks are samples from a noisy distribution, so we compare distributions. benchstat reports, for each benchmark, the median of \( n \) runs and a confidence interval, and applies the Mann-Whitney U test, a non-parametric test that asks whether values from one sample tend to be larger than values from the other without assuming normality. For samples \( X \) and \( Y \) of sizes \( n_1, n_2 \):</p>
+  \[ U = \sum_{i=1}^{n_1} \sum_{j=1}^{n_2} \mathbf{1}[X_i &gt; Y_j] + \tfrac{1}{2}\mathbf{1}[X_i = Y_j] \]
+  <p>and the p-value is the probability of a \( U \) at least this extreme if both samples came from the same distribution. benchstat's default threshold is \( \alpha = 0.05 \). With \( n = 8 \) per side, the smallest achievable p-value is about 0.0002, so complete separation is detectable; with \( n = 3 \) it is 0.1, so <em>no</em> difference can ever be significant. That is why the commands in this chapter use <code>-count=8</code> or more.</p>
+  <p>Our measured examples: replacing a regexp token check with a byte loop gave <code>771.1n ± 4%</code> → <code>143.0n ± 4%</code>, −81.45% with p=0.000 (n=8); sharding the rate limiter gave <code>175.10n ± 6%</code> → <code>97.66n ± 4%</code>, −44.23% with p=0.000 (n=8). Both are real effects. The end-to-end PGO comparison below is the cautionary tale.</p>
+
+  <h3>6.2 Drift: the PGO measurement</h3>
+  <p><span class="tag illus">Illustrative</span> We ran the gateway under the same 64-connection load, 10 s per run, on the same VM:</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Order</th><th>Binary</th><th>req/s</th></tr></thead>
+    <tbody>
+      <tr><td>1, 2</td><td>default build</td><td>29,715 · 28,576</td></tr>
+      <tr><td>3, 4</td><td>PGO build</td><td>25,949 · 25,209</td></tr>
+      <tr><td>5 (8 s)</td><td>PGO build</td><td>25,836</td></tr>
+      <tr><td>6 (8 s)</td><td>default build</td><td>24,472</td></tr>
+      <tr><td>7 (8 s)</td><td>PGO build</td><td>26,437</td></tr>
+      <tr><td>8 (8 s)</td><td>default build</td><td>24,079</td></tr>
+    </tbody>
+  </table></div>
+  <p>Run back to back, PGO looks 12% <em>slower</em>. Interleaved, it looks 6–8% faster. The explanation is drift: throughput fell over time for both binaries (the events table grew by hundreds of thousands of rows, PostgreSQL's background work competed for the same four CPUs, and the load generator shares the machine). Sequential A-then-B designs confound the treatment with time. Interleaving (ABAB) and many repetitions remove the confounder; separate machines for load generation and the system under test remove the shared-CPU noise. Only after that does the Go team's 2–14% expectation become testable.</p>
+
+  <h3>6.3 GC cost model</h3>
+  <p>With live heap \( H_{\text{live}} \) and <code>GOGC</code> = \( g \), the heap target is</p>
+  \[ H_{\text{target}} = H_{\text{live}} \left(1 + \frac{g}{100}\right) \]
+  <p>A GC cycle runs each time the program allocates \( H_{\text{target}} - H_{\text{live}} = H_{\text{live}} \cdot g/100 \) bytes, so with allocation rate \( a \) bytes/s the cycle frequency is</p>
+  \[ f_{\text{GC}} = \frac{a}{H_{\text{live}} \cdot g / 100} \]
+  <p>and since each cycle's mark cost is roughly proportional to \( H_{\text{live}} \) (plus roots), GC CPU is roughly proportional to \( a / (g/100) \): <strong>independent of live heap size, proportional to allocation rate, inversely proportional to GOGC</strong>. Doubling <code>GOGC</code> halves GC CPU and doubles the headroom memory. <span class="tag illus">Illustrative</span> In our heap profile, about 2.2 GB had been allocated since process start, during one 10 s load run of about 260,000 requests: roughly 8 KB per request (headers, request copies, JSON buffers, telemetry attributes), with a live heap of about 10 MB (<code>go_memstats_heap_inuse_bytes</code> was 10.7 MB). With \( g = 100 \), that is a GC cycle every 10 MB of allocation, many per second; this is a workload where reducing per-request allocation, or raising <code>GOGC</code> while <code>GOMEMLIMIT</code> guards the ceiling, directly buys CPU.</p>
+  <p>With a memory limit \( M \), the target becomes \( \min(H_{\text{target}}, M - \text{non-heap}) \), so setting <code>GOGC=off</code> together with <code>GOMEMLIMIT</code> means "use all the memory you are allowed, collect only when near the limit": the most CPU-efficient configuration for a service with a small, stable live heap, and the most dangerous if the live heap can grow toward the limit.</p>
+
+  <h3>6.4 The shutdown budget</h3>
+  \[ T_{\text{drain delay}} + T_{\text{in-flight}} + T_{\text{queue}} + T_{\text{flush}} &lt; T_{\text{grace}} \]
+  <p>The queue term is bounded by Chapter 5.3's \( Q/\mu \): with \( Q = 20{,}000 \) and \( \mu \approx 60{,}000 \) events/s it is about 0.3 s in normal conditions, but if the database is slow (the most likely reason the queue is full) \( \mu \) could be 2,000/s and the queue term 10 s. With a 5 s drain delay, 15 s write timeout for in-flight requests in the worst case, 10 s queue and 1 s flush, we need \( T_{\text{grace}} &gt; 31 \) s: hence 35 s in the manifest and a 25 s internal shutdown timeout, so the process gives up and reports (rather than being SIGKILLed silently) before the kubelet's deadline.</p>
+
+  <h3>6.5 Memory sizing in the pod</h3>
+  <p>For a 1 GiB limit: reserve about 10% for non-heap runtime memory, stacks and OS buffers, and set <code>GOMEMLIMIT=900MiB</code>. The worst-case live heap is the queue's byte bound (§6.3 of Chapter 5.3, or Exercise 5's byte budget) plus in-flight request bodies (connections × <code>maxBodyBytes</code>, 1 MiB each in the worst case, which is why a connection limit or the byte budget matters) plus caches. If that worst case exceeds about 70% of the limit, the GC will run constantly near the limit: lower the bounds rather than raising the limit blindly.</p>
+
+  <h3>6.6 Cost per unit of work</h3>
+  <p>For the language comparison, the metric that matters to the business is cost per unit of work at a latency objective, not peak throughput:</p>
+  \[ \text{cost per million requests} = \frac{(\text{vCPU price} \times c + \text{GB price} \times m) \times 10^6}{\text{sustainable req/s at the p99 objective} \times 3600} \]
+  <p>per hour of pod time, where \( c \) and \( m \) are the pod's CPU and memory requests. Memory per pod is where Go and Java differ most for I/O-bound services; CPU per request differs less once the JVM is warm. Measure this for your own workload before and after any migration; §10 explains which way the terms usually move.</p>
+</section>
+
+<section id="code">
+  <h2>7. Code: Testing, Profiling and Shipping ingestgw</h2>
+  <p>This section completes the project from Chapter 5.3. Every Go file shown was compiled with Go 1.26 and every test passed with <code>go test -race</code>; the integration test ran against a real PostgreSQL 17 container; outputs are pasted from the actual runs. The Java snippets are for comparison and were not compiled here.</p>
+
+  <h3>7.1 The test pyramid in one module</h3>
+  <pre><code class="language-plaintext">$ go vet ./... &amp;&amp; go test -race -count=1 ./...
+ok   example.com/ingestgw/internal/grpcapi   1.053s
+ok   example.com/ingestgw/internal/httpapi   1.146s
+ok   example.com/ingestgw/internal/ingest    1.074s
+
+$ go test -tags=integration -count=1 ./internal/store
+ok   example.com/ingestgw/internal/store     4.899s     # container start included</code></pre>
+
+  <h3>7.2 Table-driven unit tests and a b.Loop benchmark</h3>
+  <div class="code-tabs">
+  <pre data-lang="Go"><code class="language-go">package ingest
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+)
+
+var now = time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+
+func validEvent() Event {
+	return Event{
+		ID: "evt-1", Tenant: "acme", Type: "order.created",
+		OccurredAt: now.Add(-time.Second),
+		Payload:    json.RawMessage(`{"order_id":42}`),
+	}
+}
+
+func TestValidate(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*Event)
+		fields []string // expected invalid fields, in order; nil means valid
+	}{
+		{"valid", func(*Event) {}, nil},
+		{"missing id", func(e *Event) { e.ID = "" }, []string{"id"}},
+		{"id too long", func(e *Event) { e.ID = strings.Repeat("a", MaxIDLen+1) }, []string{"id"}},
+		{"id with space", func(e *Event) { e.ID = "a b" }, []string{"id"}},
+		{"bad type", func(e *Event) { e.Type = "order/created" }, []string{"type"}},
+		{"zero time", func(e *Event) { e.OccurredAt = time.Time{} }, []string{"occurred_at"}},
+		{"future within skew", func(e *Event) { e.OccurredAt = now.Add(MaxClockSkew) }, nil},
+		{"future beyond skew", func(e *Event) { e.OccurredAt = now.Add(MaxClockSkew + time.Second) }, []string{"occurred_at"}},
+		{"null payload", func(e *Event) { e.Payload = json.RawMessage("null") }, []string{"payload"}},
+		{"array payload", func(e *Event) { e.Payload = json.RawMessage(`[1,2]`) }, []string{"payload"}},
+		{"payload too big", func(e *Event) {
+			e.Payload = json.RawMessage(`{"x":"` + strings.Repeat("a", MaxPayload) + `"}`)
+		}, []string{"payload"}},
+		{"everything wrong", func(e *Event) { *e = Event{} }, []string{"id", "tenant", "type", "occurred_at", "payload"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			e := validEvent()
+			tt.mutate(&amp;e)
+			err := e.Validate(now)
+			if tt.fields == nil {
+				if err != nil {
+					t.Fatalf("want valid, got %v", err)
+				}
+				return
+			}
+			ve, ok := err.(*ValidationError)
+			if !ok {
+				t.Fatalf("want *ValidationError, got %T (%v)", err, err)
+			}
+			var got []string
+			for _, f := range ve.Fields {
+				got = append(got, f.Field)
+			}
+			if strings.Join(got, ",") != strings.Join(tt.fields, ",") {
+				t.Errorf("invalid fields = %v, want %v", got, tt.fields)
+			}
+		})
+	}
+}
+
+func BenchmarkValidate(b *testing.B) {
+	e := validEvent()
+	b.ReportAllocs()
+	for b.Loop() { // Go 1.24+: no b.ResetTimer, no dead-code elimination of the body
+		if err := e.Validate(now); err != nil {
+			b.Fatal(err)
+		}
+	}
+}</code></pre>
+  <pre data-lang="Java"><code class="language-java">// JUnit 5 equivalent of the table: one @MethodSource row per case
+class EventValidationTest {
+    static final Instant NOW = Instant.parse("2026-11-30T12:00:00Z");
+
+    static Stream&lt;Arguments&gt; cases() {
+        return Stream.of(
+            Arguments.of("valid",        (UnaryOperator&lt;Event&gt;) e -&gt; e,                    List.of()),
+            Arguments.of("missing id",   (UnaryOperator&lt;Event&gt;) e -&gt; e.withId(""),         List.of("id")),
+            Arguments.of("zero time",    (UnaryOperator&lt;Event&gt;) e -&gt; e.withOccurredAt(null), List.of("occurred_at")));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("cases")
+    void validate(String name, UnaryOperator&lt;Event&gt; mutate, List&lt;String&gt; invalidFields) {
+        var violations = validator.validate(mutate.apply(validEvent()));
+        assertThat(violations).extracting(v -&gt; v.getPropertyPath().toString())
+                              .containsExactlyInAnyOrderElementsOf(invalidFields);
+    }
+}
+
+// JMH equivalent of BenchmarkValidate: forks and warm-up are mandatory on the JVM
+@State(Scope.Benchmark) @Fork(2) @Warmup(iterations = 5) @Measurement(iterations = 10)
+@BenchmarkMode(Mode.AverageTime) @OutputTimeUnit(TimeUnit.NANOSECONDS)
+public class ValidateBench {
+    Event e = validEvent();
+    @Benchmark public void validate(Blackhole bh) { bh.consume(EventValidator.validate(e, NOW)); }
+}</code></pre>
+  </div>
+  <p>The Go table is plain data plus a loop; the Java version needs a method source, argument factories and an assertion library. Neither is wrong; the Go version is simply more explicit, and failures print the case name (<code>--- FAIL: TestValidate/zero_time</code>). The benchmark needs no fork or warm-up because there is no JIT whose state could differ between runs.</p>
+
+  <h3>7.3 Concurrency tests for the worker pool</h3>
+  <pre data-file="internal/ingest/pool_test.go"><code class="language-go">package ingest
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
+
+// recordingSink counts events and can block until released.
+type recordingSink struct {
+	mu      sync.Mutex
+	events  int
+	batches int
+	gate    chan struct{} // nil: never block
+}
+
+func (s *recordingSink) WriteBatch(ctx context.Context, events []Event) error {
+	if s.gate != nil {
+		select {
+		case &lt;-s.gate:
+		case &lt;-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events += len(events)
+	s.batches++
+	return nil
+}
+
+func TestPoolFlushesEverythingOnClose(t *testing.T) {
+	sink := &amp;recordingSink{}
+	p := NewPool(PoolConfig{Workers: 3, QueueSize: 1000, BatchSize: 64, FlushInterval: time.Hour}, sink, nil, quiet)
+	for range 1000 {
+		if err := p.TrySubmit(validEvent()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if sink.events != 1000 {
+		t.Fatalf("flushed %d events, want 1000", sink.events)
+	}
+	if err := p.TrySubmit(validEvent()); !errors.Is(err, ErrClosed) {
+		t.Fatalf("after Close: got %v, want ErrClosed", err)
+	}
+}
+
+func TestPoolShedsLoadWhenFull(t *testing.T) {
+	sink := &amp;recordingSink{gate: make(chan struct{})} // every write blocks
+	p := NewPool(PoolConfig{Workers: 1, QueueSize: 4, BatchSize: 1, FlushInterval: time.Hour}, sink, nil, quiet)
+
+	var accepted, shed int
+	for range 20 {
+		switch err := p.TrySubmit(validEvent()); {
+		case err == nil:
+			accepted++
+		case errors.Is(err, ErrQueueFull):
+			shed++
+		default:
+			t.Fatal(err)
+		}
+	}
+	// 4 in the queue + at most 1 held by the blocked worker.
+	if accepted &lt; 4 || accepted &gt; 5 || shed != 20-accepted {
+		t.Fatalf("accepted=%d shed=%d", accepted, shed)
+	}
+	close(sink.gate) // release the sink and drain
+	if err := p.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if sink.events != accepted {
+		t.Fatalf("stored %d, accepted %d", sink.events, accepted)
+	}
+}
+
+func TestSubmitBlocksUntilContextDone(t *testing.T) {
+	sink := &amp;recordingSink{gate: make(chan struct{})}
+	p := NewPool(PoolConfig{Workers: 1, QueueSize: 1, BatchSize: 1, FlushInterval: time.Hour}, sink, nil, quiet)
+	defer func() { close(sink.gate); _ = p.Close(context.Background()) }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	var blockedErr atomic.Value
+	for range 3 { // the third must wait: 1 in worker, 1 in queue
+		if err := p.Submit(ctx, validEvent()); err != nil {
+			blockedErr.Store(err)
+			break
+		}
+	}
+	if err, _ := blockedErr.Load().(error); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v, want DeadlineExceeded", err)
+	}
+}
+
+type nopSink struct{}
+
+func (nopSink) WriteBatch(context.Context, []Event) error { return nil }
+
+func BenchmarkPoolSubmit(b *testing.B) {
+	p := NewPool(PoolConfig{Workers: 4, QueueSize: 1 &lt;&lt; 16, BatchSize: 512, FlushInterval: time.Millisecond}, nopSink{}, nil, quiet)
+	defer p.Close(context.Background())
+	e := validEvent()
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if err := p.Submit(ctx, e); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}</code></pre>
+  <p>The tests cover the three behaviours that matter: everything accepted is flushed on <code>Close</code>; a full queue sheds rather than blocks; <code>Submit</code> blocks until its context expires. The gated sink makes the test deterministic: workers block on <code>gate</code> until the test closes it, so the queue's state is known without sleeps. All of them run under <code>-race</code>.</p>
+
+  <h3>7.4 HTTP handler tests with httptest</h3>
+  <pre data-file="internal/httpapi/server_test.go"><code class="language-go">package httpapi
+
+import (
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"example.com/ingestgw/internal/auth"
+	"example.com/ingestgw/internal/ingest"
+	"example.com/ingestgw/internal/obs"
+	"example.com/ingestgw/internal/ratelimit"
+)
+
+const testKey = "test-key-0123456789abcdef"
+
+// fakePool lets each test choose the submit result.
+type fakePool struct {
+	err  error
+	seen []ingest.Event
+}
+
+func (f *fakePool) TrySubmit(e ingest.Event) error {
+	if f.err == nil {
+		f.seen = append(f.seen, e)
+	}
+	return f.err
+}
+
+func newTestRouter(t *testing.T, pool Submitter) http.Handler {
+	t.Helper()
+	keys, err := auth.ParseAPIKeys(testKey + ":acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return NewRouter(Deps{
+		Pool: pool, Keys: keys,
+		Limiter: ratelimit.NewKeyed(1000, 1000, time.Minute),
+		Metrics: obs.NewMetrics(),
+		Log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Now:     func() time.Time { return time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC) },
+	})
+}
+
+const okBody = `{"id":"e1","type":"order.created","occurred_at":"2026-11-30T11:59:00Z","payload":{"a":1}}`
+
+func TestIngest(t *testing.T) {
+	tests := []struct {
+		name       string
+		auth       string
+		body       string
+		poolErr    error
+		wantStatus int
+		wantInBody string
+	}{
+		{"accepted", "Bearer " + testKey, okBody, nil, 202, `"status":"accepted"`},
+		{"no credentials", "", okBody, nil, 401, "invalid API key"},
+		{"wrong key", "Bearer nope", okBody, nil, 401, "invalid API key"},
+		{"malformed json", "Bearer " + testKey, `{"id":`, nil, 400, "unexpected end"},
+		{"unknown field", "Bearer " + testKey, `{"id":"e1","colour":"red"}`, nil, 400, `unknown field \"colour\"`},
+		{"two values", "Bearer " + testKey, okBody + okBody, nil, 400, "single JSON value"},
+		{"invalid event", "Bearer " + testKey, `{"id":"e 1","type":"t","occurred_at":"2026-11-30T11:59:00Z","payload":{}}`, nil, 422, `"field":"id"`},
+		{"tenant mismatch", "Bearer " + testKey, `{"id":"e1","tenant":"other","type":"t","occurred_at":"2026-11-30T11:59:00Z","payload":{}}`, nil, 403, "does not match"},
+		{"queue full", "Bearer " + testKey, okBody, ingest.ErrQueueFull, 503, "queue is full"},
+		{"draining", "Bearer " + testKey, okBody, ingest.ErrClosed, 503, "shutting down"},
+		{"too large", "Bearer " + testKey, `{"id":"` + strings.Repeat("a", maxBodyBytes) + `"}`, nil, 413, "exceeds"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newTestRouter(t, &amp;fakePool{err: tt.poolErr})
+			req := httptest.NewRequest(http.MethodPost, "/v1/events", strings.NewReader(tt.body))
+			req.Header.Set("Content-Type", "application/json")
+			if tt.auth != "" {
+				req.Header.Set("Authorization", tt.auth)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d; body=%s", rec.Code, tt.wantStatus, rec.Body)
+			}
+			if !strings.Contains(rec.Body.String(), tt.wantInBody) {
+				t.Errorf("body %q does not contain %q", rec.Body, tt.wantInBody)
+			}
+			if rec.Header().Get("X-Request-ID") == "" {
+				t.Error("missing X-Request-ID")
+			}
+		})
+	}
+}
+
+func TestMethodNotAllowedIsAutomatic(t *testing.T) {
+	h := newTestRouter(t, &amp;fakePool{})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/events", nil))
+	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "POST" {
+		t.Fatalf("got %d Allow=%q", rec.Code, rec.Header().Get("Allow"))
+	}
+}
+
+// End-to-end over a real TCP socket, as the Go client sees it.
+func TestBatchOverRealServer(t *testing.T) {
+	pool := &amp;fakePool{}
+	srv := httptest.NewServer(newTestRouter(t, pool))
+	defer srv.Close()
+
+	body := `{"events":[` + okBody + `,{"id":"bad id","type":"t","occurred_at":"2026-11-30T11:59:00Z","payload":{}}]}`
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/events/batch", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+testKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var got batchResponse
+	if err := json.NewDecoder(resp.Body).Decode(&amp;got); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 202 || got.Accepted != 1 || len(got.Rejected) != 1 || got.Rejected[0].Index != 1 {
+		t.Fatalf("status=%d resp=%+v", resp.StatusCode, got)
+	}
+	if pool.seen[0].Tenant != "acme" {
+		t.Fatalf("tenant not bound from credentials: %+v", pool.seen[0])
+	}
+}</code></pre>
+  <p>The first test exercises the full router (all middleware, the mux, the handler) in memory, eleven cases covering every status the endpoint can return. The second proves the mux's automatic 405 with <code>Allow</code>. The third goes over a real socket with <code>httptest.NewServer</code> and checks that the tenant is bound from credentials rather than trusted from the body. Coverage for the package is 69.5% from these tests alone (<code>go test -cover</code>).</p>
+
+  <h3>7.5 Fuzzing the decoder and validator</h3>
+  <pre data-file="internal/httpapi/fuzz_test.go"><code class="language-go">package httpapi
+
+import (
+	"bytes"
+	"errors"
+	"testing"
+	"time"
+
+	"example.com/ingestgw/internal/ingest"
+)
+
+// FuzzDecodeAndValidate checks that arbitrary bytes never panic the decoder
+// or validator, and that every failure is classified as a requestError.
+// Run: go test ./internal/httpapi -fuzz=FuzzDecodeAndValidate -fuzztime=30s
+func FuzzDecodeAndValidate(f *testing.F) {
+	f.Add([]byte(okBody))
+	f.Add([]byte(`{"id":"x","payload":[]}`))
+	f.Add([]byte(`{"occurred_at":"not-a-time"}`))
+	f.Add([]byte(`{} {}`))
+	f.Add([]byte{0xff, 0xfe})
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var e ingest.Event
+		err := decodeStrict(bytes.NewReader(data), &amp;e)
+		if err != nil {
+			var re *requestError
+			if !errors.As(err, &amp;re) || re.status &lt; 400 || re.status &gt; 499 {
+				t.Fatalf("unclassified decode error %T: %v", err, err)
+			}
+			return
+		}
+		e.Tenant = "acme"
+		if verr := e.Validate(now); verr == nil {
+			// Invariant: an accepted event always has an object payload.
+			if p := bytes.TrimSpace(e.Payload); len(p) == 0 || p[0] != '{' {
+				t.Fatalf("validator accepted non-object payload %q", e.Payload)
+			}
+		}
+	})
+}</code></pre>
+  <pre><code class="language-plaintext">$ go test ./internal/httpapi -run='^$' -fuzz=FuzzDecodeAndValidate -fuzztime=15s
+fuzz: elapsed: 16s, execs: 133256 (0/sec), new interesting: 137 (total: 142)
+PASS</code></pre>
+  <p>Fifteen seconds found 137 inputs that reached new code paths and no invariant violations. A failure would have written the minimised input to <code>testdata/fuzz/FuzzDecodeAndValidate/</code>, which you commit so that plain <code>go test</code> replays it forever. Run longer fuzz sessions nightly rather than on every push.</p>
+
+  <h3>7.6 gRPC tests over an in-memory connection</h3>
+  <pre data-file="internal/grpcapi/server_test.go"><code class="language-go">package grpcapi
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"net"
+	"testing"
+	"time"
+
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	ingestv1 "example.com/ingestgw/gen/ingest/v1"
+	"example.com/ingestgw/internal/auth"
+	"example.com/ingestgw/internal/ingest"
+	"example.com/ingestgw/internal/obs"
+)
+
+const testKey = "test-key-0123456789abcdef"
+
+type fakePool struct{ n int }
+
+func (f *fakePool) TrySubmit(ingest.Event) error                { f.n++; return nil }
+func (f *fakePool) Submit(context.Context, ingest.Event) error { f.n++; return nil }
+
+// dial starts the real server on an in-memory listener (no ports, no flakiness).
+func dial(t *testing.T, pool Submitter) ingestv1.IngestServiceClient {
+	t.Helper()
+	keys, _ := auth.ParseAPIKeys(testKey + ":acme")
+	srv, _ := NewServer(Deps{Pool: pool, Keys: keys, Metrics: obs.NewMetrics(),
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	lis := bufconn.Listen(1 &lt;&lt; 20)
+	go srv.Serve(lis)
+	t.Cleanup(srv.Stop)
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return ingestv1.NewIngestServiceClient(conn)
+}
+
+func authed(t *testing.T) context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	t.Cleanup(cancel)
+	return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+testKey)
+}
+
+func event(id string) *ingestv1.Event {
+	return &amp;ingestv1.Event{Id: id, Type: "order.created", OccurredAt: timestamppb.Now(), Payload: []byte(`{"a":1}`)}
+}
+
+func TestUnaryIngest(t *testing.T) {
+	c := dial(t, &amp;fakePool{})
+	resp, err := c.Ingest(authed(t), &amp;ingestv1.IngestRequest{Event: event("e1")})
+	if err != nil || resp.GetId() != "e1" {
+		t.Fatalf("resp=%v err=%v", resp, err)
+	}
+	_, err = c.Ingest(context.Background(), &amp;ingestv1.IngestRequest{Event: event("e1")})
+	if status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("no credentials: got %v", err)
+	}
+}
+
+func TestInvalidArgumentCarriesFieldViolations(t *testing.T) {
+	c := dial(t, &amp;fakePool{})
+	bad := event("bad id")
+	bad.Payload = []byte(`[1]`)
+	_, err := c.Ingest(authed(t), &amp;ingestv1.IngestRequest{Event: bad})
+	st := status.Convert(err)
+	if st.Code() != codes.InvalidArgument {
+		t.Fatalf("code = %v", st.Code())
+	}
+	var fields []string
+	for _, d := range st.Details() {
+		if br, ok := d.(*errdetails.BadRequest); ok {
+			for _, v := range br.GetFieldViolations() {
+				fields = append(fields, v.GetField())
+			}
+		}
+	}
+	if len(fields) != 2 || fields[0] != "event.id" || fields[1] != "event.payload" {
+		t.Fatalf("field violations = %v", fields)
+	}
+}
+
+func TestClientStreaming(t *testing.T) {
+	pool := &amp;fakePool{}
+	c := dial(t, pool)
+	stream, err := c.IngestStream(authed(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range []string{"a", "b", "bad id", "c"} {
+		if err := stream.Send(&amp;ingestv1.IngestStreamRequest{Event: event(id)}); err != nil {
+			t.Fatalf("send %d: %v", i, err)
+		}
+	}
+	resp, err := stream.CloseAndRecv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.GetAccepted() != 3 || resp.GetRejected() != 1 || pool.n != 3 {
+		t.Fatalf("resp=%v pool=%d", resp, pool.n)
+	}
+}</code></pre>
+  <p>These tests run the real <code>grpc.Server</code> with its interceptor chain over <code>bufconn</code>: authentication, rich error details (<code>event.id</code> and <code>event.payload</code> violations arrive in order) and client streaming with one invalid event counted as rejected without failing the stream.</p>
+
+  <h3>7.7 Integration test with testcontainers-go</h3>
+  <div class="code-tabs">
+  <pre data-lang="Go"><code class="language-go">//go:build integration
+
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/modules/postgres"
+	"github.com/testcontainers/testcontainers-go/wait"
+
+	"example.com/ingestgw/internal/ingest"
+)
+
+// Run: go test -tags=integration ./internal/store  (needs a Docker daemon)
+func TestWriteBatchIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	pg, err := postgres.Run(ctx, "postgres:17-alpine",
+		postgres.WithDatabase("ingest"),
+		postgres.WithUsername("ingest"),
+		postgres.WithPassword("ingest"),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("database system is ready to accept connections").
+				WithOccurrence(2).WithStartupTimeout(60*time.Second)),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = testcontainers.TerminateContainer(pg) })
+
+	dsn, err := pg.ConnectionString(ctx, "sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(ctx, dsn, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	at := time.Date(2026, 11, 30, 11, 0, 0, 0, time.UTC)
+	batch := []ingest.Event{
+		{ID: "e1", Tenant: "acme", Type: "order.created", OccurredAt: at, Payload: json.RawMessage(`{"n":1}`)},
+		{ID: "e2", Tenant: "acme", Type: "order.created", OccurredAt: at, Payload: json.RawMessage(`{"n":2}`)},
+		{ID: "e3", Tenant: "acme", Type: "order.paid", OccurredAt: at, Payload: json.RawMessage(`{"n":3}`)},
+	}
+	for range 2 { // the retry must not create duplicates
+		if err := s.WriteBatch(ctx, batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	counts, err := s.CountByType(ctx, "acme", at.Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts["order.created"] != 2 || counts["order.paid"] != 1 {
+		t.Fatalf("counts = %v", counts)
+	}
+}</code></pre>
+  <pre data-lang="Java"><code class="language-java">@Testcontainers
+@SpringBootTest
+class EventStoreIT {
+    @Container @ServiceConnection
+    static PostgreSQLContainer&lt;?&gt; pg = new PostgreSQLContainer&lt;&gt;("postgres:17-alpine");
+
+    @Autowired EventStore store;
+    @Autowired JdbcTemplate jdbc;
+
+    @Test
+    void writeBatchIsIdempotent() {
+        var batch = List.of(event("e1", "order.created"), event("e2", "order.created"), event("e3", "order.paid"));
+        store.writeBatch(batch);
+        store.writeBatch(batch);   // retry must not duplicate
+        assertThat(jdbc.queryForObject("select count(*) from events", Long.class)).isEqualTo(3L);
+    }
+}</code></pre>
+  </div>
+  <p>The Go test also verified, against a real database, the SQL that unit tests cannot: that <code>unnest</code> over five arrays with casts works, that <code>ON CONFLICT DO NOTHING</code> deduplicates a retried batch, and that <code>pgx.CollectRows</code> with <code>RowToStructByPos</code> scans the aggregate. One operational note from writing this chapter: Docker Hub rate-limited anonymous image pulls (HTTP 429) in our CI-like environment; pulling through a registry mirror fixed it. Configure a pull-through cache for CI.</p>
+
+  <h3>7.8 Tracing setup</h3>
+  <pre data-file="internal/obs/tracing.go"><code class="language-go">package obs
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+)
+
+// SetupTracing installs a global TracerProvider exporting OTLP over gRPC.
+// Configuration follows the standard OTEL_* environment variables
+// (OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_TRACES_SAMPLER, OTEL_RESOURCE_ATTRIBUTES),
+// exactly like the OpenTelemetry Java agent. With no endpoint it installs only
+// the W3C propagators, so trace context still flows through the service.
+func SetupTracing(ctx context.Context, service, version string) (func(context.Context) error, error) {
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{}, propagation.Baggage{}))
+
+	if os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") == "" &amp;&amp; os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") == "" {
+		return func(context.Context) error { return nil }, nil
+	}
+	exp, err := otlptracegrpc.New(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("obs: otlp exporter: %w", err)
+	}
+	res, err := resource.New(ctx,
+		resource.WithFromEnv(),
+		resource.WithTelemetrySDK(),
+		resource.WithHost(),
+		resource.WithAttributes(
+			attribute.String("service.name", service),
+			attribute.String("service.version", version),
+		),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("obs: resource: %w", err)
+	}
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithBatcher(exp), // async export; never on the request path
+		sdktrace.WithResource(res),
+	)
+	otel.SetTracerProvider(tp)
+	return tp.Shutdown, nil // Shutdown flushes buffered spans
+}</code></pre>
+  <p>The function sets the W3C propagators unconditionally, so a <code>traceparent</code> header from a Spring Boot caller continues through ingestgw even when this service exports nothing. All configuration comes from standard <code>OTEL_*</code> variables, the same ones the OpenTelemetry Java agent reads, so platform teams configure both languages identically. Avoiding the <code>semconv</code> package and building the resource with plain attributes sidesteps the common "conflicting Schema URL" error when <code>resource.Default()</code> and a semconv import disagree on versions.</p>
+
+  <h3>7.9 Container image and Kubernetes manifest</h3>
+  <pre data-file="Dockerfile"><code class="language-dockerfile"># syntax=docker/dockerfile:1
+# ---- build stage -----------------------------------------------------------
+FROM golang:1.26-bookworm AS build
+WORKDIR /src
+# Download modules in their own layer so code edits do not re-download them.
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+COPY . .
+ARG VERSION=dev
+# CGO_ENABLED=0: fully static binary, no libc needed at runtime.
+# -trimpath: no local paths in the binary (reproducible builds).
+# -pgo=auto (the default) picks up cmd/ingestgw/default.pgo if present.
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath \
+      -ldflags="-s -w -X main.version=${VERSION}" \
+      -o /out/ingestgw ./cmd/ingestgw
+
+# ---- runtime stage ---------------------------------------------------------
+# static-debian12 contains CA certificates, tzdata and /etc/passwd with a
+# nonroot user (65532), and no shell or package manager.
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/ingestgw /ingestgw
+USER nonroot:nonroot
+EXPOSE 8080 9000 9090
+ENTRYPOINT ["/ingestgw"]</code></pre>
+  <pre data-file="deploy/k8s.yaml"><code class="language-yaml">apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ingestgw
+  labels: { app: ingestgw }
+spec:
+  replicas: 3
+  selector:
+    matchLabels: { app: ingestgw }
+  strategy:
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  template:
+    metadata:
+      labels: { app: ingestgw }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+    spec:
+      terminationGracePeriodSeconds: 35   # &gt; DRAIN_DELAY + SHUTDOWN_TIMEOUT
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: ingestgw
+          image: registry.example.com/ingestgw:1.0.0
+          ports:
+            - { name: http,  containerPort: 8080 }
+            - { name: grpc,  containerPort: 9000 }
+            - { name: admin, containerPort: 9090 }
+          env:
+            - name: GOMEMLIMIT          # soft heap limit: ~80-90% of the memory limit
+              value: "900MiB"
+            # GOMAXPROCS: Go 1.25+ derives it from the CPU limit automatically.
+            - { name: INGESTGW_DRAIN_DELAY, value: "5s" }
+            - { name: INGESTGW_SHUTDOWN_TIMEOUT, value: "25s" }
+            - { name: INGESTGW_WORKERS, value: "8" }
+            - { name: INGESTGW_DB_MAX_CONNS, value: "10" }
+            - { name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://otel-collector.observability:4317" }
+            - { name: OTEL_TRACES_SAMPLER, value: "parentbased_traceidratio" }
+            - { name: OTEL_TRACES_SAMPLER_ARG, value: "0.05" }
+            - name: INGESTGW_DATABASE_URL
+              valueFrom: { secretKeyRef: { name: ingestgw, key: database-url } }
+            - name: INGESTGW_API_KEYS
+              valueFrom: { secretKeyRef: { name: ingestgw, key: api-keys } }
+          resources:
+            requests: { cpu: "2", memory: "1Gi" }
+            limits:   { cpu: "2", memory: "1Gi" }
+          readinessProbe:
+            httpGet: { path: /readyz, port: admin }
+            periodSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: { path: /healthz, port: admin }
+            periodSeconds: 10
+            failureThreshold: 3
+          startupProbe:
+            httpGet: { path: /healthz, port: admin }
+            periodSeconds: 1
+            failureThreshold: 30
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ingestgw
+spec:
+  selector: { app: ingestgw }
+  ports:
+    - { name: http, port: 80,   targetPort: http }
+    - { name: grpc, port: 9000, targetPort: grpc, appProtocol: kubernetes.io/h2c }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ingestgw
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels: { app: ingestgw }</code></pre>
+  <p>Points to check in review: requests equal limits for CPU so the pod gets a guaranteed share and <code>GOMAXPROCS</code> (derived from the limit since Go 1.25) matches what it can actually use; <code>GOMEMLIMIT</code> at 900 MiB under a 1 GiB limit; the admin port is a container port but not a Service port; <code>appProtocol: kubernetes.io/h2c</code> tells meshes and gateways the gRPC port is plaintext HTTP/2; <code>readOnlyRootFilesystem</code> works because the binary writes nothing to disk; <code>maxUnavailable: 0</code> with a PodDisruptionBudget keeps capacity during rollouts and node drains; and the grace period covers the budget computed in §6.4.</p>
+  <p>What we verified locally: the distroless runtime stage (reported by <code>docker images</code> as 36.3 MB for a 22 MB binary on the roughly 2 MB distroless base; the reported figure depends on the image store) starts the static binary as user 65532, serves <code>/healthz</code>, and with <code>--cpus=1 --memory=256m</code> logged <code>"gomaxprocs":2</code>. The full multi-stage <code>docker build</code> was not run in this environment; its build stage uses only the <code>go</code> commands that were run directly on the host, and the runtime stage was tested with the host-built binary.</p>
+  <pre><code class="language-plaintext">$ docker run --rm -d --cpus=1 --memory=256m -e INGESTGW_API_KEYS=... ingestgw:test
+{"level":"WARN","msg":"INGESTGW_DATABASE_URL not set: events are logged, not stored",...}
+{"level":"INFO","msg":"ingestgw started","http":"0.0.0.0:18080","grpc":"0.0.0.0:19000",
+ "admin":"0.0.0.0:19090","gomaxprocs":2}
+$ docker images ingestgw:test --format '{{.Size}}'
+36.3MB</code></pre>
+  <div class="code-tabs">
+  <pre data-lang="Makefile"><code class="language-plaintext">VERSION ?= $(shell git describe --tags --always --dirty 2&gt;/dev/null || echo dev)
+
+.PHONY: generate build test test-integration fuzz bench pgo image
+
+generate:            ## protobuf + gRPC stubs (buf, protoc-gen-go, protoc-gen-go-grpc)
+	buf lint &amp;&amp; buf generate
+
+build:
+	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o bin/ingestgw ./cmd/ingestgw
+
+test:
+	go vet ./... &amp;&amp; go test -race -count=1 ./...
+
+test-integration:    ## needs Docker
+	go test -race -count=1 -tags=integration ./...
+
+fuzz:
+	go test ./internal/httpapi -run=^$$ -fuzz=FuzzDecodeAndValidate -fuzztime=60s
+
+bench:               ## run twice (before/after) and compare with benchstat
+	go test -run=^$$ -bench=. -benchmem -count=10 ./internal/... | tee bench.txt
+
+pgo:                 ## refresh the PGO profile from a running instance
+	curl -s -o cmd/ingestgw/default.pgo "http://localhost:9090/debug/pprof/profile?seconds=30"
+
+image:
+	docker build --build-arg VERSION=$(VERSION) -t ingestgw:$(VERSION) .</code></pre>
+  <pre data-lang="docker-compose.yaml"><code class="language-yaml">services:
+  postgres:
+    image: postgres:17-alpine
+    environment: { POSTGRES_USER: ingest, POSTGRES_PASSWORD: ingest, POSTGRES_DB: ingest }
+    ports: ["5432:5432"]
+  ingestgw:
+    build: ..
+    depends_on: [postgres]
+    environment:
+      INGESTGW_DATABASE_URL: postgres://ingest:ingest@postgres:5432/ingest?sslmode=disable
+      INGESTGW_DB_MIGRATE: "true"
+      INGESTGW_API_KEYS: dev-key-0123456789abcdef:acme
+    ports: ["8080:8080", "9000:9000", "9090:9090"]</code></pre>
+  </div>
+
+  <h3>7.10 The load generator</h3>
+  <pre data-file="cmd/loadgen/main.go"><code class="language-go">// Command loadgen drives POST /v1/events with C concurrent clients for D
+// and prints throughput, status counts and latency percentiles.
+package main
+
+import (
+	"bytes"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+func main() {
+	url := flag.String("url", "http://localhost:8080/v1/events", "target")
+	key := flag.String("key", "dev-key-0123456789abcdef", "API key")
+	conc := flag.Int("c", 64, "concurrent clients")
+	dur := flag.Duration("d", 10*time.Second, "duration")
+	flag.Parse()
+
+	tr := &amp;http.Transport{MaxIdleConnsPerHost: *conc, MaxConnsPerHost: *conc}
+	client := &amp;http.Client{Transport: tr, Timeout: 5 * time.Second}
+	var seq atomic.Int64
+	var mu sync.Mutex
+	codes := map[int]int{}
+	var lat []time.Duration
+	deadline := time.Now().Add(*dur)
+	var wg sync.WaitGroup
+	for range *conc {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			local := make([]time.Duration, 0, 1&lt;&lt;16)
+			localCodes := map[int]int{}
+			for time.Now().Before(deadline) {
+				body := fmt.Appendf(nil, `{"id":"lg-%d","type":"load.test","occurred_at":%q,"payload":{"n":%d}}`,
+					seq.Add(1), time.Now().UTC().Format(time.RFC3339Nano), seq.Load())
+				req, _ := http.NewRequest(http.MethodPost, *url, bytes.NewReader(body))
+				req.Header.Set("Authorization", "Bearer "+*key)
+				req.Header.Set("Content-Type", "application/json")
+				start := time.Now()
+				resp, err := client.Do(req)
+				if err != nil {
+					localCodes[0]++
+					continue
+				}
+				_, _ = io.Copy(io.Discard, resp.Body) // drain so the connection is reused
+				resp.Body.Close()
+				local = append(local, time.Since(start))
+				localCodes[resp.StatusCode]++
+			}
+			mu.Lock()
+			lat = append(lat, local...)
+			for k, v := range localCodes {
+				codes[k] += v
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	slices.Sort(lat)
+	pct := func(p float64) time.Duration {
+		if len(lat) == 0 {
+			return 0
+		}
+		return lat[int(p*float64(len(lat)-1))]
+	}
+	fmt.Printf("requests=%d rps=%.0f codes=%v p50=%v p99=%v p99.9=%v max=%v\n",
+		len(lat), float64(len(lat))/dur.Seconds(), codes, pct(.50), pct(.99), pct(.999), pct(1))
+}</code></pre>
+  <p>The transport sets <code>MaxIdleConnsPerHost</code> equal to the concurrency, because the default of 2 would make 62 of 64 workers open a new TCP connection per request and you would be benchmarking the kernel's connection setup. Every response body is drained and closed for the same reason.</p>
+
+  <h3>7.11 A profiling session, start to finish</h3>
+  <p>Step 1: generate load and capture a CPU profile at the same time.</p>
+  <pre><code class="language-plaintext">$ curl -s -o cpu.pprof 'localhost:9090/debug/pprof/profile?seconds=8' &amp;
+$ ./bin/loadgen -c 64 -d 10s
+requests=310692 rps=31069 codes=map[202:27527 429:283165] p50=1.45ms p99=10.05ms p99.9=16.29ms max=32.59ms</code></pre>
+  <p>The first finding needed no profiler: 91% of requests were 429. The default tenant limit (2,000/s, burst 4,000) was doing its job; the benchmark was measuring the rate limiter. Always check status codes before reading latency numbers. With the limit raised for the test:</p>
+  <pre><code class="language-plaintext">requests=260019 rps=26002 codes=map[202:260019] p50=1.72ms p99=13.12ms p99.9=22.15ms max=45.55ms
+
+$ curl -s localhost:9090/metrics | grep -E '^ingest_batch_(size|write_seconds)_(sum|count)'
+ingest_batch_size_sum 260019
+ingest_batch_size_count 1611                 # avg batch = 161 events
+ingest_batch_write_seconds_sum 34.04
+ingest_batch_write_seconds_count 1611        # avg write = 21 ms</code></pre>
+  <p>Step 2: read the CPU profile cumulatively to see where the request path spends time.</p>
+  <pre><code class="language-plaintext">$ go tool pprof -top -cum bin/ingestgw cpu2.pprof
+      flat  flat%        cum   cum%
+     0.03s  0.26%      9.48s 80.75%  net/http.(*conn).serve
+     0.08s  0.68%      4.92s 41.91%  go.opentelemetry.io/contrib/.../otelhttp.(*middleware).serveHTTP
+         0     0%      2.96s 25.21%  example.com/ingestgw/internal/httpapi.RequestID.func1
+     0.02s  0.17%      2.71s 23.08%  example.com/ingestgw/internal/httpapi.NewRouter.Logging.func2.1
+     0.01s 0.085%      2.59s 22.06%  example.com/ingestgw/internal/httpapi.NewRouter.Metrics.func3.1
+         0     0%      2.39s 20.36%  example.com/ingestgw/internal/httpapi.NewRouter.Recover.func4.1
+     0.01s 0.085%      2.39s 20.36%  net/http.(*ServeMux).ServeHTTP
+     0.01s 0.085%      2.29s 19.51%  ...httpapi.NewRouter.NewRouter.func1.Auth.func5.1
+     0.01s 0.085%      2.11s 17.97%  ...httpapi.NewRouter.NewRouter.func1.RateLimit.func6.1
+     0.01s 0.085%      2.09s 17.80%  net/http.(*response).finishRequest
+         0     0%      1.99s 16.95%  example.com/ingestgw/internal/httpapi.(*server).handleIngest
+     0.07s   0.6%      1.95s 16.61%  runtime.mallocgc
+     1.77s 15.08%      1.77s 15.08%  internal/runtime/syscall/linux.Syscall6
+     0.03s  0.26%      1.59s 13.54%  net/http.(*conn).readRequest</code></pre>
+  <p>Reading it: the connection goroutine is 81% of samples (the rest is GC, the workers and the runtime). Each middleware layer's cum is the layer plus everything inside it, so the difference between adjacent layers is that layer's own cost: Logging minus Metrics is about 0.12 s, small; the gap between <code>otelhttp</code> (4.92 s) and RequestID (2.96 s) is about 2 s, so tracing instrumentation, even with no exporter configured, costs more CPU than all our own middleware together. The handler itself, including JSON decoding and validation, is 17%. Syscalls (socket read and write) are 15% flat, and allocation (<code>mallocgc</code>) 17% cum.</p>
+  <p>Step 3: the allocation view of the heap profile.</p>
+  <pre><code class="language-plaintext">$ go tool pprof -sample_index=alloc_space -top bin/ingestgw heap2.pprof
+      flat  flat%   sum%
+  245.57MB 11.22% 11.22%  net/http.(*Request).WithContext
+  187.63MB  8.57% 19.79%  go.opentelemetry.io/.../otelhttp/internal/semconv.HTTPServer.RequestTraceAttrs
+  147.53MB  6.74% 26.53%  net/textproto.readMIMEHeader
+  124.06MB  5.67% 32.20%  encoding/json.(*Decoder).refill
+  117.03MB  5.35% 37.54%  net/http.Header.Clone
+  115.05MB  5.26% 42.80%  go.opentelemetry.io/otel/attribute.computeDataFixed
+  103.54MB  4.73% 47.53%  slices.Grow[...attribute.KeyValue...]
+   99.51MB  4.55% 52.07%  github.com/felixge/httpsnoop.Wrap
+   97.53MB  4.46% 56.53%  net/textproto.MIMEHeader.Set
+   86.03MB  3.93% 60.46%  encoding/json.NewDecoder</code></pre>
+  <p>The top allocator is <code>Request.WithContext</code>, which shallow-copies the whole <code>Request</code> struct (several hundred bytes); ingestgw calls it in RequestID and in Auth, and <code>otelhttp</code> calls it again. Four of the top ten entries are OpenTelemetry attribute construction and writer wrapping. Our own code's allocations (the decoder, the event) are a minority. Optimisation options in order of value: sample traces (attributes are still computed for unsampled spans in some instrumentation paths; check the current <code>otelhttp</code> options), combine our two context values into one <code>WithContext</code> call, and reuse JSON decoders only if profiles show it still matters. <span class="tag opinion">Opinion</span> For this service none of these is urgent: the gateway already does about 26,000 req/s on a shared 4-vCPU box, and the database, not the gateway, will be the first limit in production.</p>
+  <p>Step 4: a goroutine profile to confirm there are no leaks: 19 goroutines in total after the load run, 8 of them workers parked in <code>(*Pool).worker</code> at <code>pool.go:157</code> (the <code>select</code>), the rest servers, the limiter sweeper and runtime goroutines. A leak shows up as a count that grows with traffic and a large group of identical stacks.</p>
+
+  <h3>7.12 Profile-guided build</h3>
+  <pre><code class="language-bash">cp cpu2.pprof cmd/ingestgw/default.pgo        # in practice: a merged production profile
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/ingestgw-pgo ./cmd/ingestgw
+go version -m bin/ingestgw-pgo | grep pgo
+#   build  -pgo=default.pgo</code></pre>
+  <p>The measured results and why the first comparison misled us are in §6.2. In production, merge profiles from several pods and time windows (<code>go tool pprof -proto a.pprof b.pprof &gt; merged.pgo</code>) so the profile represents the whole workload, refresh it on a schedule, and judge the result with fleet CPU-per-request metrics, not a single load test.</p>
+</section>
+
+<section id="applications">
+  <h2>8. Applications: How Teams Run Go in Production</h2>
+  <ul>
+    <li><strong>Continuous profiling as standard telemetry.</strong> Teams scrape <code>/debug/pprof</code> into Pyroscope, Parca or a vendor profiler alongside metrics and traces, and link from a slow trace to the CPU profile of the same pod and minute. Regressions are found by diffing flame graphs across deploys.</li>
+    <li><strong>Fleet-wide PGO.</strong> Platform teams export merged CPU profiles per service into the repository on a schedule so every build is profile-guided, as Uber describes (§9.1).</li>
+    <li><strong>Benchmark gates in CI.</strong> Libraries and hot-path services run benchmarks on every PR against the base branch on dedicated runners and post benchstat tables as PR comments; the Go project itself does this for the compiler and runtime.</li>
+    <li><strong>Fuzzing parsers and decoders.</strong> Anything that parses untrusted input (protocol decoders, config parsers, webhook handlers) gets fuzz targets, run briefly in CI and for hours nightly; OSS-Fuzz runs Go fuzz targets for many open-source projects.</li>
+    <li><strong>Polyglot estates.</strong> Organisations keep Java for domain-rich services, use Go for gateways, platform tooling and operators, and Python for ML, joined by protobuf contracts and a shared observability stack. The decision framework in §11 is how such estates decide where new services go.</li>
+  </ul>
+</section>
+
+<section id="case-studies">
+  <h2>9. Case Studies</h2>
+  <h3>9.1 Uber: automating PGO across a Go fleet</h3>
+  <p><span class="tag fact">Verified</span> Uber's engineering blog (March 2025) describes automating profile-guided optimisation for its Go services: collecting production profiles continuously, feeding them into builds, and monitoring the result. It reports benchmark gains (for example about 12% on an open-source JSON benchmark) and a serious practical problem: build times rose sharply for some services, with profile parsing accounting for most of the compile-time increase, which Uber addressed with a preprocessing step. Uber's post notes that fleet-wide impact is hard to measure directly; secondary coverage (InfoQ) reported a figure of around 24,000 CPU cores saved, which we have not verified against Uber's own text. The lesson for §6.2: PGO pays off at fleet scale, measured over fleet metrics, not in a single load test. Sources: <a href="https://www.uber.com/blog/automating-efficiency-of-go-programs-with-pgo/">uber.com/blog/automating-efficiency-of-go-programs-with-pgo</a>, <a href="https://www.infoq.com/news/2025/03/uber-performance-golang/">InfoQ summary</a>.</p>
+  <h3>9.2 Twitch: the memory ballast and why GOMEMLIMIT replaced it</h3>
+  <p><span class="tag fact">Verified</span> In 2019 Twitch's engineering blog explained how its Go API service, with a small live heap and high allocation rate, ran the garbage collector extremely often and suffered GC-assist latency. The workaround was a "memory ballast": a large allocated but untouched byte slice that inflated the live heap so <code>GOGC</code>'s proportional target grew, reducing GC frequency. It worked, but it was a hack around a missing knob. Go 1.19's <code>GOMEMLIMIT</code> (2022) provides the knob directly: raise <code>GOGC</code> (or turn it off) and cap memory with the limit. §6.3's cost model is the theory behind both. Source: <a href="https://blog.twitch.tv/en/2019/04/10/go-memory-ballast-how-i-learnt-to-stop-worrying-and-love-the-heap/">blog.twitch.tv: Go memory ballast</a>; <a href="https://go.dev/doc/gc-guide">Go GC guide</a>.</p>
+  <h3>9.3 Discord: when Go was not the right choice</h3>
+  <p><span class="tag fact">Verified</span> Discord's 2020 post "Why Discord is switching from Go to Rust" describes its Read States service, which held a very large in-memory LRU cache of long-lived objects. The Go runtime of that era forced a garbage collection at least every two minutes, and scanning the huge heap caused latency spikes; tuning did not remove them. Rewriting the service in Rust, with no garbage collector, eliminated the spikes and improved latency. Note that the Go runtime has changed considerably since (memory limit, pacer redesign, Green Tea GC), so the specific numbers do not transfer to 2026, but the shape of the problem does: <em>very large, long-lived, pointer-rich heaps with strict tail-latency requirements</em> are where a tracing GC, in Go or Java, is weakest. Source: <a href="https://discord.com/blog/why-discord-is-switching-from-go-to-rust">discord.com/blog/why-discord-is-switching-from-go-to-rust</a>.</p>
+  <h3>9.4 The Go team: container-aware GOMAXPROCS</h3>
+  <p><span class="tag fact">Verified</span> The Go blog post "Container-aware GOMAXPROCS" (August 2025) explains why the old default (all host CPUs) caused CFS throttling and tail latency for CPU-limited containers, how Go 1.25 now derives <code>GOMAXPROCS</code> from the cgroup CPU limit and updates it when the limit changes, why it deliberately ignores CPU requests, and how to opt out. It is the reason the manifest in §7.9 no longer imports <code>automaxprocs</code>. Source: <a href="https://go.dev/blog/container-aware-gomaxprocs">go.dev/blog/container-aware-gomaxprocs</a>.</p>
+  <h3>9.5 Kubernetes and the cloud-native stack</h3>
+  <p><span class="tag fact">Verified</span> Kubernetes, etcd, containerd, Prometheus, the OpenTelemetry Collector, Terraform, Docker's engine and most CNCF graduated projects are written in Go. This matters for the language decision in two ways: the client libraries and API types for that infrastructure are Go-first, and the hiring pool for platform engineering skews toward Go. It does not mean Go is the right language for business services; it means Go is the natural language for code that extends or operates that infrastructure. Source: <a href="https://github.com/kubernetes/kubernetes">kubernetes/kubernetes repository</a>; <a href="https://www.cncf.io/projects/">CNCF projects</a>.</p>
+</section>
+
+<section id="tradeoffs-limits">
+  <h2>10. Java vs Go vs Python: A Rigorous Comparison</h2>
+  <p>This section compares the three languages as <em>service platforms</em> in 2026: Java 21/25 with Spring Boot 4, Go 1.26, and Python 3.13/3.14 with FastAPI. Where a claim depends on the workload, it is labelled; where it is a judgement, it says so.</p>
+
+  <h3>10.1 Throughput</h3>
+  <p>For I/O-bound JSON services, all three can saturate a database long before the language matters, so throughput per pod is mostly about per-request overhead. A warmed-up JVM with Spring MVC on virtual threads or WebFlux and a Go <code>net/http</code> service are in the same order of magnitude of requests per core; well-tuned Java can beat Go on CPU-heavy hot loops because C2 and Graal JIT perform speculative optimisations (profile-based inlining across the whole program, escape analysis) that Go's ahead-of-time compiler does only partially, even with PGO. Python with Uvicorn is typically several times lower per core for the same JSON workload because of interpreter overhead, and needs one process per core because of the GIL (free-threaded 3.13t/3.14t builds are changing this, Chapter 4.1). <span class="tag opinion">Opinion</span> Do not choose between Go and Java on throughput for an I/O service; choose on the other axes. Choose against Python for CPU-heavy request handling unless the work happens in native libraries.</p>
+
+  <h3>10.2 Latency and tail latency</h3>
+  <p>Go has no JIT warm-up, so the first request after start is as fast as the millionth; Java's first seconds to minutes are slower until hot paths compile (mitigated by CDS, AOT caches in recent JDKs, CRaC, or GraalVM native image). Go's GC is concurrent with sub-millisecond pauses, but mark assists charge allocation-heavy requests with GC work; Java's ZGC and Shenandoah also deliver sub-millisecond pauses with concurrent compaction, which Go lacks (Go's heap does not compact, so fragmentation is managed by size classes instead). For very large heaps (tens of GB) Java's generational ZGC is usually the stronger tail-latency platform; for small-heap, high-allocation services both are excellent when tuned. Python's latency is dominated by interpreter speed and event-loop discipline: one blocking call stalls every request on that worker.</p>
+
+  <h3>10.3 Memory</h3>
+  <p>A Go service's idle RSS is typically tens of MB and grows with live data; ingestgw had a 10.7 MB in-use heap under 26k req/s. A Spring Boot service's baseline is usually a few hundred MB (heap, metaspace, code cache, thread stacks), and the JVM tends to use the heap it is given. GraalVM native image narrows this gap substantially, at the cost of build time and reflection configuration. Python's baseline per process is small, but you run N processes per pod, and ML libraries (PyTorch, NumPy) add hundreds of MB each. For memory-bound bin-packing of many small services, Go's advantage is real and is the most common cost argument for it. <span class="tag illus">Illustrative</span> Measure your own: RSS at idle and at p99 load, per pod, with the same functionality.</p>
+
+  <h3>10.4 Startup and image size</h3>
+  <p>ingestgw starts in milliseconds (the log lines at start are within 2 ms of process start), in a 36 MB distroless image. A Spring Boot 4 service on a JVM typically takes one to several seconds to start and ships in an image of 200–400 MB including the JRE; native image brings startup to tens of milliseconds and the image near Go's. Python with FastAPI starts in hundreds of milliseconds to seconds depending on imports (ML libraries dominate), in images of hundreds of MB to several GB with CUDA. Startup matters for autoscaling responsiveness, scale-to-zero, CLIs, Kubernetes operators and batch jobs; it matters little for long-running services with steady load.</p>
+
+  <h3>10.5 Concurrency model</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th></th><th>Java 21+</th><th>Go</th><th>Python 3.13/3.14</th></tr></thead>
+    <tbody>
+      <tr><td>Unit</td><td>Platform threads, virtual threads (JEP 444), reactive streams</td><td>Goroutines (M:N scheduled, growable stacks)</td><td>asyncio coroutines; threads (GIL, or free-threaded builds); processes</td></tr>
+      <tr><td>Blocking I/O</td><td>Cheap on virtual threads; pinning pitfalls largely fixed in JDK 24</td><td>Always cheap: the netpoller parks goroutines</td><td>Blocks the event loop unless offloaded</td></tr>
+      <tr><td>Communication</td><td>Shared memory, <code>java.util.concurrent</code>, structured concurrency (preview)</td><td>Channels plus shared memory with <code>sync</code>; <code>context</code> for cancellation</td><td><code>asyncio</code> queues, <code>TaskGroup</code>; multiprocessing</td></tr>
+      <tr><td>Cancellation</td><td>Interrupts, <code>Future.cancel</code>, reactive cancellation</td><td><code>context.Context</code>, universal in libraries</td><td>Task cancellation (<code>CancelledError</code>)</td></tr>
+      <tr><td>Race detection</td><td>Rarely used tools</td><td><code>-race</code> built in</td><td>Little need under GIL; new concern with free threading</td></tr>
+      <tr><td>CPU parallelism</td><td>Full</td><td>Full</td><td>Processes, native extensions, or free-threaded builds</td></tr>
+    </tbody>
+  </table></div>
+  <p>Virtual threads closed most of the gap between Java and Go for writing simple blocking code that scales. Go's remaining advantages are uniformity (every library is written for goroutines and contexts, nothing to configure) and tooling (race detector, goroutine profiles, tracer). Java's advantages are richer concurrency libraries and structured concurrency on the way.</p>
+
+  <h3>10.6 Ecosystem and libraries</h3>
+  <p>Java's ecosystem for enterprise backends is unmatched: Spring (Security, Data, Integration, Batch, Cloud), Hibernate, Kafka Streams, Flink, mature drivers and SDKs for every vendor, and decades of patterns. Go's ecosystem is strongest in infrastructure: networking, cloud SDKs, Kubernetes, observability, CLIs, databases (pgx, sqlc) and gRPC; thinner in enterprise integration (complex SOAP/XML, workflow engines, rules engines, reporting). Python's ecosystem is unmatched for data and ML and adequate for web services (FastAPI, Pydantic, SQLAlchemy). Go's standard library is broader than Java's or Python's for network services, which means fewer dependencies and smaller supply-chain risk.</p>
+
+  <h3>10.7 AI/ML ecosystem</h3>
+  <p>Training, fine-tuning, evaluation and most model-serving runtimes are Python (PyTorch, JAX, Hugging Face, vLLM, scikit-learn), or C++/CUDA called from Python. Java has credible options for <em>using</em> models (Spring AI, LangChain4j, ONNX Runtime and DJL for inference, vector-store clients) and is a strong host for LLM-powered business features. Go has official or community SDKs for the major LLM APIs, ONNX Runtime bindings via cgo, and is widely used for the infrastructure around AI (inference gateways, Ollama's server, vector database servers, Kubernetes operators for GPU workloads), but very little for training or numeric work. <span class="tag opinion">Opinion</span> Put model code in Python, business logic calling LLM APIs in whichever language owns that business domain (often Java in a Spring estate), and high-fan-in serving infrastructure (gateways, routers, quota enforcement, streaming proxies) in Go.</p>
+
+  <h3>10.8 Team productivity</h3>
+  <p>Go is small: a Java engineer reads Go fluently within days and writes idiomatic Go within a few weeks; code reviews across teams are easy because there is one formatter, one test runner and few ways to do things. The costs: more lines for error handling, less abstraction (generics are deliberately limited), no framework conventions for large domain models, and a temptation to rebuild what Spring provides. Java's productivity for domain-rich services is very high once the team knows Spring, and its abstractions (JPA, Spring Security, declarative transactions) save code at the price of magic. Python is the fastest to prototype in and the hardest to keep correct at scale without strict typing (Chapter 4.2). <span class="tag opinion">Opinion</span> The dominant productivity factor is the team's existing expertise and the size of the domain model, not the language.</p>
+
+  <h3>10.9 Summary table</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Dimension</th><th>Java 21+ / Spring Boot 4</th><th>Go 1.26</th><th>Python 3.13+ / FastAPI</th></tr></thead>
+    <tbody>
+      <tr><td>I/O-bound throughput per core</td><td>High (warm)</td><td>High</td><td>Medium-low (per process)</td></tr>
+      <tr><td>CPU-bound hot loops</td><td>Very high (JIT)</td><td>High</td><td>Low unless in native libs</td></tr>
+      <tr><td>Tail latency, small heap</td><td>Very good (ZGC), after warm-up</td><td>Very good, no warm-up</td><td>Fair</td></tr>
+      <tr><td>Tail latency, very large heap</td><td>Best (generational ZGC, compaction)</td><td>Good to fair (no compaction, non-generational)</td><td>Fair</td></tr>
+      <tr><td>Memory baseline per service</td><td>Hundreds of MB (native image: tens)</td><td>Tens of MB</td><td>Tens of MB per process × processes; large with ML libs</td></tr>
+      <tr><td>Startup</td><td>Seconds (native/CRaC: fast)</td><td>Milliseconds</td><td>Sub-second to seconds</td></tr>
+      <tr><td>Image size</td><td>200–400 MB typical</td><td>Tens of MB</td><td>Hundreds of MB to GBs</td></tr>
+      <tr><td>Concurrency ergonomics</td><td>Good (virtual threads)</td><td>Excellent and uniform</td><td>Good with asyncio discipline</td></tr>
+      <tr><td>Enterprise libraries</td><td>Best</td><td>Adequate</td><td>Adequate</td></tr>
+      <tr><td>AI/ML</td><td>Consume models, LLM apps</td><td>AI infrastructure, gateways</td><td>Best: training, serving, data</td></tr>
+      <tr><td>Built-in tooling</td><td>Excellent but assembled</td><td>Excellent and unified</td><td>Good, mostly third-party</td></tr>
+      <tr><td>Learning curve from Java</td><td>—</td><td>Low</td><td>Low to read, medium to do well</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section id="tradeoffs">
+  <h2>11. The Decision: Choosing Java, Go or Python</h2>
+  <h3>11.1 Decision flowchart</h3>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart TD
+  S["New service or component"] --> M{"Is the core work ML training, inference code or data science?"}
+  M -->|Yes| PY["Python: model code and serving runtime"]
+  M -->|No| D{"Rich domain model, complex authorization, heavy use of Spring ecosystem?"}
+  D -->|Yes| J["Java and Spring Boot"]
+  D -->|No| K{"Extends Kubernetes or cloud-native infrastructure, or is a CLI or agent?"}
+  K -->|Yes| GO["Go"]
+  K -->|No| T{"High fan-in, latency-sensitive, many replicas, memory or startup cost matters?"}
+  T -->|Yes| E{"Does the team have or want Go skills, and can it be operated on the same platform?"}
+  E -->|Yes| GO
+  E -->|No| JN["Java, consider virtual threads or native image"]
+  T -->|No| X{"What does the owning team already run well?"}
+  X -->|Java| J
+  X -->|Python| PY2["Python with strict typing"]
+  X -->|Go| GO
+</pre>
+<figcaption>Figure 5.4.4 — A language decision for a service in a Spring Boot organisation.</figcaption>
+</figure>
+  <p><strong>Reading the diagram:</strong> the first two questions are about the <em>nature of the work</em>, and they override everything else: ML code goes where the ML ecosystem is, and domain-heavy services go where the domain tooling and the team's expertise are. Only then do runtime properties (fan-in, latency, cost per replica, startup) enter, and even then the team question is a gate, because a service nobody can maintain is more expensive than any number of extra pods. The final branch encodes the most underrated rule: when the technical axes do not decide, the team's existing operational competence does.</p>
+
+  <h3>11.2 When Go is NOT the right choice</h3>
+  <p>An honest list, each with the reason:</p>
+  <ol>
+    <li><strong>Domain-rich business services.</strong> Order management, insurance policy administration, billing with complex rules. Java with JPA, Spring Security's method security, Bean Validation, declarative transactions and mature modelling patterns expresses these with less code and less risk. Go's explicitness becomes boilerplate when the domain has hundreds of entities and rules.</li>
+    <li><strong>Anything that is mostly ML or data science.</strong> Training, notebooks, feature pipelines, evaluation, model-serving code that needs PyTorch or Hugging Face. Calling Python from Go via cgo or subprocesses is fragile; put a gRPC boundary in front of a Python service instead.</li>
+    <li><strong>Very large in-memory heaps with strict tail latency.</strong> Huge caches of long-lived, pointer-rich objects (the Discord case). Consider Java with generational ZGC, off-heap storage, an external cache, or a non-GC language.</li>
+    <li><strong>CPU-bound numeric or SIMD-heavy code.</strong> Go's compiler does limited auto-vectorisation, and the <code>simd</code> package is still experimental <span class="tag version">Version-sensitive · checked Nov 2026</span>. Rust, C++, Java's Vector API, or Python with NumPy are better fits.</li>
+    <li><strong>Teams without Go expertise and without the will to build it.</strong> One enthusiast's Go service in a Java organisation becomes an orphan when they leave. If you cannot commit to two or more maintainers, CI templates and on-call familiarity, stay with Java.</li>
+    <li><strong>Heavy enterprise integration.</strong> SOAP/WS-*, complex XML schemas, JMS-specific features, mainframe connectors, workflow and rules engines: Java's libraries are deeper and better supported.</li>
+    <li><strong>Rapid prototyping where requirements change daily.</strong> Python (or Kotlin) iterates faster for throwaway exploration; Go rewards knowing what you are building.</li>
+    <li><strong>When the bottleneck is elsewhere.</strong> If the service spends 95% of its time waiting on a database or an LLM API, rewriting it in Go saves memory and some CPU but not latency; fix the query, add caching or batching first.</li>
+  </ol>
+  <h3>11.3 When Go is a strong choice</h3>
+  <p>Gateways, proxies and ingestion tiers like ingestgw; sidecars and agents that must be small; Kubernetes operators and controllers; CLIs and developer tooling distributed as single binaries; high-replica stateless services where memory per pod drives cost; network-heavy services (streaming, WebSockets, gRPC fan-out); and infrastructure around AI models (routing, quotas, streaming proxies) rather than the models themselves.</p>
+  <h3>11.4 Migration trade-offs</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Option</th><th>Gain</th><th>Cost</th><th>When</th></tr></thead>
+    <tbody>
+      <tr><td>Keep Spring, tune (virtual threads, CDS/AOT cache, right-size heap)</td><td>Often 30–60% of the gap at near-zero risk <span class="tag opinion">Opinion</span></td><td>Tuning time</td><td>Always first</td></tr>
+      <tr><td>GraalVM native image for the service</td><td>Startup and memory close to Go</td><td>Build time, reflection config, some libraries unsupported</td><td>Scale-to-zero, functions, CLIs in a Java team</td></tr>
+      <tr><td>Extract one hot path to Go (strangler)</td><td>Large savings where it matters; learning opportunity</td><td>Second stack to operate; contract and data ownership work</td><td>Narrow, high-volume component</td></tr>
+      <tr><td>Rewrite a whole service in Go</td><td>Full benefits</td><td>Highest risk; feature freeze; parity bugs</td><td>Rarely; only with a measured business case</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section id="mistakes">
+  <h2>12. Common Mistakes</h2>
+  <ol>
+    <li><strong>Reading a CPU profile to explain wall-clock latency.</strong> The CPU profile cannot see waiting. Use traces, block profiles or distributed tracing for off-CPU time.</li>
+    <li><strong>Benchmarking with <code>-count=1</code> and believing the result.</strong> Use at least 8–10 runs and benchstat; interleave old and new; keep the machine quiet.</li>
+    <li><strong>Benchmarks the compiler deletes.</strong> With the old <code>b.N</code> loop, results assigned to nothing can be optimised away, producing sub-nanosecond results. Use <code>b.Loop</code> (Go 1.24+), or assign to a package-level sink.</li>
+    <li><strong>Load tests that measure the load generator.</strong> Default <code>MaxIdleConnsPerHost=2</code>, unread bodies, or a generator on the same CPUs as the server all distort results. Our own run measured the rate limiter until we looked at status codes.</li>
+    <li><strong>Leaving block or mutex profiling at rate 1 in production.</strong> Every blocking event is recorded with a stack; overhead can be large. Use a sampling rate, or enable temporarily.</li>
+    <li><strong>Exposing pprof on the public port.</strong> Profiles leak code structure, and <code>/debug/pprof/profile</code> lets anyone consume CPU. Admin port only, never in the Service.</li>
+    <li><strong>No <code>GOMEMLIMIT</code> in a memory-limited container.</strong> The GC only knows <code>GOGC</code>; a burst doubles the heap target past the cgroup limit and the kernel kills the pod. Set the limit at 80–90%.</li>
+    <li><strong>Setting <code>GOMAXPROCS</code> manually and forgetting it.</strong> On Go 1.25+ an explicit value disables container awareness; after a CPU limit change the stale value causes throttling or idle cores.</li>
+    <li><strong>Exiting on SIGTERM immediately.</strong> In-flight requests and queued work are lost, and late-routed requests fail. Implement the drain sequence and size the grace period.</li>
+    <li><strong>Liveness probes that check dependencies.</strong> A database outage restarts every pod, turning a partial outage into a total one. Liveness checks the process; readiness checks dependencies.</li>
+    <li><strong>Using <code>alpine</code> with <code>CGO_ENABLED=1</code> by accident.</strong> A binary linked against glibc fails on musl or distroless static with "no such file or directory". Build with <code>CGO_ENABLED=0</code> or use a matching base (<code>distroless/base</code>).</li>
+    <li><strong>Mocking everything.</strong> Fakes for small interfaces plus real containers for databases catch more bugs than mock expectations of SQL strings.</li>
+    <li><strong>Choosing a language for a benchmark result.</strong> Microbenchmarks between languages rarely predict service cost; the cost formula in §6.6 on your workload does.</li>
+  </ol>
+</section>
+
+<section id="production">
+  <h2>13. Production Checklist for a Go Service</h2>
+  <h3>13.1 Performance</h3>
+  <ul>
+    <li>Continuous CPU and heap profiling; PGO from merged production profiles; benchmark gates on hot paths.</li>
+    <li><code>GOMEMLIMIT</code> set; <code>GOGC</code> tuned only with evidence from GC metrics (<code>go_gc_duration_seconds</code>, <code>go_memstats_*</code>, or the runtime/metrics-based collector).</li>
+    <li>CPU requests equal to limits for latency-sensitive services, or no CPU limit and an explicit <code>GOMAXPROCS</code>; watch CFS throttling.</li>
+  </ul>
+  <h3>13.2 Security</h3>
+  <ul>
+    <li>Static binary on distroless <code>nonroot</code>; read-only root filesystem; all capabilities dropped; seccomp RuntimeDefault.</li>
+    <li><code>govulncheck</code> in CI (it reports only vulnerabilities in functions your code actually calls); SBOM and image signing.</li>
+    <li>Admin port (metrics, pprof) not exposed; NetworkPolicy restricting it to Prometheus and the profiler.</li>
+    <li>Secrets via Secret references or a secrets manager; never logged; API keys hashed at rest in memory.</li>
+  </ul>
+  <h3>13.3 Scalability</h3>
+  <ul>
+    <li>Horizontal Pod Autoscaler on CPU or, better, on queue depth or request rate; connection-pool budget checked against the database for the maximum replica count.</li>
+    <li>gRPC <code>MaxConnectionAge</code> or client-side balancing so new replicas receive traffic.</li>
+  </ul>
+  <h3>13.4 Monitoring</h3>
+  <ul>
+    <li>RED metrics per route pattern; saturation (queue depth, pool usage, goroutines); Go runtime metrics; SLO burn-rate alerts (Chapter 12.6).</li>
+    <li>Traces with W3C propagation across Java, Go and Python; trace IDs in logs; exemplars linking histogram buckets to traces.</li>
+  </ul>
+  <h3>13.5 Reliability</h3>
+  <ul>
+    <li>Shutdown sequence (readiness, drain delay, server shutdown, queue drain, telemetry flush) within the grace period; PodDisruptionBudget; <code>maxUnavailable: 0</code>.</li>
+    <li>Startup, liveness and readiness probes with distinct purposes; startup fails fast on bad config or unreachable dependencies.</li>
+    <li>Idempotent writes so retries are safe; dead-letter path for permanent failures.</li>
+  </ul>
+  <h3>13.6 Maintainability</h3>
+  <ul>
+    <li>One <code>Makefile</code> or task file with the same targets across services; <code>go vet</code>, <code>staticcheck</code>, <code>gofmt</code>/<code>goimports</code> enforced.</li>
+    <li>Version stamped at build (<code>-X main.version</code>) and exposed in logs and metrics; <code>go.mod</code> <code>toolchain</code> line pins the compiler.</li>
+    <li>Dependabot or Renovate for modules; generated code committed; <code>buf breaking</code> on protos.</li>
+  </ul>
+</section>
+
+<section id="exercises">
+  <h2>14. Exercises</h2>
+  <p>Code solutions were compiled and run with Go 1.26 on the ingestgw module; benchmark outputs are from the same 4-vCPU VM.</p>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 1 · Foundation</p>
+    <p>A colleague proposes validating IDs with <code>regexp.MustCompile(`^[A-Za-z0-9._-]+$`)</code> because it is "clearer". Measure the cost of both implementations properly and decide.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p>Create the regexp variant on a branch (or in a copy of the package), keep <code>BenchmarkValidate</code> unchanged, run each side eight times and compare:</p>
+      <pre><code class="language-go">var tokenRE = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+func validToken(s string, max int) bool {
+	return len(s) &gt; 0 &amp;&amp; len(s) &lt;= max &amp;&amp; tokenRE.MatchString(s)
+}</code></pre>
+      <pre><code class="language-plaintext">$ go test -run='^$' -bench=Validate -benchmem -count=8 ./internal/ingest &gt; regexp.txt   # on the branch
+$ go test -run='^$' -bench=Validate -benchmem -count=8 ./internal/ingest &gt; loop.txt     # on main
+$ benchstat regexp.txt loop.txt
+           │ regexp.txt  │              loop.txt              │
+           │   sec/op    │   sec/op     vs base               │
+Validate-4   771.1n ± 4%   143.0n ± 4%  -81.45% (p=0.000 n=8)
+           │ regexp.txt │    loop.txt    │
+           │    B/op    │  B/op     vs base │
+Validate-4   0.000 ± 0%   0.000 ± 0%  ~ (p=1.000 n=8)</code></pre>
+      <p>The loop is 5.4x faster (−81%, significant) and neither allocates. Is it worth it? Per event, 630 ns at 26,000 events/s per pod is 16 ms of CPU per second, about 1.6% of one core: measurable but small next to the request path (§7.11). The decision is therefore about clarity versus a small cost. <span class="tag opinion">Opinion</span> Keep the loop here, because it is short, has a comment explaining the character set, and sits on the hottest path; in a cold path the regexp would be the better choice. Note what made this a valid measurement: identical benchmark code, eight runs each, the same machine, and benchstat's significance test.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 2 · Intermediate</p>
+    <p>Write a test that fails if <code>Pool.Close</code> leaves goroutines behind, without third-party libraries. Then describe how you would find a leak in production with pprof.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <pre data-file="internal/ingest/leak_test.go"><code class="language-go">package ingest
+
+import (
+	"context"
+	"runtime"
+	"testing"
+	"time"
+)
+
+// TestCloseLeavesNoGoroutines is a dependency-free goroutine-leak check
+// (go.uber.org/goleak does this more thoroughly).
+func TestCloseLeavesNoGoroutines(t *testing.T) {
+	before := runtime.NumGoroutine()
+	p := NewPool(PoolConfig{Workers: 16, QueueSize: 10, BatchSize: 2, FlushInterval: time.Millisecond}, &amp;recordingSink{}, nil, quiet)
+	for range 10 {
+		_ = p.TrySubmit(validEvent())
+	}
+	if err := p.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for runtime.NumGoroutine() &gt; before &amp;&amp; time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond) // exited goroutines are reaped asynchronously
+	}
+	if n := runtime.NumGoroutine(); n &gt; before {
+		t.Fatalf("goroutines before=%d after=%d: leak", before, n)
+	}
+}</code></pre>
+      <p>The test records the goroutine count, starts and closes a pool with 16 workers, and polls until the count returns to the baseline, because exited goroutines are not removed from the count instantly. It must not use <code>t.Parallel()</code>, since other tests' goroutines would disturb the count; <code>go.uber.org/goleak</code> is more robust because it compares stacks and ignores known runtime goroutines. In production: watch <code>go_goroutines</code> grow with time rather than with load; fetch <code>/debug/pprof/goroutine?debug=1</code>, which groups identical stacks with counts (our healthy gateway showed 19 total, 8 in <code>(*Pool).worker</code>); a leak appears as one stack with a large and growing count, typically blocked on a channel send or receive with no counterpart, or on a network read without a deadline. Diff two snapshots taken an hour apart with <code>go tool pprof -diff_base</code>. <span class="tag version">Version-sensitive · checked Nov 2026</span> The Go 1.26 release notes describe a goroutine leak profile as an experiment planned to become default later; check the current release for a dedicated <code>goroutineleak</code> profile.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 3 · Intermediate</p>
+    <p>The per-tenant limiter uses one mutex around a map. Prove with a mutex profile whether it is contended under parallel load, then reduce contention and quantify the result.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <pre data-file="internal/ratelimit/bench_test.go"><code class="language-go">package ratelimit
+
+import (
+	"strconv"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type allower interface{ Allow(string) (bool, time.Duration) }
+
+func benchAllow(b *testing.B, l allower) {
+	keys := make([]string, 1024)
+	for i := range keys {
+		keys[i] = "tenant-" + strconv.Itoa(i)
+	}
+	var next atomic.Uint64
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		i := next.Add(1) * 7919
+		for pb.Next() {
+			l.Allow(keys[i%uint64(len(keys))])
+			i++
+		}
+	})
+}
+
+func BenchmarkAllow(b *testing.B) {
+	b.Run("impl=keyed", func(b *testing.B) { benchAllow(b, NewKeyed(1e9, 1e9, time.Hour)) })
+	b.Run("impl=sharded64", func(b *testing.B) { benchAllow(b, NewSharded(64, 1e9, 1e9, time.Hour)) })
+}</code></pre>
+      <pre><code class="language-plaintext">$ go test -run='^$' -bench='Allow/impl=keyed' -benchtime=2s -mutexprofile=mutex.out \
+      -o rl.test ./internal/ratelimit
+$ go tool pprof -top rl.test mutex.out
+      flat  flat%   sum%        cum   cum%
+  612.54ms 99.07% 99.07%   612.93ms 99.13%  sync.(*Mutex).Unlock (partial-inline)
+         0     0%   100%   617.53ms 99.88%  example.com/ingestgw/internal/ratelimit.(*Keyed).Allow</code></pre>
+      <p>Contention is attributed to <code>Unlock</code> inside <code>Allow</code>: the global map lock. (The test binary sets the mutex profile fraction for you when <code>-mutexprofile</code> is given.) Shard by key hash so different tenants rarely share a lock:</p>
+      <pre data-file="internal/ratelimit/sharded.go"><code class="language-go">package ratelimit
+
+import (
+	"hash/maphash"
+	"time"
+)
+
+// Sharded spreads tenants over independent Keyed limiters so that requests
+// for different tenants rarely contend on the same mutex.
+type Sharded struct {
+	seed   maphash.Seed
+	shards []*Keyed
+}
+
+func NewSharded(n int, rps float64, burst int, idleTTL time.Duration) *Sharded {
+	s := &amp;Sharded{seed: maphash.MakeSeed(), shards: make([]*Keyed, n)}
+	for i := range s.shards {
+		s.shards[i] = NewKeyed(rps, burst, idleTTL)
+	}
+	return s
+}
+
+func (s *Sharded) Allow(key string) (bool, time.Duration) {
+	h := maphash.String(s.seed, key)
+	return s.shards[h%uint64(len(s.shards))].Allow(key)
+}</code></pre>
+      <pre><code class="language-plaintext">$ go test -run='^$' -bench=Allow -benchmem -count=8 -cpu=4 ./internal/ratelimit &gt; rl.txt
+$ benchstat -col /impl rl.txt
+        │    keyed     │             sharded64              │
+        │    sec/op    │   sec/op     vs base               │
+Allow-4   175.10n ± 6%   97.66n ± 4%  -44.23% (p=0.000 n=8)</code></pre>
+      <p>44% faster per call at 4 cores, and the gap widens with more cores because a single lock serialises all of them. <code>hash/maphash</code> with a random seed prevents an attacker from choosing tenant names that collide into one shard. The remaining cost is the per-tenant <code>rate.Limiter</code>'s own mutex, which is uncontended unless one tenant dominates traffic. Is it worth deploying? At 26k req/s the saving is about 2 ms of CPU per second: small. The profile, not the benchmark, should decide; in our load-test CPU profile the limiter accounted for roughly 0.1 s (RateLimit's cumulative time minus the handler's) of the 9.5 s request path.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 4 · Advanced</p>
+    <p>Rare requests take more than 100 ms although p99 is 13 ms. You cannot reproduce it locally. Use the Go 1.25+ flight recorder to capture an execution trace automatically when a request is slow, rate-limited to one capture per minute.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <pre data-file="internal/obs/flight.go"><code class="language-go">package obs
+
+import (
+	"bytes"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime/trace"
+	"sync"
+	"time"
+)
+
+// SlowTraceCapture keeps the last few seconds of execution trace in memory
+// (Go 1.25+ flight recorder) and snapshots it when a request is slower than
+// Threshold, at most once per Cooldown.
+type SlowTraceCapture struct {
+	fr        *trace.FlightRecorder
+	Threshold time.Duration
+	Cooldown  time.Duration
+	Dir       string
+	Log       *slog.Logger
+
+	mu   sync.Mutex
+	last time.Time
+}
+
+func NewSlowTraceCapture(dir string, threshold time.Duration, log *slog.Logger) (*SlowTraceCapture, error) {
+	fr := trace.NewFlightRecorder(trace.FlightRecorderConfig{
+		MinAge:   5 * time.Second, // keep at least this much history
+		MaxBytes: 16 &lt;&lt; 20,        // but no more than 16 MiB
+	})
+	if err := fr.Start(); err != nil {
+		return nil, err
+	}
+	return &amp;SlowTraceCapture{fr: fr, Threshold: threshold, Cooldown: time.Minute, Dir: dir, Log: log}, nil
+}
+
+func (c *SlowTraceCapture) Middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		next.ServeHTTP(w, r)
+		if d := time.Since(start); d &gt; c.Threshold {
+			c.snapshot(r.Pattern, d)
+		}
+	})
+}
+
+func (c *SlowTraceCapture) snapshot(route string, d time.Duration) {
+	c.mu.Lock()
+	if time.Since(c.last) &lt; c.Cooldown {
+		c.mu.Unlock()
+		return
+	}
+	c.last = time.Now()
+	c.mu.Unlock()
+
+	var buf bytes.Buffer
+	if _, err := c.fr.WriteTo(&amp;buf); err != nil {
+		c.Log.Warn("flight recorder snapshot failed", "err", err)
+		return
+	}
+	name := filepath.Join(c.Dir, "slow-"+time.Now().UTC().Format("20060102T150405")+".trace")
+	if err := os.WriteFile(name, buf.Bytes(), 0o600); err != nil {
+		c.Log.Warn("writing trace failed", "err", err)
+		return
+	}
+	c.Log.Warn("slow request: execution trace captured", "route", route, "duration", d, "file", name)
+}
+
+func (c *SlowTraceCapture) Stop() { c.fr.Stop() }</code></pre>
+      <pre data-file="internal/obs/flight_test.go"><code class="language-go">package obs
+
+import (
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"testing"
+	"time"
+)
+
+func TestSlowRequestWritesTrace(t *testing.T) {
+	dir := t.TempDir()
+	c, err := NewSlowTraceCapture(dir, 10*time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Stop()
+	h := c.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(30 * time.Millisecond)
+	}))
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+	files, _ := os.ReadDir(dir)
+	if len(files) != 1 {
+		t.Fatalf("want 1 trace file, got %d", len(files))
+	}
+	if fi, _ := files[0].Info(); fi.Size() == 0 {
+		t.Fatal("empty trace")
+	}
+}</code></pre>
+      <p>Wire it as the outermost middleware: <code>capture.Middleware(otelhttp.NewHandler(api, ...))</code>, with <code>Dir</code> on an <code>emptyDir</code> volume (the root filesystem is read-only) and a sidecar or periodic job that ships files to object storage. The recorder keeps a ring of recent trace data in memory (at least <code>MinAge</code>, at most <code>MaxBytes</code>) with the low overhead of the Go 1.22+ tracer; <code>WriteTo</code> snapshots the window <em>that includes the slow request</em>, so you see what every goroutine, the GC and the scheduler were doing during it. Open the file with <code>go tool trace</code> and look for the request's goroutine: long "sync block" means a lock or channel; "scheduler wait" means CPU starvation or throttling; GC assists or stop-the-world near the request point at allocation; "network wait" points at a downstream. The cooldown matters: a latency incident affects many requests at once and you want one trace, not thousands of files.</p>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 5 · Advanced</p>
+    <p>ingestgw must run with 2 CPUs and 1 GiB per pod on Go 1.26, sustain bursts to 3x normal traffic, and lose no accepted events on rolling deploys. Give the values for <code>GOMAXPROCS</code>, <code>GOMEMLIMIT</code>, queue size (with 4 KiB average and 64 KiB maximum payloads), <code>terminationGracePeriodSeconds</code>, drain delay and shutdown timeout, and justify each.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <ul>
+        <li><strong>GOMAXPROCS:</strong> leave unset. With a 2-CPU limit, Go 1.25+ sets 2 and tracks changes. Set requests = limits = 2 so the pod is not throttled below what <code>GOMAXPROCS</code> assumes.</li>
+        <li><strong>GOMEMLIMIT:</strong> 1 GiB × 0.88 ≈ 900 MiB, leaving about 120 MiB for stacks (thousands of goroutines at 8 KiB+ each), OS buffers and runtime metadata.</li>
+        <li><strong>Queue:</strong> memory budget for queued payloads about 25% of the limit, roughly 225 MiB. Worst case (all 64 KiB) allows about 3,500 events; average case (4 KiB) allows about 56,000. An item-bounded queue must use the worst case, \( Q \approx 3{,}500 \), which is small for bursts; better to use the byte budget from Chapter 5.3 Exercise 5 with 225 MiB plus an item cap of 50,000. With \( \mu \approx 60{,}000 \)/s healthy, a full queue drains in under 1 s.</li>
+        <li><strong>Drain delay:</strong> 5 s, covering endpoint propagation through kube-proxy, the ingress controller and meshes (measure your cluster; 2–10 s is typical).</li>
+        <li><strong>Shutdown timeout:</strong> in-flight requests are bounded by <code>WriteTimeout</code> 15 s, but in practice finish in milliseconds; the queue term, in a degraded database scenario with \( \mu = 5{,}000 \)/s and 50,000 queued, is 10 s. 25 s covers both.</li>
+        <li><strong>terminationGracePeriodSeconds:</strong> drain 5 + shutdown 25 + margin 5 = 35 s, so the process always finishes or reports what it could not drain before SIGKILL.</li>
+        <li><strong>Lose nothing:</strong> also requires <code>maxUnavailable: 0</code>, a PDB, producers retrying on 503 and on connection resets with the same event IDs, and alerting on the "drain incomplete" error from <code>Pool.Close</code>.</li>
+      </ul>
+    </div></details>
+  </div>
+
+  <div class="exercise">
+    <p class="exercise-title">Exercise 6 · Expert (decision)</p>
+    <p>Your Spring Boot organisation plans three new components: (a) a semantic-search reranker that runs a cross-encoder model on each query; (b) a webhook ingestion edge that receives about 40,000 small JSON callbacks per second from partners at peak, validates signatures and forwards to Kafka; (c) a claims-adjudication service with 120 business rules, an audit trail and integration with the existing Spring Security setup. Choose a language for each, justify with the dimensions from §10, and name the main risk of each choice.</p>
+    <details class="solution"><summary>Solution</summary><div>
+      <p><strong>(a) Python.</strong> The core work is model inference with PyTorch or ONNX and Hugging Face tokenizers; the ML ecosystem decides (§10.7). Serve it with a dedicated runtime (or FastAPI with batching) behind gRPC, and have Java or Go call it with deadlines. Risk: tail latency from batching and GIL-bound pre/post-processing; mitigate with dynamic batching, ONNX Runtime or a GPU server, and a per-call deadline with a fallback to un-reranked results.</p>
+      <p><strong>(b) Go.</strong> High fan-in, small requests, CPU spent on TLS, HMAC verification and JSON, many replicas at peak, stateless: Go's memory per pod, startup for fast autoscaling, uniform concurrency and pgx/Kafka client maturity fit (§10.3–10.5). Use franz-go or confluent-kafka-go for producing with idempotence, and the ingestgw patterns (bounded queue, shedding, graceful drain). Risk: a second stack in a Java organisation; mitigate with two trained maintainers, shared CI and observability templates, and a protobuf or JSON Schema contract owned with the consumers. A Java team without Go capacity could build this in Spring on virtual threads at higher memory cost; that is an acceptable alternative, and the team question in Figure 5.4.4 decides.</p>
+      <p><strong>(c) Java with Spring Boot.</strong> A rich domain, many rules, auditing (Spring Data Envers or an outbox), and integration with existing Spring Security make this the archetype of §11.2 item 1. Throughput needs are modest, so Go's runtime advantages buy nothing that matters. Risk: framework magic hiding performance problems (N+1 queries, oversized transactions); mitigate with JPA query logging in tests, explicit fetch plans and architectural tests.</p>
+    </div></details>
+  </div>
+</section>
+
+<section id="interview">
+  <h2>15. Interview Questions</h2>
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> What is the difference between a CPU profile, a heap profile and an execution trace in Go, and which would you use for a slow endpoint?</summary><div>
+    <p>A CPU profile samples stacks of goroutines that are <em>running on a CPU</em> at 100 Hz; it tells you where CPU time goes and is blind to waiting. A heap profile samples allocations (about one per 512 KiB) and reports both cumulative allocations (<code>alloc_space</code>, which drives GC cost) and live memory as of the last GC (<code>inuse_space</code>, which drives RSS). An execution trace records every scheduling, blocking, syscall, network and GC event with timestamps over a window, so it shows wall-clock behaviour: what each goroutine waited for and for how long. For a slow endpoint, first establish whether the time is on-CPU (CPU usage per request rises, CPU profile shows the handler fat) or off-CPU (distributed trace spans show waiting on a dependency; if not, block/mutex profiles or an execution trace show locks, channels, scheduler latency or GC assists). Most slow endpoints in I/O services are off-CPU, which is why starting with the CPU profile is a common mistake.</p>
+  </div></details>
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> How do GOGC and GOMEMLIMIT interact, and how would you configure them for a pod with a 2 GiB limit?</summary><div>
+    <p><code>GOGC</code> sets proportional growth: the next GC starts when the heap reaches live × (1 + GOGC/100), so with a 400 MB live heap and GOGC=100 the target is 800 MB. <code>GOMEMLIMIT</code> is a soft cap on total runtime memory: the effective target is the minimum of the GOGC target and the limit (minus non-heap memory), so as memory approaches the limit the GC runs more often regardless of GOGC. A CPU limiter caps GC at about half the CPU to avoid a death spiral, which means the limit is not hard: if live data really exceeds it, the process can still be OOM-killed. For a 2 GiB pod: <code>GOMEMLIMIT</code> around 1.7–1.8 GiB, <code>GOGC</code> at the default unless GC CPU is significant; for a service with a small live heap and high allocation rate, raising GOGC (or <code>GOGC=off</code> with the limit) trades unused memory for less GC CPU. Verify with GC metrics and the heap profile, and make sure the worst-case live heap is well below the limit, otherwise the GC thrashes near the limit.</p>
+  </div></details>
+  <details class="qa"><summary><span class="qa-kind">Coding</span> Write a correct Go benchmark for a function and explain how you would show that a change made it faster.</summary><div>
+    <p>Write <code>func BenchmarkF(b *testing.B) { input := setup(); b.ReportAllocs(); for b.Loop() { F(input) } }</code>. With <code>b.Loop</code> (Go 1.24+), setup is excluded from timing and the compiler will not eliminate the call; with older Go, call <code>b.ResetTimer()</code> after setup, loop to <code>b.N</code>, and store results in a package-level sink. Add sub-benchmarks with <code>b.Run</code> for input sizes, and <code>b.RunParallel</code> if the function is used concurrently. To show improvement: run the old version <code>go test -bench=F -count=10 &gt; old.txt</code>, the new version into <code>new.txt</code>, interleaving if the machine drifts, on a quiet machine, and run <code>benchstat old.txt new.txt</code>. Report the delta only if p &lt; 0.05 and the confidence intervals are tight; also check allocs/op, since fewer allocations reduce GC cost elsewhere that the microbenchmark does not see. Then confirm in a service-level profile that the function matters at all.</p>
+  </div></details>
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> After moving a Go service from VMs to Kubernetes with a 2-CPU limit, p99 latency doubled but average CPU usage looks fine. What do you suspect?</summary><div>
+    <p>CPU throttling from a mismatch between <code>GOMAXPROCS</code> and the CFS quota. If the service runs Go older than 1.25, or sets <code>GOMAXPROCS</code> explicitly, or the module's <code>go</code> directive is below 1.25, the runtime may use the node's CPU count (say 32). Then 32 threads can burn the 200 ms per 100 ms period quota in about 6 ms, after which every thread is frozen for the rest of the period: requests that land in that window wait up to ~94 ms. Average CPU looks fine because it is averaged over the period; p99 suffers. Confirm with <code>container_cpu_cfs_throttled_periods_total</code> and the startup log of <code>runtime.GOMAXPROCS(0)</code>. Fix: upgrade to Go 1.25+ with a matching <code>go</code> directive and remove explicit settings, or set <code>GOMAXPROCS</code> to the limit (or use <code>automaxprocs</code> on older versions). Also consider whether a CPU limit is needed at all for this service.</p>
+  </div></details>
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> Design the shutdown sequence for a Go service on Kubernetes that holds in-memory queued work. What are the failure modes?</summary><div>
+    <p>On SIGTERM: (1) mark readiness failed and gRPC health NOT_SERVING; (2) wait a drain delay (5 s typical) while still serving, because endpoint removal propagates asynchronously; (3) <code>http.Server.Shutdown(ctx)</code> and gRPC <code>GracefulStop</code> bounded by a timeout with <code>Stop</code> as fallback; (4) close the work queue and let workers drain it into the sink; (5) flush telemetry; (6) exit 0. All within <code>terminationGracePeriodSeconds</code>, computed as drain + in-flight + queue drain + flush + margin. Failure modes: grace period too short (SIGKILL loses the queue, silently unless you log what remains); the sink is down during shutdown (queue cannot drain; dead-letter or accept loss explicitly); long-lived streams block GracefulStop forever (hence the timeout); liveness probe failing during shutdown triggers a restart race; preStop hooks consuming the grace period unnoticed; and SIGKILL from the OOM killer or node failure, which no shutdown code can handle, hence idempotent producer retries.</p>
+  </div></details>
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> What does PGO do in Go, how do you adopt it, and how would you prove it helped?</summary><div>
+    <p>Profile-guided optimisation feeds a CPU profile of representative execution to the compiler, which inlines more aggressively on hot call edges, devirtualises hot interface calls with a guarded direct call, and improves block layout. Adoption: export CPU profiles from production (continuous profiler or the pprof endpoint), merge several, commit as <code>cmd/&lt;app&gt;/default.pgo</code>; <code>-pgo=auto</code> uses it; refresh on a schedule. Proof: not one load test. A/B on the fleet (canary vs baseline at equal traffic) comparing CPU seconds per request and latency over hours, or at least interleaved repeated load tests on isolated machines with benchstat-style analysis. In our own measurement, sequential runs showed PGO 12% slower and interleaved runs 6–8% faster, purely because of drift. Expected gains per the Go docs are a few to ~14%, with costs in build time and binary size.</p>
+  </div></details>
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> Your CTO asks whether to rewrite your Spring Boot microservices in Go to cut cloud costs. How do you answer?</summary><div>
+    <p>With data and a staged plan rather than a yes or no. First, measure where cost goes: memory or CPU per pod, replica counts, idle versus load, and whether services are I/O-bound. Second, take the cheap wins in Java: right-size heaps and requests, virtual threads, CDS/AOT caches for startup, GraalVM native image for scale-to-zero services; these often recover much of the gap. Third, identify candidates where Go's properties matter: high-replica, stateless, I/O-heavy edges (gateways, ingestion, proxies), where memory per pod dominates cost. Pilot one with a strangler extraction, a defined cost-per-request target (§6.6), and two maintainers. Explicitly exclude domain-rich services, where a rewrite risks correctness for little saving. Present the expected savings against the cost of running a second stack (CI, on-call, hiring, libraries), and set a review point. The honest answer is usually "a few components, not the estate".</p>
+  </div></details>
+  <details class="qa"><summary><span class="qa-kind">Coding</span> How do you test a gRPC service in Go without opening network ports, and what does it cover that a unit test does not?</summary><div>
+    <p>Create the real server with <code>grpc.NewServer</code> and all interceptors, register the service, and serve on <code>bufconn.Listen(size)</code>, an in-memory listener; create a client with <code>grpc.NewClient("passthrough:///bufnet", grpc.WithContextDialer(func(ctx, _ string) (net.Conn, error) { return lis.DialContext(ctx) }), grpc.WithTransportCredentials(insecure.NewCredentials()))</code>, and call the generated client. Clean up with <code>t.Cleanup(srv.Stop)</code>. Compared with calling the service method directly, this covers serialization, metadata handling (auth headers), the interceptor chain and its ordering, status code and details encoding in trailers, deadlines and streaming semantics (half-close, <code>CloseAndRecv</code>). ingestgw's tests verify that missing credentials produce <code>UNAUTHENTICATED</code>, that field violations arrive as <code>BadRequest</code> details in order, and that a stream with one invalid event reports three accepted and one rejected.</p>
+  </div></details>
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> A Go service's memory grows steadily for days and then the pod is OOM-killed. Walk through your investigation.</summary><div>
+    <p>First distinguish heap growth from other memory: compare <code>go_memstats_heap_inuse_bytes</code> (or <code>/memory/classes/heap/objects:bytes</code>) with container RSS. If the heap grows: take heap profiles a few hours apart and diff <code>inuse_space</code> with <code>-diff_base</code>; the growing stack is the retainer (unbounded maps or caches, slices that keep large backing arrays alive, a forgotten <code>time.Ticker</code>, per-tenant state that is never evicted, like a rate-limiter map without sweeping). If goroutines grow (<code>go_goroutines</code>), take goroutine profiles and find the stack whose count grows; each leaked goroutine retains its stack and everything it references. If the heap is flat but RSS grows: cgo allocations, memory-mapped files, or the runtime not returning memory to the OS (check <code>HeapReleased</code>; with a memory limit set the runtime returns memory more eagerly). Fix the leak, then set <code>GOMEMLIMIT</code> so that ordinary bursts trigger GC instead of the OOM killer, and add an alert on memory growth slope.</p>
+  </div></details>
+  <details class="qa"><summary><span class="qa-kind">Behavioral</span> Describe a time you made a performance claim and later found it was wrong. What did you change in your process?</summary><div>
+    <p>A good answer names the mistake precisely and the process change. For example: "I reported that a build flag improved throughput by 10% based on two back-to-back load tests. A colleague re-ran them in the opposite order and got the opposite result; the database table growing during the test was slowing everything over time. Since then I interleave variants, repeat at least eight times, report medians with confidence intervals using benchstat or an equivalent, run the load generator on a separate machine, check status codes and error rates before latency, and confirm wins with production metrics after a canary. I also write down the hypothesis and the expected effect before measuring, so I notice when a result is too good to be true." The chapter's own PGO measurement in §6.2 is a real example of exactly this trap.</p>
+  </div></details>
+</section>
+
+<section id="knowledge-check">
+  <h2>16. Knowledge Check</h2>
+  <ul class="takeaways">
+    <li>CPU profiles explain on-CPU time only; use traces, block and mutex profiles, and distributed tracing for waiting. Flat is self, cum includes callees.</li>
+    <li>Heap profiles show allocation (GC cost) and in-use memory (RSS); GC CPU scales with allocation rate divided by GOGC, not with heap size.</li>
+    <li><code>b.Loop</code> plus <code>-count</code> ≥ 8 plus benchstat is the minimum for a performance claim; interleave runs to defeat drift.</li>
+    <li>Table-driven tests, fakes for small interfaces, <code>httptest</code>, <code>bufconn</code>, fuzzing and testcontainers-go cover the pyramid; run everything with <code>-race</code>.</li>
+    <li>PGO is a free few-percent win at scale, best measured on the fleet; it costs build time.</li>
+    <li>Ship <code>CGO_ENABLED=0</code> static binaries on distroless nonroot; set <code>GOMEMLIMIT</code>; rely on Go 1.25+ container-aware <code>GOMAXPROCS</code> or set it deliberately.</li>
+    <li>Graceful shutdown is readiness off, drain delay, server shutdown, queue drain, telemetry flush, all inside the grace period.</li>
+    <li>Choose languages by the nature of the work and the team first, runtime properties second; Go excels at infrastructure and high-fan-in edges, not at rich domains or ML.</li>
+  </ul>
+
+  <div class="quiz" data-answer="b">
+    <p class="q">A request takes 80 ms but the CPU profile shows the handler using almost no CPU. Which tool is most likely to explain the latency?</p>
+    <ol>
+      <li data-k="a">A longer CPU profile.</li>
+      <li data-k="b">An execution trace (or flight-recorder snapshot) and distributed tracing spans.</li>
+      <li data-k="c">The heap profile with <code>inuse_space</code>.</li>
+      <li data-k="d"><code>go vet</code>.</li>
+    </ol>
+    <div class="explain">The time is off-CPU (waiting), which CPU profiles cannot see. Execution traces show what each goroutine waited on; distributed traces show downstream waits.</div>
+  </div>
+
+  <div class="quiz" data-answer="c">
+    <p class="q">With GOGC=100 and a live heap of 300 MB, roughly when does the next GC cycle start?</p>
+    <ol>
+      <li data-k="a">At 300 MB.</li>
+      <li data-k="b">At 400 MB.</li>
+      <li data-k="c">At about 600 MB, unless GOMEMLIMIT forces it earlier.</li>
+      <li data-k="d">Every two minutes regardless of heap size.</li>
+    </ol>
+    <div class="explain">Target = live × (1 + GOGC/100) = 600 MB. A memory limit lowers the effective target when it is below that. (A periodic forced GC every two minutes also exists, but it is not what normally triggers cycles under load.)</div>
+  </div>
+
+  <div class="quiz" data-answer="a">
+    <p class="q">benchstat prints <code>~ (p=0.234 n=10)</code> for a benchmark. What does it mean?</p>
+    <ol>
+      <li data-k="a">No statistically significant difference was detected between old and new.</li>
+      <li data-k="b">The new version is 23.4% faster.</li>
+      <li data-k="c">The benchmark failed.</li>
+      <li data-k="d">The variance is 23.4%.</li>
+    </ol>
+    <div class="explain">The tilde means the Mann-Whitney U test did not reject "same distribution" at α = 0.05; p = 0.234 is the probability of a difference at least this large by chance.</div>
+  </div>
+
+  <div class="quiz" data-answer="d">
+    <p class="q">Which statement about Go 1.25+ <code>GOMAXPROCS</code> in Kubernetes is correct?</p>
+    <ol>
+      <li data-k="a">It is derived from the pod's CPU request.</li>
+      <li data-k="b">It is always the node's CPU count.</li>
+      <li data-k="c">It requires the automaxprocs library.</li>
+      <li data-k="d">It is derived from the cgroup CPU limit unless set explicitly, and is updated if the limit changes.</li>
+    </ol>
+    <div class="explain">The runtime reads the CPU bandwidth limit (not the request), uses the lower of it and the CPU count, rounds up, and re-checks periodically; an explicit setting disables the behaviour.</div>
+  </div>
+
+  <div class="quiz" data-answer="b">
+    <p class="q">Why does ingestgw's shutdown wait several seconds after failing readiness before calling <code>http.Server.Shutdown</code>?</p>
+    <ol>
+      <li data-k="a">To let the garbage collector run.</li>
+      <li data-k="b">Because endpoint removal propagates to proxies asynchronously, so requests may still be routed to the pod for a few seconds.</li>
+      <li data-k="c">Because <code>Shutdown</code> fails if called immediately.</li>
+      <li data-k="d">To give PGO time to write a profile.</li>
+    </ol>
+    <div class="explain">SIGTERM and endpoint removal happen concurrently. Shutting down immediately closes the listener while kube-proxy, ingresses and meshes may still send traffic, which then fails.</div>
+  </div>
+
+  <div class="quiz" data-answer="c">
+    <p class="q">Which component is the weakest fit for Go?</p>
+    <ol>
+      <li data-k="a">A Kubernetes operator.</li>
+      <li data-k="b">A webhook ingestion edge at 40k req/s.</li>
+      <li data-k="c">A claims-adjudication service with 120 business rules, auditing and Spring Security integration.</li>
+      <li data-k="d">A CLI distributed to developers.</li>
+    </ol>
+    <div class="explain">Rich domain logic with deep integration into the Spring ecosystem is where Java's libraries and the team's expertise dominate and Go's runtime advantages matter least.</div>
+  </div>
+</section>
+
+<section id="further-reading">
+  <h2>17. Further Reading</h2>
+  <ul class="refs">
+    <li><span class="ref-kind">Docs</span> <a href="https://go.dev/doc/diagnostics">Go diagnostics</a> — profiling, tracing, debugging, runtime statistics.</li>
+    <li><span class="ref-kind">Blog</span> <a href="https://go.dev/blog/pprof">Profiling Go Programs</a> and <a href="https://github.com/google/pprof/blob/main/doc/README.md">pprof documentation</a>.</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://go.dev/doc/gc-guide">A Guide to the Go Garbage Collector</a> — GOGC, GOMEMLIMIT and the cost model.</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://go.dev/doc/pgo">Profile-guided optimization</a>.</li>
+    <li><span class="ref-kind">Blog</span> <a href="https://go.dev/blog/container-aware-gomaxprocs">Container-aware GOMAXPROCS</a> (2025) and <a href="https://go.dev/blog/execution-traces-2024">More powerful Go execution traces</a> (2024).</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://go.dev/doc/go1.25">Go 1.25 release notes</a> and <a href="https://go.dev/doc/go1.26">Go 1.26 release notes</a>.</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://pkg.go.dev/testing">testing package</a> (B.Loop, fuzzing) and <a href="https://go.dev/doc/security/fuzz/">Go fuzzing</a>.</li>
+    <li><span class="ref-kind">Repo</span> <a href="https://pkg.go.dev/golang.org/x/perf/cmd/benchstat">benchstat</a>.</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://golang.testcontainers.org/">Testcontainers for Go</a>.</li>
+    <li><span class="ref-kind">Repo</span> <a href="https://github.com/GoogleContainerTools/distroless">GoogleContainerTools/distroless</a>.</li>
+    <li><span class="ref-kind">Blog</span> <a href="https://www.uber.com/blog/automating-efficiency-of-go-programs-with-pgo/">Uber: Automating efficiency of Go programs with PGO</a>.</li>
+    <li><span class="ref-kind">Blog</span> <a href="https://discord.com/blog/why-discord-is-switching-from-go-to-rust">Discord: Why Discord is switching from Go to Rust</a>.</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/">Kubernetes container lifecycle hooks</a> and <a href="https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination">pod termination</a>.</li>
+    <li><span class="ref-kind">Book</span> Teiva Harsanyi, <em>100 Go Mistakes and How to Avoid Them</em>, Manning, 2022 — testing and optimisation chapters.</li>
+    <li><span class="ref-kind">Book</span> Brendan Gregg, <em>Systems Performance</em>, 2nd ed., Addison-Wesley, 2020 — methodology for CPU, memory and latency analysis.</li>
+    <li><span class="ref-kind">Docs</span> <a href="https://openjdk.org/jeps/444">JEP 444: Virtual Threads</a> and <a href="https://docs.spring.io/spring-boot/reference/packaging/native-image/index.html">Spring Boot native image support</a> — the Java side of the comparison.</li>
+  </ul>
+</section>
+
 </article>
 <script src="../assets/js/toc.js"></script>
 <script src="../assets/js/widgets.js"></script>
