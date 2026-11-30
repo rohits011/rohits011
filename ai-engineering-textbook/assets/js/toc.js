@@ -49,10 +49,10 @@ window.BOOK_TOC = [
       { id: "p3-02-linked-lists-stacks-queues", title: "Linked Lists, Stacks, Queues & Monotonic Structures", mins: 60 },
       { id: "p3-03-two-pointers-window-search", title: "Two Pointers, Sliding Window, Sorting & Binary Search", mins: 80 },
       { id: "p3-04-trees-heaps-tries", title: "Trees, BSTs, Heaps & Tries", mins: 80 },
-      { id: "p3-05-graphs", planned: true, title: "Graphs: Traversal, Topological Sort, Union-Find & Shortest Paths", mins: 90 },
-      { id: "p3-06-recursion-backtracking-greedy", planned: true, title: "Recursion, Backtracking & Greedy", mins: 70 },
-      { id: "p3-07-dynamic-programming", planned: true, title: "Dynamic Programming", mins: 100 },
-      { id: "p3-08-problem-solving-playbook", planned: true, title: "The Senior Interview Problem-Solving Playbook", mins: 50 }
+      { id: "p3-05-graphs", title: "Graphs: Traversal, Topological Sort, Union-Find & Shortest Paths", mins: 90 },
+      { id: "p3-06-recursion-backtracking-greedy", title: "Recursion, Backtracking & Greedy", mins: 70 },
+      { id: "p3-07-dynamic-programming", title: "Dynamic Programming", mins: 100 },
+      { id: "p3-08-problem-solving-playbook", title: "The Senior Interview Problem-Solving Playbook", mins: 50 }
     ]
   },
   {
@@ -105,8 +105,8 @@ window.BOOK_TOC = [
       { id: "p8-02-prompting-structured-tools", title: "Prompt Engineering, Structured Outputs, Tool Use & LLM APIs", mins: 90 },
       { id: "p8-03-models-finetuning-quantization", title: "Model Selection, Open Models, Fine-Tuning, LoRA/QLoRA & Quantization", mins: 90 },
       { id: "p8-04-rag-retrieval", title: "RAG: Chunking, Vector Databases, Hybrid Search, Reranking & Evaluation", mins: 120 },
-      { id: "p8-05-llm-reliability-operations", planned: true, title: "Hallucination, Guardrails, Evaluation, Observability, Cost & Multimodal", mins: 90 },
-      { id: "p8-06-agents-mcp-security", planned: true, title: "Agentic AI, Multi-Agent Systems, MCP & AI Application Security", mins: 100 },
+      { id: "p8-05-llm-reliability-operations", title: "Hallucination, Guardrails, Evaluation, Observability, Cost & Multimodal", mins: 90 },
+      { id: "p8-06-agents-mcp-security", title: "Agentic AI, Multi-Agent Systems, MCP & AI Application Security", mins: 100 },
       { id: "p8-07-projects-knowledge-support-search", title: "Projects I: Document Q&A, Knowledge Assistant, Support Platform, AI Search", mins: 130 },
       { id: "p8-08-projects-agents-java-integration", title: "Projects II: Coding Assistant, Multi-Step Agent, Spring Boot + LLM, Python AI Service", mins: 130 }
     ]
