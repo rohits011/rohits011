@@ -72,6 +72,7 @@
     <li><strong>Distributed cache</strong> (Redis, Valkey, Memcached, Hazelcast). Shared by all instances, so one fill serves everyone; scales by sharding; survives application deploys. Costs a network round trip and serialisation, and is itself a system to operate.</li>
     <li><strong>Database caches</strong>: the buffer pool (PostgreSQL <code>shared_buffers</code> plus the OS page cache; InnoDB buffer pool) caches pages; plan caches and materialised views cache computation. They are automatic and always consistent, which is why adding RAM to a database is often the simplest "cache". MySQL's old query cache was removed in 8.0 precisely because invalidating it on every write to a table scaled poorly.</li>
   </ul>
+  <p><strong>Pull versus push CDNs.</strong> Most CDN use today is <em>pull</em> (origin-pull): the edge fetches an object from your origin on the first miss, caches it according to <code>Cache-Control</code> or CDN rules, and serves later requests itself. You upload nothing and storage at the edge follows demand, but the first user in each region pays the miss, and a sudden purge sends a burst of misses to the origin (use an origin shield, a mid-tier cache that collapses those misses). A <em>push</em> CDN (or "CDN storage") has you upload content ahead of time; the CDN serves it without ever calling an origin. Push suits large, rarely changing files (installers, video renditions, game patches) and launches where the first-request miss storm is unacceptable; it costs you an upload pipeline and explicit lifecycle management. Many sites use both: pull for the web app and API responses, push or object-storage origins for big media. For versioned static assets, the simplest invalidation strategy is none at all: put a content hash in the file name (<code>app.3f9a1c.js</code>), cache it for a year as <code>immutable</code>, and change the reference in the short-lived HTML.</p>
 
   <h3>3.3 Read and write patterns</h3>
   <p><strong>Cache-aside (lazy loading).</strong> The application checks the cache; on a miss it reads the database and populates the cache; on a write it updates the database and then <em>deletes</em> (invalidates) the cache entry. The cache is a passive store. This is the default for Redis and what Spring's <code>@Cacheable</code>/<code>@CacheEvict</code> implement. Strengths: only requested data is cached; a cache outage degrades to database reads rather than failure; simple. Weaknesses: every miss costs three steps; stale data is possible in races (§3.5); a cold cache sends all traffic to the database.</p>
@@ -219,6 +220,24 @@
 
   <h3>4.12 Client-side caching (tracking)</h3>
   <p>Redis 6 added server-assisted client-side caching: with <code>CLIENT TRACKING ON</code>, the server remembers which keys a client has read and sends it invalidation messages (over RESP3 push or a redirect connection) when those keys change. This lets a client maintain an L1 cache that is invalidated precisely by the server, which is exactly the two-level design of §3.10 with the invalidation plumbing built in. Lettuce supports it via its client-side caching API; adoption in Spring abstractions is limited, so many teams still use explicit pub/sub invalidation.</p>
+
+  <h3>4.13 Matching problems to Redis data structures</h3>
+  <p>Interviewers often ask "which Redis type would you use for X?" The answer follows from the operations each structure makes cheap, which in turn follows from the encodings in §4.2:</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Problem</th><th>Structure and commands</th><th>Why it fits</th><th>Watch out for</th></tr></thead>
+    <tbody>
+      <tr><td>Cached object, counter, flag, simple lock</td><td>String: <code>GET</code>/<code>SET ... EX</code>, <code>INCR</code>, <code>SET ... NX PX</code></td><td>O(1); <code>INCR</code> is atomic</td><td>Large serialized blobs become big keys; prefer a hash for partial updates</td></tr>
+      <tr><td>Object with fields updated independently (session, profile)</td><td>Hash: <code>HSET</code>, <code>HGET</code>, <code>HINCRBY</code></td><td>Field-level reads and writes; compact listpack when small</td><td>Expiry applies to the whole key unless you use per-field TTL (Redis 7.4+, <span class="tag version">Version-sensitive · checked Nov 2026</span>)</td></tr>
+      <tr><td>Leaderboard, ranking, top-N, priority, time-ordered index</td><td>Sorted set: <code>ZADD</code>, <code>ZINCRBY</code>, <code>ZREVRANGE</code>, <code>ZRANK</code></td><td>O(log n) updates and rank queries via the skiplist</td><td>One huge global board is a hot, big key; shard by region or time bucket and merge</td></tr>
+      <tr><td>Sliding-window rate limit</td><td>Sorted set of timestamps, or counters with Lua</td><td>Range removal by score (<code>ZREMRANGEBYSCORE</code>)</td><td>Memory grows with the limit; the sliding-window counter is cheaper (Ch. 2)</td></tr>
+      <tr><td>Unique membership, tags, "who liked this" for small sets</td><td>Set: <code>SADD</code>, <code>SISMEMBER</code>, <code>SINTER</code></td><td>O(1) membership; set algebra</td><td>Multi-key operations require the same hash slot in Cluster</td></tr>
+      <tr><td>Approximate unique counts (daily active users per page)</td><td>HyperLogLog: <code>PFADD</code>, <code>PFCOUNT</code>, <code>PFMERGE</code></td><td>At most about 12 KB per counter regardless of cardinality, with a standard error of about 0.81%</td><td>Cannot list members or remove one</td></tr>
+      <tr><td>Per-user boolean per day (streaks, feature seen)</td><td>Bitmap: <code>SETBIT</code>, <code>BITCOUNT</code>, <code>BITOP</code></td><td>One bit per user ID; very compact for dense integer IDs</td><td>Sparse or very large IDs waste memory</td></tr>
+      <tr><td>Nearby drivers, stores within a radius</td><td>Geo: <code>GEOADD</code>, <code>GEOSEARCH</code></td><td>Stored as a sorted set scored by geohash</td><td>Frequent position updates for millions of objects need sharding by area</td></tr>
+      <tr><td>Simple FIFO job queue</td><td>List: <code>LPUSH</code>/<code>BLMOVE</code> to a processing list</td><td>O(1) at both ends; blocking pop</td><td>No acknowledgement or replay; prefer Streams for reliability</td></tr>
+      <tr><td>Durable work queue or event log with consumer groups</td><td>Stream: <code>XADD</code>, <code>XREADGROUP</code>, <code>XACK</code></td><td>Persistent, replayable, acknowledgements (§4.11)</td><td>Bounded by one node's memory; cap with <code>MAXLEN</code></td></tr>
+    </tbody>
+  </table></div>
 </section>
 
 <section id="architecture">
@@ -871,6 +890,15 @@ flowchart TD
 
   <h3>11.5 Redis versus Valkey</h3>
   <p>For new deployments, the choice is now mostly about licensing, managed-service availability, and divergent features. Both speak RESP and support the classic command set. If you depend on Redis 8's integrated query engine and vector sets, choose Redis; if you require a permissive license or your cloud's managed default is Valkey, choose Valkey. <span class="tag opinion">Opinion</span></p>
+
+  <h3>11.6 Can Redis be the system of record?</h3>
+  <p>Redis is often described as "a cache", but teams also use it as the only store for sessions, rate-limit counters, leaderboards and queues. Whether that is acceptable depends on three properties you must state explicitly:</p>
+  <ul>
+    <li><strong>Durability on a single node.</strong> With RDB only, a crash loses everything since the last snapshot. With AOF and <code>appendfsync everysec</code>, roughly the last second of writes can be lost; <code>appendfsync always</code> fsyncs every write and costs much more throughput (§4.5).</li>
+    <li><strong>Durability across failover.</strong> Replication is asynchronous. A write acknowledged by the primary can be lost if the primary fails before the replica receives it and the replica is promoted. <code>WAIT</code> lets a client block until N replicas acknowledge, which narrows the window, but it does not turn Redis into a strongly consistent store: failover can still pick a replica that missed the write.</li>
+    <li><strong>Capacity.</strong> The whole dataset (plus fork overhead and fragmentation) lives in RAM, so cost per GB is far higher than a disk-based database.</li>
+  </ul>
+  <p>So: Redis as the sole store is reasonable for data that is <em>reconstructible or loss-tolerant</em> (sessions where losing a second means a re-login for a few users, counters where approximate is fine, leaderboards that can be rebuilt from an event log). It is the wrong choice for money, orders, entitlements or anything where an acknowledged write must never disappear; keep those in a database with synchronous replication, and use Redis in front. <span class="tag opinion">Opinion</span> Products that offer Redis-compatible APIs on top of a replicated durable log (for example some managed cloud offerings) change this trade-off; evaluate their documented guarantees, not the protocol they speak.</p>
 </section>
 
 <section id="mistakes">
@@ -1015,6 +1043,33 @@ flowchart TD
 
   <details class="qa"><summary><span class="qa-kind">Conceptual</span> Pub/Sub or Streams for cache invalidation and for job processing?</summary><div>
     <p>Cache invalidation: Pub/Sub is acceptable because messages are ephemeral and a missed message is backstopped by a short TTL. Job processing: Streams, because they persist entries, support consumer groups, acknowledgements and reclaiming of unacknowledged messages, and allow replay; Pub/Sub would lose jobs whenever a worker is disconnected.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> How do you keep a Redis cache consistent with PostgreSQL when the data changes?</summary><div>
+    <p>Accept first that there is no transaction spanning both, so the goal is <em>bounded</em> staleness, not perfect consistency. The baseline is cache-aside with "write the database, then delete the key" (delete rather than update, because delete is idempotent and never writes a value computed from a stale read), plus a TTL as a safety net for any missed invalidation.</p>
+    <p>Then address the races in §3.5. The dangerous one is a slow reader that loaded the old value before the write and sets it into the cache after the delete. Defences: a version or lease check on set (only set if the key has not been invalidated since the miss), delayed double delete, or short TTLs for data where a few seconds of staleness is tolerable. For reliability, move invalidation off the request path: publish invalidations from the database's change stream (Debezium/CDC or an outbox), so batch jobs, admin tools and manual SQL also invalidate. Uber's CacheFront and Facebook's memcache paper (§9) both use the database log for this reason. Finally, say what the product needs: prices might need a 5-second bound and CDC invalidation; a profile picture can live on a 10-minute TTL.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Coding</span> Implement a distributed lock with Redis. Is it safe?</summary><div>
+    <p>Acquire with a single atomic command that sets a random owner token with an expiry: <code>SET lock:order:42 &lt;uuid&gt; NX PX 10000</code>. <code>NX</code> makes acquisition mutually exclusive; <code>PX</code> guarantees the lock is released if the holder crashes. Release only if you still own it, atomically, with a Lua script, so you never delete a lock that expired and was taken by someone else:</p>
+<pre><code class="language-plaintext">-- KEYS[1] = lock key, ARGV[1] = owner token
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  return redis.call("DEL", KEYS[1])
+else
+  return 0
+end</code></pre>
+    <p>In Spring, Redisson's <code>RLock</code> or Spring Integration's <code>RedisLockRegistry</code> implement this, with renewal ("watchdog") for long tasks.</p>
+    <p>Is it safe? For <em>efficiency</em> (avoid two workers doing the same expensive job), yes. For <em>correctness</em> (two holders must never both write), no: a GC pause or network delay longer than the TTL lets the lock expire while the first holder still believes it owns it, and an asynchronous-replication failover can lose the lock key entirely. The Redlock algorithm (acquire on a majority of independent Redis nodes) addresses the failover case but still depends on timing assumptions, which Martin Kleppmann criticised in 2016 and Salvatore Sanfilippo answered; the debate is worth knowing. The robust fix for correctness is a <strong>fencing token</strong>: a monotonically increasing number issued with each lock grant, which the protected resource checks and rejects if it is older than one it has already seen. That needs a linearizable token source (etcd revision, ZooKeeper zxid, or a database sequence) and a resource that can check it. Chapter 8 develops this.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Architecture</span> A team wants to store user sessions, shopping carts and order history only in Redis to "keep things fast". What do you advise?</summary><div>
+    <p>Separate the data by the cost of losing an acknowledged write. Sessions are a good fit: losing about a second of writes on a crash (AOF <code>everysec</code>) or on a failover means a few users log in again. Shopping carts are borderline: losing one annoys users and costs revenue, so either accept that with AOF and replicas and a clear statement of the risk, or keep the cart in a database with Redis in front. Order history is a system-of-record dataset: it must survive any single failure, needs queries beyond key lookups, and grows without bound, which makes RAM an expensive home. It belongs in PostgreSQL (or a similar durable store), with Redis caching the recent orders page.</p>
+    <p>I would also point out that asynchronous replication means a failover can lose writes even with <code>WAIT</code>, that the full dataset plus fork overhead must fit in memory, and that the team must then operate persistence, backups and restore drills as for any database. The speed argument is weaker than it looks: a cache-aside Redis tier in front of PostgreSQL gives the same read latency for hot data.</p>
+  </div></details>
+
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> Redis p99 latency jumps from under 1 ms to 200 ms for a few seconds several times a day. How do you investigate?</summary><div>
+    <p>Because Redis executes commands on one thread, any slow command or blocking event delays everything behind it. I would check, in order: <code>SLOWLOG GET</code> for O(n) commands on large keys (<code>KEYS</code>, <code>HGETALL</code> or <code>SMEMBERS</code> on huge collections, <code>DEL</code> of a big key instead of <code>UNLINK</code>, long Lua scripts); <code>LATENCY DOCTOR</code> and <code>INFO persistence</code> for fork time during RDB or AOF rewrite (large datasets plus transparent huge pages make forks slow); <code>INFO stats</code> for expired and evicted key spikes (many keys sharing one expiry time, or the instance hitting <code>maxmemory</code>); replication events such as full resyncs; and client-side causes such as connection storms after a deploy or a client pool that is too small. Correlate the spike times with cron jobs, deploys and persistence events.</p>
+    <p>Typical fixes: replace <code>KEYS</code> with <code>SCAN</code>, split big keys, use <code>UNLINK</code> and lazy freeing, add TTL jitter, disable transparent huge pages, move persistence to a replica, increase the replication backlog, and set client timeouts so a slow Redis degrades to a database read rather than a stuck request thread.</p>
   </div></details>
 </section>
 

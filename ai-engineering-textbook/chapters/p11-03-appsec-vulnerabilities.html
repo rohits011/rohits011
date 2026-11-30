@@ -162,6 +162,49 @@
       <tr><td>Security unit/integration tests</td><td>Your invariants</td><td>BOLA, BFLA, mass assignment regressions</td><td>Only what you think of</td><td>spring-security-test, pytest, Go httptest</td></tr>
     </tbody>
   </table></div>
+
+  <h3>3.15 XML external entities (XXE)</h3>
+  <p>XXE is injection aimed at an XML parser rather than a database. The XML 1.0 specification lets a document declare a <em>document type definition</em> (DTD), and a DTD can define <em>external entities</em> whose content the parser fetches from a URI. If your service parses attacker-supplied XML with a parser that resolves DTDs, the attacker's document can make the parser read a local file and splice it into the parsed value (file disclosure), fetch an internal URL (SSRF by another route), or expand nested entities until memory runs out (the "billion laughs" denial of service). XML arrives in more places than you might expect: SOAP endpoints, SAML assertions, SVG uploads, DOCX/XLSX files (ZIPs of XML), RSS imports and some configuration uploads.</p>
+  <p>The Java ecosystem has historically been exposed because the JDK's parsers (<code>DocumentBuilderFactory</code>, <code>SAXParserFactory</code>, <code>XMLInputFactory</code>, <code>TransformerFactory</code>) have, for compatibility, processed DTDs by default. The fix is to <strong>disable DTDs entirely</strong> when you do not need them, which you almost never do:</p>
+<pre data-file="SafeXml.java"><code class="language-java">DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+// The single most effective switch: reject any document that contains a DOCTYPE.
+dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+// Belt and braces if a DOCTYPE must be tolerated by some other parser configuration:
+dbf.setFeature("http://xml.org/sax/features/external-general-entities", false);
+dbf.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+dbf.setXIncludeAware(false);
+dbf.setExpandEntityReferences(false);
+dbf.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
+dbf.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
+
+// StAX equivalent
+XMLInputFactory xif = XMLInputFactory.newFactory();
+xif.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+xif.setProperty("javax.xml.stream.isSupportingExternalEntities", false);</code></pre>
+  <p>Jackson's XML module is built on StAX; check that your version configures the underlying factory safely, and prefer JSON for new APIs. The OWASP XXE Prevention Cheat Sheet lists the exact switches per parser and language. <span class="tag version">Version-sensitive · checked Nov 2026</span> Parser defaults have tightened over JDK releases and differ between the built-in parsers and Xerces/Woodstox, so set the features explicitly rather than relying on defaults, and add a unit test that feeds a DOCTYPE and expects rejection.</p>
+
+  <h3>3.16 Open redirects</h3>
+  <p>An open redirect is an endpoint such as <code>/login?next=https://evil.example</code> that sends the browser wherever a parameter says. On its own it leaks no data, but it lends your domain's reputation to a phishing link ("the URL starts with our bank's hostname") and, more seriously, it is a building block for token theft: if an OAuth client's registered redirect URI can bounce onward through an open redirect, an authorization code or token can end up on the attacker's host. It also defeats naive SSRF allow-lists that check only the first hop. The defence is to never redirect to a raw user-supplied URL: accept only a <em>relative path</em> (reject values starting with <code>//</code> or containing a scheme or backslash), or map an opaque key (<code>next=orders</code>) to a server-side allow-list of destinations. For OAuth, require exact-match redirect URI registration (Chapter 11.2).</p>
+
+  <h3>3.17 Clickjacking</h3>
+  <p>Clickjacking ("UI redressing") loads your page in an invisible <code>&lt;iframe&gt;</code> on the attacker's site and positions it under a decoy button, so the victim's genuine, authenticated click lands on your "Delete account" or "Approve transfer" control. CSRF tokens do not help, because the request really does come from your page. The defence is to tell the browser your pages may not be framed by other origins: the CSP directive <code>frame-ancestors 'none'</code> (or <code>'self'</code>, or an explicit list of trusted embedding origins) is the modern control; the legacy <code>X-Frame-Options: DENY</code> header covers old browsers. Spring Security sends <code>X-Frame-Options: DENY</code> by default; keep it unless a page genuinely needs to be embedded, and then allow-list the embedding origins in <code>frame-ancestors</code> for that page only. <code>SameSite</code> cookies add depth, because a cross-site frame may not carry the session cookie.</p>
+
+  <h3>3.18 Race conditions and TOCTOU in business logic</h3>
+  <p>Some of the most expensive application bugs involve no malformed input at all. A <em>time-of-check to time-of-use</em> (TOCTOU) bug happens when code checks a condition, then acts on it in a separate step, and another request changes the state in between. The classic pattern in a Spring service:</p>
+<pre><code class="language-java">// VULNERABLE: two concurrent requests can both pass the check
+Coupon c = couponRepo.findByCode(code);
+if (c.isUsed()) throw new ConflictException();
+applyDiscount(order, c);
+c.setUsed(true);          // both requests reach here
+couponRepo.save(c);</code></pre>
+  <p>An attacker who fires twenty identical requests in parallel (HTTP/2 makes it easy to land them within a millisecond) can redeem a single-use coupon many times, withdraw more than a balance, exceed a per-user limit, or accept an invitation twice. Unit tests miss it because they are sequential; scanners miss it because each request is individually valid. Defences move the check and the action into one atomic operation that the database arbitrates:</p>
+  <ul>
+    <li><strong>Conditional update</strong>: <code>UPDATE coupon SET used = true WHERE code = ? AND used = false</code>, then treat "0 rows updated" as "already used". This is usually the simplest and fastest fix.</li>
+    <li><strong>Constraints</strong>: a unique index on <code>(coupon_id)</code> in a redemptions table, or a <code>CHECK (balance &gt;= 0)</code>, so the database rejects the second writer.</li>
+    <li><strong>Locking</strong>: <code>SELECT … FOR UPDATE</code> (pessimistic) or JPA <code>@Version</code> (optimistic, retry on <code>OptimisticLockException</code>) when the logic is too complex for one statement.</li>
+    <li><strong>Idempotency keys</strong> on money-moving endpoints, so a retried or duplicated request is recognised and returns the first result.</li>
+  </ul>
+  <p>Test for it deliberately: an integration test that fires N concurrent requests (a <code>CountDownLatch</code> releasing threads together, against a real database via Testcontainers) and asserts the invariant holds. Filesystem TOCTOU (check a path, then open it after a symlink swap) is the same bug in another resource; open first, then check the opened handle.</p>
 </section>
 
 <section id="internals">
@@ -1001,6 +1044,8 @@ List&lt;OrderSummary&gt; report(@RequestParam LocalDate from, @RequestParam(defa
   <details class="qa"><summary><span class="qa-kind">Coding</span> Write a safe file-download path check in Java.</summary><div><p>Resolve the base with <code>toRealPath()</code>; resolve the candidate against it, <code>normalize()</code>, check <code>startsWith(base)</code> using <code>Path</code>, then <code>toRealPath()</code> again to defeat symlinks and re-check; better still, look up the stored name by an authorised ID rather than accepting a path (see §7.7).</p></div></details>
   <details class="qa"><summary><span class="qa-kind">Conceptual</span> Why is Java native deserialization of untrusted data dangerous even if your code never calls dangerous methods?</summary><div><p>The stream selects classes from the classpath and triggers their deserialization hooks; gadget chains of ordinary library classes can reach reflection or command execution. Your code does not need to call anything — <code>readObject</code> does it. Use data-only formats or strict <code>ObjectInputFilter</code> allow-lists.</p></div></details>
   <details class="qa"><summary><span class="qa-kind">Behavioral</span> How do you get a team to adopt a secure code review checklist without slowing delivery?</summary><div><p>Keep it short (one table), automate the mechanical items (SAST rules, ArchUnit, test templates), attach it to the PR template only for relevant file types, show a concrete bug it would have caught, and measure review time before and after. Make the safe path the easiest path via libraries.</p></div></details>
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> Finance reports that one single-use promotion code was redeemed 37 times in a second. Every request was authenticated and well-formed. What happened, and how do you fix it properly?</summary><div><p>This is a race condition (TOCTOU): the service reads the coupon, checks <code>used == false</code>, applies the discount and then writes <code>used = true</code>, and parallel requests all passed the check before any of them wrote. HTTP/2 multiplexing lets an attacker land dozens of requests inside the same few milliseconds, so this is reliably exploitable rather than a theoretical edge case.</p><p>Immediate containment: disable the code and reconcile the affected orders. The real fix makes the check and the state change one atomic operation that the database arbitrates: a conditional update (<code>UPDATE … SET used = true WHERE code = ? AND used = false</code> and proceed only if one row changed), or a unique constraint on a redemptions table so the second insert fails, or a row lock (<code>SELECT … FOR UPDATE</code>) / optimistic <code>@Version</code> if the logic is complex. A Java <code>synchronized</code> block is not a fix, because there are several replicas. Add idempotency keys on money-moving endpoints, write a concurrency integration test (N threads released by a latch against a real database) that asserts the invariant, and then search the codebase for the same read-check-write shape on balances, quotas, invitations and stock levels, because one instance usually means more.</p></div></details>
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> What is XXE, where does it hide in a modern JSON-first Spring service, and how do you shut it off?</summary><div><p>XXE abuses XML's DTD feature: a document defines an external entity pointing at <code>file:///</code> or an internal URL, and a parser that resolves entities reads that resource into the parsed data (file disclosure, SSRF) or expands nested entities until it exhausts memory. Even a JSON-first service still parses XML in SAML SSO, SOAP integrations, SVG and Office uploads (DOCX/XLSX are zipped XML), RSS or sitemap imports, and sometimes in libraries you did not know were doing so. The fix is to configure every parser factory to reject DOCTYPE declarations (<code>disallow-doctype-decl</code>), disable external entities and XInclude, set <code>ACCESS_EXTERNAL_DTD</code>/<code>ACCESS_EXTERNAL_SCHEMA</code> to empty, centralise parser creation in one helper so nobody instantiates a raw factory, add a SAST rule for raw factory use, and add a regression test that feeds a DOCTYPE payload and expects rejection.</p></div></details>
 </section>
 
 <section id="knowledge-check">

@@ -150,6 +150,157 @@ Requests &gt; 512 bytes go straight to the system malloc (or mimalloc in free-th
 
   <h3>3.12 Structured concurrency</h3>
   <p>Structured concurrency means that concurrent tasks have a lexical scope: they start inside a block and are guaranteed finished (completed, failed or cancelled) when the block exits. Python's <code>asyncio.TaskGroup</code> (3.11), Trio's nurseries, Java's <code>StructuredTaskScope</code> (preview since JDK 21) and Go's <code>errgroup</code> all express this. It solves the "orphaned background task" bug class: a task that keeps running after the request that spawned it has failed.</p>
+
+  <h3>3.13 The object-model mechanics interviewers probe</h3>
+  <p>Python interviews at every level spend time on a handful of language mechanics: generators, closures, decorators, default arguments, descriptors, the method resolution order and metaclasses. They look like syntax trivia, but each one follows from the runtime model above: functions are objects, names are bindings, and a frame is a heap object that can outlive a single call. Learn them as consequences of that model, not as a list of gotchas.</p>
+  <p><strong>Generators are suspended frames.</strong> A function containing <code>yield</code> compiles to a code object flagged as a generator. Calling it runs nothing; it returns a generator object that owns a frame. Each <code>next()</code> resumes that frame until the next <code>yield</code>, then saves the instruction pointer and value stack and returns. That is why generators are lazy (memory proportional to one item, not the whole sequence, unlike a list comprehension), single-use (once the frame returns, the generator is exhausted and yields nothing more), and able to receive values (<code>send()</code>, PEP 342, Python 2.5). The iterator protocol underneath is just <code>__iter__</code> plus <code>__next__</code> raising <code>StopIteration</code>; a generator implements both for you. Java's nearest relative is a lazy <code>Stream</code> or a hand-written <code>Iterator</code>, but neither can pause in the middle of a loop body the way a generator can. Coroutines (§3.10) grew out of exactly this machinery.</p>
+  <p><strong>Closures capture variables, not values.</strong> A nested function that reads an outer variable gets a <em>cell</em> that points at the binding. When the function runs, it reads whatever the cell holds <em>then</em>. Lambdas created in a loop therefore all see the loop variable's final value (late binding). Bind the current value with a default argument or <code>functools.partial</code>. Java avoids this by allowing only effectively-final captures.</p>
+  <p><strong>Default argument values are evaluated once</strong>, when <code>def</code> executes, and stored on the function object (<code>fn.__defaults__</code>). A mutable default such as <code>acc=[]</code> is one list shared by every call that omits the argument. The Python FAQ lists this among its most common surprises. The idiom is <code>acc=None</code> and creating the list inside the body.</p>
+  <p><strong>A decorator is a call, not an annotation.</strong> <code>@timed</code> above <code>def work</code> means <code>work = timed(work)</code>, executed at import time. The decorator usually returns a closure that wraps the original. Without <code>functools.wraps</code>, the wrapper hides the original's <code>__name__</code>, <code>__doc__</code>, signature and <code>__wrapped__</code>, which breaks logging, debugging, FastAPI's signature-based injection and pytest fixtures. A decorator that takes arguments (<code>@retry(times=3)</code>) is a function that returns a decorator, so there are three nested layers. Contrast this with Spring: <code>@Transactional</code> is metadata that a proxy reads at runtime, while a Python decorator replaces the function object at definition time and has no proxy boundary. In Python, self-invocation goes through the decorator too.</p>
+  <p><strong>Attribute lookup runs through descriptors.</strong> <code>obj.attr</code> calls <code>type(obj).__getattribute__</code>, which checks the class MRO for a <em>data descriptor</em> (an object defining <code>__set__</code> or <code>__delete__</code>, such as <code>property</code> or a slot), then the instance <code>__dict__</code>, then non-data descriptors and plain class attributes, and finally <code>__getattr__</code>. Functions are non-data descriptors: <code>Order.__dict__["save"]</code> is a plain function, and <code>order.save</code> calls its <code>__get__</code> to produce a bound method. This one protocol implements methods, <code>property</code>, <code>classmethod</code>, <code>staticmethod</code>, <code>__slots__</code>, and the column attributes of SQLAlchemy and Pydantic.</p>
+  <p><strong>The MRO is a C3 linearisation</strong> (adopted in Python 2.3) of the class hierarchy. It keeps every class ahead of its bases and preserves the left-to-right order of bases. <code>super()</code> means "the next class in the MRO of the instance's type", not "my parent". This is what makes cooperative multiple inheritance and mixins work, and it is why every method in a cooperative chain must call <code>super()</code>.</p>
+  <p><strong>Metaclasses customise class creation.</strong> A class statement runs its body in a namespace dict and then calls <code>metaclass(name, bases, namespace)</code>; the default metaclass is <code>type</code>. A custom metaclass can rewrite the namespace, register the class or validate it. That is how Pydantic's <code>ModelMetaclass</code> and SQLAlchemy's declarative base turn annotations into validators and mappers. Since Python 3.6 (PEP 487), <code>__init_subclass__</code> and <code>__set_name__</code> cover most of these needs (registries, per-subclass configuration, descriptor naming) without a metaclass. Metaclasses also compose badly, because a class whose bases have unrelated metaclasses raises a metaclass conflict. <span class="tag opinion">Opinion</span> Reach for a class decorator or <code>__init_subclass__</code> first, and use a metaclass only when you must control the namespace before the class object exists.</p>
+  <pre data-file="objmodel.py"><code class="language-python">"""Python object-model mechanics that interviews probe. Runs on Python 3.10+."""
+import functools
+import time
+
+
+# 1. Generators: a suspended frame, consumed lazily and only once.
+def read_batches(n: int, size: int):
+    for start in range(0, n, size):
+        yield list(range(start, min(start + size, n)))   # frame pauses here
+
+
+gen = read_batches(10, 4)
+print("1.", next(gen), list(gen), list(gen))   # third call: exhausted -&gt; []
+
+
+# 2. Late-binding closures: the cell holds the variable, not its value.
+late = [lambda: i for i in range(3)]
+bound = [lambda i=i: i for i in range(3)]       # default arg binds now
+print("2.", [f() for f in late], [f() for f in bound])
+
+
+# 3. Mutable default arguments are evaluated once, at def time.
+def append_bad(x, acc=[]):
+    acc.append(x)
+    return acc
+
+
+def append_good(x, acc=None):
+    acc = [] if acc is None else acc
+    acc.append(x)
+    return acc
+
+
+print("3.", append_bad(1), append_bad(2), append_good(1), append_good(2))
+
+
+# 4. A decorator is a function returning a replacement; wraps keeps metadata.
+def timed(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        t0 = time.perf_counter()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            wrapper.last_ms = (time.perf_counter() - t0) * 1000
+    return wrapper
+
+
+@timed
+def work(n: int) -&gt; int:
+    """Sum of squares."""
+    return sum(i * i for i in range(n))
+
+
+work(10_000)
+print("4.", work.__name__, work.__doc__, work.__wrapped__.__name__, work.last_ms &gt;= 0)
+
+
+# 5. Descriptors: data descriptors beat the instance dict; functions are
+#    non-data descriptors that produce bound methods.
+class Positive:
+    def __set_name__(self, owner, name):
+        self.private = "_" + name
+
+    def __get__(self, obj, objtype=None):
+        return self if obj is None else getattr(obj, self.private)
+
+    def __set__(self, obj, value):
+        if value &lt;= 0:
+            raise ValueError(f"{self.private[1:]} must be positive")
+        setattr(obj, self.private, value)
+
+
+class Order:
+    qty = Positive()
+
+    def __init__(self, qty):
+        self.qty = qty                      # goes through Positive.__set__
+
+
+try:
+    Order(0)
+except ValueError as e:
+    print("5.", e, "| bound method:", Order(2).__init__.__self__.qty)
+
+
+# 6. MRO (C3 linearisation) and cooperative super().
+class Base:
+    def save(self):
+        return ["Base"]
+
+
+class Audited(Base):
+    def save(self):
+        return ["Audited"] + super().save()
+
+
+class Cached(Base):
+    def save(self):
+        return ["Cached"] + super().save()
+
+
+class Repo(Audited, Cached):
+    pass
+
+
+print("6.", [c.__name__ for c in Repo.__mro__], Repo().save())
+
+
+# 7. Class creation hooks: __init_subclass__ covers most metaclass use cases.
+class Plugin:
+    registry: dict[str, type] = {}
+
+    def __init_subclass__(cls, *, name: str, **kw):
+        super().__init_subclass__(**kw)
+        Plugin.registry[name] = cls
+
+
+class CsvExporter(Plugin, name="csv"):
+    pass
+
+
+class Meta(type):
+    def __new__(mcls, name, bases, ns):
+        ns.setdefault("table", name.lower())
+        return super().__new__(mcls, name, bases, ns)
+
+
+class Invoice(metaclass=Meta):
+    pass
+
+
+print("7.", Plugin.registry, Invoice.table, type(Invoice).__name__)</code></pre>
+  <pre data-file="output"><code class="language-plaintext">1. [0, 1, 2, 3] [[4, 5, 6, 7], [8, 9]] []
+2. [2, 2, 2] [0, 1, 2]
+3. [1, 2] [1, 2] [1] [2]
+4. work Sum of squares. work True
+5. qty must be positive | bound method: 2
+6. ['Repo', 'Audited', 'Cached', 'Base', 'object'] ['Audited', 'Cached', 'Base']
+7. {'csv': &lt;class '__main__.CsvExporter'&gt;} invoice Meta</code></pre>
+  <p>Line 3 of the output prints the same list twice because both calls returned the one shared default. Line 6 shows <code>super()</code> in <code>Audited</code> reaching <code>Cached</code>, a sibling and not a parent, because that is the next class in <code>Repo</code>'s MRO.</p>
 </section>
 
 <section id="internals">
@@ -871,6 +1022,9 @@ def safe_work():
     <li><strong>Calling <code>asyncio.run</code> inside a running loop</strong> (e.g. inside a FastAPI handler or a Jupyter cell). It raises <code>RuntimeError</code>; restructure so the loop is created once at the top.</li>
     <li><strong>Huge thread pools for CPU work.</strong> A 64-thread pool for pure-Python work only adds GIL contention and context switching.</li>
     <li><strong>Relying on <code>__del__</code> for resource cleanup.</strong> Order is not guaranteed for cycles, and free-threaded/PyPy builds delay it. Use context managers, exactly as you would use try-with-resources instead of <code>finalize()</code>.</li>
+    <li><strong>Mutable default arguments.</strong> <code>def add(x, acc=[])</code> shares one list across calls, so state leaks between requests in a long-running server. Use <code>None</code> and create the object inside the body. Linters flag this (ruff <code>B006</code>).</li>
+    <li><strong>Late-binding closures in loops.</strong> Callbacks or tasks created in a loop with <code>lambda: handle(item)</code> all see the last <code>item</code> when they run. Bind the value with a default argument, <code>functools.partial</code>, or pass it as a task argument.</li>
+    <li><strong>Decorators without <code>functools.wraps</code>.</strong> The wrapper hides the original signature, so frameworks that introspect signatures (FastAPI dependencies, pytest fixtures, Typer) silently see <code>(*args, **kwargs)</code>.</li>
   </ol>
 </section>
 
@@ -991,6 +1145,23 @@ async def bounded_gather(coros: Iterable[Awaitable[T]], n: int) -&gt; list[T]:
   <details class="qa"><summary><span class="qa-kind">Scenario</span> After upgrading to Python 3.14, a batch job that used multiprocessing fails with errors about unpicklable objects or missing globals. Why?</summary><div><p>The default start method on Linux changed from <code>fork</code> to <code>forkserver</code>. Children no longer inherit the parent's memory, so module-level state set at runtime is missing and targets/arguments must be picklable (no lambdas, local functions or open connections). Fix by making task functions top-level and passing state explicitly, or opt in to <code>multiprocessing.get_context("fork")</code> knowingly, accepting the thread-safety risks.</p></div></details>
   <details class="qa"><summary><span class="qa-kind">Conceptual</span> How do Java virtual threads, Go goroutines and asyncio tasks differ?</summary><div><p>Virtual threads and goroutines are runtime-scheduled, run blocking-style code, and are multiplexed across all cores (M:N); the runtime parks them on blocking I/O. Goroutines are also preempted asynchronously (signals since Go 1.14). asyncio tasks are cooperative on a single OS thread, switch only at <code>await</code>, need async-specific libraries, and give no parallelism. The upside of asyncio is that between awaits your code cannot be interleaved, which simplifies shared-state reasoning.</p></div></details>
   <details class="qa"><summary><span class="qa-kind">Behavioral</span> Tell me about a time you diagnosed a performance problem in a runtime you did not know well.</summary><div><p>Good answers show a method: establish a baseline, form hypotheses from the runtime's model (e.g. GIL, event loop), pick the right profiler (py-spy vs async-profiler), confirm with an experiment, fix, and add a guardrail metric. Mention collaborating with the team that owns the service and documenting the learning.</p></div></details>
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> How does a generator work internally, and when would you choose one over a list?</summary><div><p>A function containing <code>yield</code> is compiled with a generator flag. Calling it creates a generator object that owns a frame (the code object, the instruction pointer, the locals and the value stack) and runs nothing yet. Each <code>next()</code> resumes the frame on the current thread until the next <code>yield</code>, hands back the value, and leaves the frame suspended on the heap. When the function returns, <code>StopIteration</code> is raised and the generator is permanently exhausted. <code>send()</code> resumes it with a value, <code>throw()</code> raises inside it, and <code>close()</code> raises <code>GeneratorExit</code> so <code>finally</code> blocks run.</p><p>Choose a generator when the sequence is large, unbounded or expensive to produce and you consume it once in order: streaming rows from a cursor, reading a file in chunks, a pipeline of transformations. Memory stays proportional to one item. Choose a list when you need <code>len()</code>, random access, several passes, or when you must materialise the whole result before an exception boundary (for example inside a transaction). The same suspended-frame mechanism underlies <code>async def</code> coroutines, which is why <code>await</code> compiles to <code>yield from</code> over an awaitable.</p></div></details>
+  <details class="qa"><summary><span class="qa-kind">Coding</span> Write a retry decorator with arguments, and explain each layer and what can go wrong.</summary><div><pre><code class="language-python">import functools, random, time
+
+def retry(times: int = 3, base: float = 0.1, on: tuple[type[BaseException], ...] = (ConnectionError,)):
+    def decorate(fn):                      # layer 2: receives the function
+        @functools.wraps(fn)               # keep __name__, __doc__, signature, __wrapped__
+        def wrapper(*args, **kwargs):      # layer 3: runs on every call
+            for attempt in range(1, times + 1):
+                try:
+                    return fn(*args, **kwargs)
+                except on:
+                    if attempt == times:
+                        raise
+                    time.sleep(base * 2 ** (attempt - 1) * random.uniform(0.5, 1.5))
+        return wrapper
+    return decorate                        # layer 1: receives the configuration</code></pre><p><code>@retry(times=5)</code> calls <code>retry(times=5)</code> at import time, which returns <code>decorate</code>, which is applied to the function. Pitfalls to mention: forgetting <code>wraps</code> breaks introspection; using a mutable default for configuration shares state; catching <code>Exception</code> broadly retries bugs and non-idempotent operations; <code>time.sleep</code> must not appear in an <code>async def</code> wrapper (write a separate async variant that awaits <code>asyncio.sleep</code>, chosen with <code>inspect.iscoroutinefunction</code>); and a decorator applied to a method also wraps calls the class makes to itself, unlike a Spring proxy. In production, prefer a maintained library (tenacity) and only retry idempotent operations.</p></div></details>
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> What is a metaclass, and when would you use <code>__init_subclass__</code>, a class decorator or a metaclass?</summary><div><p>A class is an instance of its metaclass. The default is <code>type</code>, and executing a class statement means calling <code>type(name, bases, namespace)</code> after the body has run in a dict. A metaclass overrides <code>__new__</code>/<code>__init__</code> (and optionally <code>__prepare__</code> to supply the namespace) to change how classes are built. Pydantic, SQLAlchemy's declarative base and Django models use one to turn annotations into validators, mappers or fields.</p><p>The ladder, in order: a <strong>class decorator</strong> when you only need to post-process one class (dataclasses work this way); <strong><code>__init_subclass__</code></strong> (PEP 487) when every subclass of a base needs registration or configuration with keyword arguments; <strong><code>__set_name__</code></strong> when a descriptor needs to know its attribute name; and a <strong>metaclass</strong> only when you must control namespace creation or the behaviour of the class object itself (for example, operators on classes), and you accept the metaclass-conflict risk with other frameworks. A strong answer also notes the Java parallel: this is runtime class generation that Java does with annotation processors, reflection or bytecode generation (ByteBuddy, CGLIB).</p></div></details>
 </section>
 
 <section id="knowledge-check">

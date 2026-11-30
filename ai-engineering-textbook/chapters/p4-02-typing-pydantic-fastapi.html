@@ -164,6 +164,81 @@ async def get_user(user_id: int, *, include_orders: bool = False) -&gt; dict[str
 
   <h3>3.10 Async vs sync endpoints</h3>
   <p>If you declare an endpoint (or dependency) with <code>async def</code>, FastAPI awaits it directly on the event loop. If you declare it with plain <code>def</code>, FastAPI runs it in a worker thread via AnyIO's <code>to_thread.run_sync</code>, using a capacity limiter of 40 threads by default. So a <code>def</code> endpoint that calls a sync DB driver is safe (it blocks a worker thread, not the loop), while an <code>async def</code> endpoint that calls the same driver blocks everything. This single rule is the most important operational fact about FastAPI.</p>
+
+  <h3>3.11 Where cross-cutting code goes: middleware, dependencies, exception handlers and background tasks</h3>
+  <p>Spring gives you filters, interceptors, <code>@ControllerAdvice</code>, AOP and <code>@Async</code>. FastAPI has four mechanisms, and interviewers often ask you to choose between them.</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Mechanism</th><th>Sees</th><th>Runs</th><th>Use for</th><th>Spring analogue</th></tr></thead>
+    <tbody>
+      <tr><td>ASGI / Starlette middleware</td><td>Every request, including 404s and static files; raw ASGI messages or <code>Request</code></td><td>Around the whole app, before routing</td><td>CORS, GZip, request IDs, access logs, tracing, timing</td><td>Servlet <code>Filter</code></td></tr>
+      <tr><td>Dependency (<code>Depends</code>)</td><td>Only routes that declare it, after routing and validation of its own parameters</td><td>Per request; cached once per request</td><td>Authentication, authorisation, DB session, tenant resolution, pagination parameters</td><td><code>HandlerInterceptor</code> plus request-scoped beans</td></tr>
+      <tr><td>Exception handler</td><td>Exceptions raised by routes and dependencies</td><td>When an exception escapes the route</td><td>Mapping domain errors to problem-details responses</td><td><code>@ControllerAdvice</code></td></tr>
+      <tr><td><code>BackgroundTasks</code></td><td>Whatever the route passes to it</td><td>After the response has been sent, in the same process</td><td>Small, losable follow-ups: send a notification email, emit an audit event, warm a cache</td><td><code>@Async</code> on the same JVM</td></tr>
+    </tbody>
+  </table></div>
+  <p>Prefer dependencies over middleware for anything route-specific. They appear in the OpenAPI schema (security schemes, headers), can be overridden in tests, and do not run for requests that never reach a route. Use pure ASGI middleware rather than Starlette's <code>BaseHTTPMiddleware</code> when you need streaming responses or minimal overhead. <code>BaseHTTPMiddleware</code> historically interfered with streaming and with context variables. <span class="tag version">Version-sensitive · checked Nov 2026</span></p>
+  <p><strong><code>BackgroundTasks</code> is not a job queue.</strong> A task added with <code>background_tasks.add_task(fn, ...)</code> runs after the response body has been sent, inside the same worker process: on the event loop if <code>fn</code> is <code>async def</code>, or in the thread pool if it is a plain <code>def</code>. Nothing persists it. If the pod is killed during a rolling deploy, or the process crashes, the task is lost and nobody retries it. A slow background task also occupies the event loop or a thread-pool slot that the next request needs. Use it only for work you can afford to lose. Anything that must happen (payments, document processing, webhooks you promised to deliver) belongs in a durable queue written in the same transaction as the business data. Chapter 4.3 builds that with an outbox and Celery.</p>
+  <p><strong>WSGI versus ASGI, in one paragraph.</strong> WSGI (PEP 333, 2003; PEP 3333 for Python 3) is a synchronous callable, <code>app(environ, start_response)</code>, that returns the whole body. One request occupies one worker thread or process for its full duration, and there is no standard way to hold a WebSocket or stream server-sent events efficiently. ASGI is an async callable with <code>receive</code>/<code>send</code> message channels, so one process can hold thousands of idle connections, stream responses and receive lifespan events. Flask and classic Django are WSGI (Gunicorn with sync or threaded workers). FastAPI and Starlette are ASGI only (Uvicorn, Hypercorn or Granian). Django has supported ASGI since 3.0. The practical consequence is §3.10: in ASGI, one blocking call stalls every connection the process holds.</p>
+
+  <h3>3.12 The everyday typing toolkit</h3>
+  <p>Beyond generics and protocols, a handful of typing tools come up in nearly every code review and typing interview question:</p>
+  <ul>
+    <li><strong><code>X | None</code></strong> (formerly <code>Optional[X]</code>) means "may be <code>None</code>", not "optional argument". The checker forces you to narrow it with <code>if x is None</code> before using it, which is the null-safety Java only gets with annotations and tooling.</li>
+    <li><strong><code>Any</code> versus <code>object</code>.</strong> Both accept any value. <code>Any</code> also switches checking off: every operation on it is allowed and it is silently compatible with every type, so it spreads. <code>object</code> allows only what every object supports, so you must narrow with <code>isinstance</code> first. Use <code>object</code> for "I accept anything and inspect it", and keep <code>Any</code> at untyped boundaries. mypy's <code>--disallow-any-expr</code> family and pyright's strict mode report where it leaks.</li>
+    <li><strong><code>cast(T, x)</code></strong> tells the checker to trust you and does nothing at runtime. Every <code>cast</code> is an unchecked assertion. Prefer narrowing, or a <code>TypeIs</code> function (PEP 742, Python 3.13), which narrows in both the true and the false branch. <code>TypeGuard</code> (PEP 647) narrows only in the true branch.</li>
+    <li><strong><code>@overload</code></strong> declares several signatures for one runtime function, so the return type can depend on the argument type. This is how the stdlib types <code>open()</code> (text or bytes depending on the mode). Only the final, undecorated implementation runs.</li>
+    <li><strong><code>TYPE_CHECKING</code> and forward references.</strong> Imports under <code>if TYPE_CHECKING:</code> exist only for the checker, which breaks import cycles between modules that reference each other only in annotations. Annotations then need to be strings or deferred: <code>from __future__ import annotations</code>, or the lazy annotation evaluation that Python 3.14 makes the default (PEP 649/749). Pydantic and FastAPI <em>do</em> evaluate annotations at runtime, so a model's field types must be importable at runtime. <span class="tag version">Version-sensitive · checked Nov 2026</span></li>
+    <li><strong><code>Final</code> and <code>ClassVar</code></strong>: a name the checker forbids you to reassign (Java's <code>final</code>, checked statically only), and a class-level attribute that dataclasses and Pydantic must not treat as a field.</li>
+  </ul>
+  <pre data-file="typingtools.py"><code class="language-python">"""Everyday typing tools. Runs on Python 3.13+; check with mypy --strict or pyright."""
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, Final, TypeIs, cast, overload
+
+if TYPE_CHECKING:                      # imported only by the checker: no runtime cycle
+    from decimal import Decimal
+
+MAX_RETRIES: Final = 3                 # reassignment is a checker error
+
+
+def width(x: object) -&gt; int:
+    # return len(x)                    # error: "object" has no len(); must narrow first
+    if isinstance(x, (str, list)):
+        return len(x)
+    return 0
+
+
+def width_any(x: Any) -&gt; int:
+    return len(x)                      # accepted: Any switches checking off
+
+
+def is_str_list(val: list[object]) -&gt; TypeIs[list[str]]:
+    return all(isinstance(v, str) for v in val)
+
+
+@overload
+def parse(raw: str) -&gt; int: ...
+@overload
+def parse(raw: bytes) -&gt; str: ...
+def parse(raw: str | bytes) -&gt; int | str:
+    return int(raw) if isinstance(raw, str) else raw.decode()
+
+
+def total(prices: list[Decimal]) -&gt; Decimal:   # annotation never evaluated at runtime
+    return sum(prices, start=cast("Decimal", 0))
+
+
+def find(user_id: int | None) -&gt; str:
+    if user_id is None:                # narrowing removes None
+        return "anonymous"
+    return f"user-{user_id + 1}"
+
+
+items: list[object] = ["a", "b"]
+if is_str_list(items):
+    print(", ".join(items))            # checker now knows list[str]
+print(width("abc"), width(3), width_any([1, 2]), parse("42") + 1, parse(b"ok").upper(), find(None))</code></pre>
+  <p>Everything here runs and prints the same thing whether or not the annotations are correct; the value appears only when <code>mypy --strict</code> or <code>pyright</code> runs in CI. Uncomment the <code>len(x)</code> line in <code>width</code> to see the checker reject an operation on <code>object</code> that it would accept on <code>Any</code>.</p>
 </section>
 
 <section id="internals">
@@ -995,6 +1070,8 @@ async def tenant_scope(
   <details class="qa"><summary><span class="qa-kind">Scenario</span> After adding an async endpoint that calls an internal SDK, all endpoints' p99 jumps. Diagnose.</summary><div><p>The SDK is synchronous and blocks the event loop. Confirm with loop-lag metrics, <code>py-spy dump</code> showing the loop thread inside a socket read, or asyncio debug slow-callback logs. Fix by declaring the endpoint <code>def</code>, wrapping the call in <code>asyncio.to_thread</code>, or using an async SDK.</p></div></details>
   <details class="qa"><summary><span class="qa-kind">Scenario</span> Your OpenAPI-generated Java client broke after a Python release that "only renamed an internal field". What happened and how do you prevent it?</summary><div><p>The field was part of a response model, so the schema changed. Prevent with response models separated from internal models, explicit aliases for wire names, OpenAPI diff checks in CI, and contract tests.</p></div></details>
   <details class="qa"><summary><span class="qa-kind">Behavioral</span> How would you introduce strict typing into an untyped 200k-line Python service?</summary><div><p>Baseline the checker with existing errors suppressed per module, enforce strictness on new and touched files, type the most-imported modules first, add stubs for key dependencies, measure coverage over time, and run the checker in CI and pre-commit. Communicate wins (bugs caught) to keep momentum, as Dropbox did.</p></div></details>
+  <details class="qa"><summary><span class="qa-kind">Scenario</span> A colleague sends order-confirmation emails and charges cards with FastAPI's <code>BackgroundTasks</code>. Is that acceptable?</summary><div><p>For emails, possibly. For charging cards, no. <code>BackgroundTasks</code> runs the function after the response has been sent, in the same worker process, with no persistence, no retry and no visibility. The client has already received 200, so if the process is killed (rolling deploy, OOM, autoscaler scale-in) between the response and the task, the work silently disappears. If the task is slow, it holds an event-loop slice or one of the roughly 40 default thread-pool slots that request handlers also need.</p><p>Classify the work. Losable, fast, best-effort work (a notification, a cache warm-up, a metrics event) can stay in <code>BackgroundTasks</code>. Must-happen work (payments, fulfilment, documents a user is waiting for) needs durability: write the business row and an outbox or job row in the same database transaction, return 202 with a resource ID, and let a worker (Celery, Dramatiq, arq, Temporal) process it with idempotency keys and retries. For card charges specifically, use the payment provider's idempotency key so a retry cannot double-charge. In Spring terms, <code>BackgroundTasks</code> is <code>@Async</code> on an in-memory executor, and you would not charge cards that way in Spring either.</p></div></details>
+  <details class="qa"><summary><span class="qa-kind">Conceptual</span> What is the difference between <code>Any</code> and <code>object</code> in a type hint, and why does it matter in a large codebase?</summary><div><p>Both accept every value. They differ in what you may then do with it. <code>object</code> is the top type: the checker lets you use only operations every object supports, so you must narrow (<code>isinstance</code>, a <code>TypeIs</code> function, pattern matching) before calling <code>len()</code> or accessing attributes. <code>Any</code> is the gradual-typing escape hatch: it is compatible in both directions with every type and every operation on it type-checks. An <code>Any</code> returned from an untyped library flows into your typed code and silently disables checking wherever it goes, so a project can show "100% annotated" while the checker verifies little.</p><p>In practice: annotate "accepts anything" parameters as <code>object</code>; confine <code>Any</code> to boundaries (JSON blobs, untyped third-party calls) and convert to a Pydantic model or <code>TypedDict</code> immediately; enable strict modes that report implicit <code>Any</code>; and track the ratio of <code>Any</code> over time as a typing-health metric alongside annotation coverage. <span class="tag opinion">Opinion</span></p></div></details>
 </section>
 
 <section id="knowledge-check">
