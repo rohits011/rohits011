@@ -4,23 +4,1025 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Model Serving, Deployment, Monitoring, Drift &amp; Retraining — AI-Era Software Engineering</title>
-<meta name="description" content="Planned chapter: not yet written.">
+<meta name="description" content="Serving patterns (batch, online, streaming, embedded; REST and gRPC; Spring Boot with ONNX Runtime versus Python model servers), deployment strategies (shadow, canary, A/B, blue/green, bandits), serving frameworks (KServe, BentoML, Triton, Ray Serve, SageMaker), operational and ML monitoring with delayed labels, data drift metrics (PSI, KS, KL, JS) with worked numbers and code, concept drift, training-serving skew, retraining triggers and feedback loops.">
 <link rel="stylesheet" href="../assets/css/book.css">
 <script src="../assets/js/theme-init.js"></script>
 </head>
-<body data-chapter="p10-02-serving-monitoring-drift" data-root=".." data-status="planned">
+<body data-chapter="p10-02-serving-monitoring-drift" data-root="..">
 <article class="chapter" id="content">
+
 <header class="chapter-head">
-  <p class="eyebrow">Part 10 — MLOps and AI Infrastructure</p>
+  <p class="eyebrow">Part 10 · Chapter 2</p>
   <h1>Model Serving, Deployment, Monitoring, Drift &amp; Retraining</h1>
-  <p class="lede">This chapter is planned but not yet written.</p>
+  <p class="lede">A registered model is inventory, not value. Value appears when predictions reach users with the right latency, when a new version can be rolled out and rolled back as safely as any service release, and when you notice that the world has changed before your customers do. This chapter covers the right half of the ML lifecycle: how to serve models, how to deploy them progressively, what to monitor beyond Micrometer's usual suspects, how to measure drift with real statistics, and when and how to retrain without creating feedback loops.</p>
+  <ul class="chapter-meta">
+    <li><strong>Prerequisites:</strong> Chapter 10.1 (registry, aliases, ONNX export), Chapter 2.8 (resilience patterns), Chapter 12.2 (Kubernetes), Chapter 12.5 (observability with OpenTelemetry and Prometheus). Basic probability (Part 6).</li>
+    <li><strong>You will be able to:</strong> choose between batch, online, streaming and embedded serving and between in-process ONNX Runtime and a Python model server; design REST and gRPC inference APIs using the Open Inference Protocol; run shadow, canary, A/B, blue/green and bandit rollouts with the right statistics; deploy on KServe, BentoML, Triton, Ray Serve or SageMaker; build a monitoring stack that covers operational metrics, prediction and feature distributions, and delayed-label performance; compute PSI, KS, KL and JS divergence by hand and in code and interpret them correctly; detect training-serving skew; and design retraining triggers that avoid both staleness and feedback loops.</li>
+  </ul>
 </header>
-<section id="planned">
-  <div class="callout note"><p class="callout-title">Coming later</p><p>The chapter will follow the same 17-section structure as the rest of the book. Until then, use the <a href="references.html">Reference Library</a> for this topic, and see the <a href="roadmap.html">12-month roadmap</a> for where it fits in the study plan.</p></div>
+
+<section id="introduction">
+  <h2>1. Introduction: Where Models Meet Traffic</h2>
+  <p>For a Spring Boot service, "production-ready" has a well-understood meaning: health checks, metrics, logs, traces, timeouts, circuit breakers, canary releases, dashboards and alerts on the four golden signals. All of that still applies to a model behind an endpoint. But a model can return HTTP 200 in 3 milliseconds with a perfectly well-formed JSON body and still be badly wrong, because its inputs have drifted away from what it learned, because the relationship it learned no longer holds, or because the features it receives in production are computed differently from those it was trained on. None of those failures move latency or error rate. They are silent.</p>
+  <p>This chapter is about making those silent failures loud, and about the delivery mechanics around them. It answers four practical questions:</p>
+  <ol>
+    <li><strong>How should predictions be produced?</strong> Precomputed in batch, computed per request, computed on a stream, or embedded in the caller?</li>
+    <li><strong>How should a new model reach traffic?</strong> Shadow first, then canary, then a full rollout; or an A/B test; or a bandit that keeps learning?</li>
+    <li><strong>How do we know it is working?</strong> Operational metrics, prediction distributions, input drift, and true performance once labels arrive.</li>
+    <li><strong>When do we replace it?</strong> On a schedule, on drift, on performance decay, and how do we avoid the model training on its own consequences?</li>
+  </ol>
+
+  <div class="bridge">
+    <h4>Bridging from Java &amp; Spring Boot</h4>
+    <dl>
+      <dt>What you already know</dt><dd>Spring MVC or WebFlux endpoints and gRPC services; Resilience4j timeouts, bulkheads and circuit breakers; Micrometer timers and counters scraped by Prometheus; Actuator health groups for readiness and liveness; Kubernetes rolling updates; canary and blue/green releases with Argo Rollouts, Flagger or a service mesh; feature flags for A/B tests; Kafka for asynchronous event logs.</dd>
+      <dt>Why that is not enough</dt><dd>Micrometer tells you that <code>/score</code> answered in 4 ms with no errors; it does not tell you that the share of predicted fraud doubled, that <code>days_since_last_login</code> is now null for 30% of requests because a mobile release stopped sending it, or that the model's precision fell from 0.8 to 0.5 three weeks ago, which you will only discover when chargebacks arrive. A canary judged on error rate and latency will happily promote a model that is systematically wrong. Model correctness has to be measured statistically, often with labels that arrive days or months later.</dd>
+      <dt>The modern approach</dt><dd>Serve tabular models in-process (ONNX Runtime in the JVM) or through a model server (KServe, Triton, BentoML, Ray Serve) behind a stable contract such as the Open Inference Protocol. Roll out with shadow and canary stages judged on <em>both</em> operational and model metrics. Log every prediction with its inputs and model version; join labels when they arrive; monitor input and output drift with PSI, KS or JS on a schedule; alert on performance decay and training-serving skew; and retrain through the gated pipeline of Chapter 10.1.</dd>
+      <dt>Where Python and Go fit</dt><dd>Model servers and drift tooling (KServe's Python runtimes, BentoML, Ray Serve, Evidently, NannyML, scipy) are Python. Triton is C++ with Python backends. Go is common in the serving data plane: KServe's controller, Knative, Istio's control plane, Envoy-adjacent routers, and lightweight inference gateways. Java remains excellent for in-process inference with ONNX Runtime or DJL, and for the business services that consume predictions.</dd>
+      <dt>In production</dt><dd>A Spring Boot service scores requests with an in-memory ONNX model, publishes a prediction event to Kafka asynchronously, and exposes Micrometer metrics for latency and score distribution; a challenger runs in shadow; Argo Rollouts promotes based on Prometheus analysis; a daily job computes drift against the training reference and performance on matured labels; alerts page a human; retraining goes through the CT pipeline.</dd>
+      <dt>Use it when / avoid it when</dt><dd>Use online serving when the decision needs fresh, per-request input; prefer batch when predictions can be precomputed (it is simpler and cheaper). Use full drift monitoring for models whose inputs come from systems you do not control or whose world changes; for a model scored once a quarter on a stable internal dataset, a pre-scoring data validation step may be enough.</dd>
+    </dl>
+  </div>
+
+  <div class="callout insight"><p class="callout-title">The core idea</p><p>An ML endpoint has two health dimensions: <em>is it serving?</em> (operational) and <em>is it right?</em> (statistical). Your existing toolkit covers the first. This chapter builds the second, which needs prediction logs, reference distributions, label pipelines and statistical tests, and it must feed into the same rollout and alerting machinery as the first.</p></div>
 </section>
-</article>
-<script src="../assets/js/toc.js"></script>
-<script src="../assets/js/widgets.js"></script>
-<script src="../assets/js/book.js"></script>
-</body>
-</html>
+
+<section id="history">
+  <h2>2. History</h2>
+
+  <h3>2.1 From PMML to model servers (1997–2019)</h3>
+  <p>The Data Mining Group published the <strong>Predictive Model Markup Language (PMML)</strong> in 1997, an XML format for exchanging models such as regressions, trees and scorecards between tools; Java scoring engines (JPMML) let enterprises run SAS- or R-trained models inside JVM applications. It was the first incarnation of "train in one language, serve in another". Deep learning needed more: Google open-sourced <strong>TensorFlow Serving</strong> in February 2016, with versioned model directories, hot reloading, gRPC and request batching. UC Berkeley's <strong>Clipper</strong> (NSDI 2017) studied model-agnostic serving with adaptive batching and caching. NVIDIA released the TensorRT Inference Server in 2018, renamed <strong>Triton Inference Server</strong> in 2020, supporting multiple frameworks with dynamic batching and concurrent model execution. AWS launched <strong>SageMaker</strong> in November 2017 with managed endpoints. Seldon Core (2018) brought inference graphs to Kubernetes; <strong>BentoML</strong> (2019) focused on packaging models into deployable services; <strong>Ray Serve</strong> (2020) built model composition on Ray.</p>
+
+  <h3>2.2 KServe and the Open Inference Protocol (2019–2026)</h3>
+  <p><strong>KFServing</strong> was announced in 2019 as a collaboration among Google, IBM, Bloomberg, NVIDIA and Seldon within Kubeflow, providing an <code>InferenceService</code> custom resource with serverless autoscaling on Knative, canary rollouts and standard predictor runtimes. It was renamed <strong>KServe</strong> in 2021 and became an independent project, later joining the CNCF. Its "V2" inference protocol, co-developed with Triton and Seldon, became the <strong>Open Inference Protocol</strong>, a shared REST and gRPC contract for tensors. Since 2025 KServe has added LLM-specific serving: the <code>LLMInferenceService</code> resource, introduced in v0.16 and production-ready in v0.17 (March 2026), integrates with <strong>llm-d</strong> for disaggregated, cache-aware LLM serving; v0.18 (April 2026) added multi-node inference without Ray and OpenAI Responses API routing <span class="tag version">Version-sensitive · checked Nov 2026</span>. Chapter 10.3 covers LLM serving infrastructure.</p>
+
+  <h3>2.3 Drift: a long research history (1986–2026)</h3>
+  <p>The problem of a target concept changing over time was studied in machine learning long before MLOps: Schlimmer and Granger described learning under <em>concept drift</em> in 1986, and Widmer and Kubat's 1996 paper "Learning in the presence of concept drift and hidden contexts" became a standard reference. Gama et al.'s 2014 survey in <em>ACM Computing Surveys</em> organised drift types and adaptation strategies. In industry, credit-risk teams used the <strong>Population Stability Index</strong> for decades to check whether a scorecard's applicant population had shifted since development. The 2020s brought open-source monitoring libraries (Evidently, NannyML, whylogs, Alibi Detect) and commercial ML observability platforms. The COVID-19 pandemic in 2020 was a vivid, global demonstration: models trained on pre-pandemic behaviour in retail, travel, fraud and logistics broke within weeks as behaviour changed abruptly.</p>
+
+  <h3>2.4 Online experimentation and bandits</h3>
+  <p>Controlled online experiments (A/B tests) became standard at large web companies in the 2000s; Kohavi, Tang and Xu's <em>Trustworthy Online Controlled Experiments</em> (2020) is the reference text. Multi-armed bandits are older: Thompson sampling dates to 1933 and the upper confidence bound family to the 1980s and Auer et al. (2002); contextual bandits for news recommendation were popularised by Li et al.'s LinUCB paper (WWW 2010). These methods now underpin model selection and recommendation exploration in production.</p>
+</section>
+
+<section id="fundamentals">
+  <h2>3. Fundamentals</h2>
+
+  <h3>3.1 Four serving patterns</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Pattern</th><th>How it works</th><th>Latency of result</th><th>Good for</th><th>Main risks</th></tr></thead>
+    <tbody>
+      <tr><td>Batch (offline)</td><td>A scheduled job scores all entities and writes predictions to a table or key-value store; callers look them up</td><td>Hours (stale by design); lookup in ms</td><td>Churn scores, recommendations precomputed per user, demand forecasts, lead scoring</td><td>Staleness; wasted compute on entities never queried; new entities have no prediction (cold start)</td></tr>
+      <tr><td>Online (request/response)</td><td>A service computes a prediction per request from request data plus online features</td><td>Milliseconds</td><td>Fraud checks at payment, search ranking, pricing, ad click prediction</td><td>Latency budgets, availability coupling, online feature freshness and skew</td></tr>
+      <tr><td>Streaming</td><td>A stream processor (Flink, Kafka Streams) scores events as they arrive and emits predictions to a topic</td><td>Sub-second to seconds</td><td>Anomaly detection on telemetry, real-time fraud signals, ETA updates</td><td>State management, exactly-once semantics, model updates in long-running jobs</td></tr>
+      <tr><td>Embedded (edge / in-process)</td><td>The model runs inside the calling application, on device, or in the browser</td><td>Microseconds to ms, no network</td><td>Mobile keyboards, on-device vision, in-JVM tabular scoring</td><td>Update distribution, hardware diversity, observability of a fleet you do not control</td></tr>
+    </tbody>
+  </table></div>
+  <p>A useful heuristic: ask whether the prediction depends on information that only exists at request time. If not, batch is simpler, cheaper, easier to audit and easier to monitor, and you should need a reason to move to online. Hybrid designs are common: batch-computed candidate sets plus online re-ranking with fresh context.</p>
+
+  <h3>3.2 Online serving topologies for a Java shop</h3>
+  <ul>
+    <li><strong>In-process (embedded in the service)</strong>: ONNX Runtime Java, DJL (Deep Java Library, which can run PyTorch, ONNX and other engines from Java), XGBoost4J, or a PMML evaluator inside the Spring Boot service. Lowest latency, one deployable, shared observability. Couples model rollout to service rollout unless you hot-swap models from the registry (Chapter 10.1, Section 7.8).</li>
+    <li><strong>Sidecar</strong>: a Python model server in the same pod, called over localhost (HTTP or gRPC, or a Unix domain socket). Allows Python-only models and preprocessing with minimal network cost; scaling is tied to the service's pods; two runtimes to operate per pod.</li>
+    <li><strong>Remote model service</strong>: a separate deployment (KServe, Triton, BentoML, SageMaker endpoint) behind a load balancer. Independent scaling and hardware (GPUs), shared by many callers, model rollout independent of callers. Adds a network hop, a failure domain, and needs client-side resilience (timeouts, fallbacks).</li>
+  </ul>
+  <div class="callout java"><p class="callout-title">Java angle</p><p>For tabular models under a few hundred megabytes with a tight latency budget, in-process ONNX Runtime in Spring Boot is usually the best answer: an <code>OrtSession</code> is thread-safe for concurrent <code>run</code> calls, inference takes microseconds to low milliseconds on CPU, and you keep one deployment, one set of dashboards and one on-call rotation. Move to a remote model server when you need GPUs, Python-only code, dynamic batching across many callers, or independent release cadence owned by an ML team.</p></div>
+
+  <h3>3.3 REST versus gRPC, and the Open Inference Protocol</h3>
+  <p>REST/JSON is universal and debuggable but expensive for large numeric payloads: serialising a batch of 64 × 512 floats as JSON text costs CPU and bytes. gRPC with Protocol Buffers sends packed binary tensors, supports streaming (essential for token streaming in LLMs), multiplexes over HTTP/2, and gives typed clients in Java and Go. A common split is REST for external callers and gRPC between internal services and model servers.</p>
+  <p>The <strong>Open Inference Protocol</strong> (KServe V2) standardises the endpoints so that callers do not depend on the server implementation: <code>GET /v2/health/live</code>, <code>/v2/health/ready</code>, <code>GET /v2/models/{name}</code> (metadata: inputs and outputs with datatype and shape), <code>/v2/models/{name}/ready</code>, and <code>POST /v2/models/{name}[/versions/{v}]/infer</code> with a body of named tensors (<code>name</code>, <code>shape</code>, <code>datatype</code> such as <code>FP32</code>/<code>INT64</code>/<code>BYTES</code>, and <code>data</code>). The gRPC equivalent is the <code>GRPCInferenceService</code> with <code>ModelInfer</code>, supporting raw binary tensor contents. Triton, KServe runtimes, MLServer and others implement it, so a Java client written once works across them. For LLMs, the OpenAI-compatible chat/completions API has become the de facto protocol instead.</p>
+
+  <h3>3.4 Latency budgets and the anatomy of an inference request</h3>
+  <p>An online prediction typically includes: request parsing and validation; feature retrieval (online store lookups, often the largest component, 1–10 ms); preprocessing; model inference (microseconds for a linear model, milliseconds for a gradient-boosted ensemble, tens to hundreds of milliseconds for a large neural network); postprocessing (thresholds, business rules, calibration); and logging (which must be asynchronous). Budget each component, measure each with its own timer, and remember tail latency: if a page calls three models in parallel, the page's p99 is driven by the worst of three p99s.</p>
+
+  <h3>3.5 Deployment strategies</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Strategy</th><th>Mechanism</th><th>What it tells you</th><th>Risk to users</th><th>Cost</th></tr></thead>
+    <tbody>
+      <tr><td>Shadow (dark launch)</td><td>Mirror real requests to the new model; responses discarded; compare outputs and latency offline</td><td>Operational behaviour on real traffic; agreement with champion; prediction distribution</td><td>None (if isolated)</td><td>Double inference compute; no outcome data</td></tr>
+      <tr><td>Canary</td><td>Route a small share (1%, 5%, 25%...) of live traffic to the new model; promote stepwise on automated analysis</td><td>Real outcomes on a small population; operational regressions</td><td>Limited to canary share</td><td>Low</td></tr>
+      <tr><td>Blue/green</td><td>Two full environments; switch all traffic at once; keep blue for instant rollback</td><td>Little before the switch</td><td>All users at once</td><td>Double capacity during switch</td></tr>
+      <tr><td>A/B test</td><td>Randomised split (often 50/50) for a pre-computed sample size; compare business metrics statistically</td><td>Causal effect on business metrics</td><td>Half the users on the worse variant during the test</td><td>Time (days to weeks)</td></tr>
+      <tr><td>Multi-armed bandit</td><td>Allocate traffic adaptively toward the better-performing model as evidence accumulates</td><td>Which arm is best, while reducing regret</td><td>Lower than A/B during the test</td><td>Complexity; harder inference on effect sizes</td></tr>
+      <tr><td>Interleaving (ranking)</td><td>Merge results from two rankers into one list; attribute clicks</td><td>Ranker preference with far fewer users than A/B</td><td>Low</td><td>Ranking-specific implementation</td></tr>
+    </tbody>
+  </table></div>
+  <p>These are not alternatives so much as stages: a typical path is offline gate → shadow (operational safety, agreement) → canary (no regressions on guardrail metrics) → A/B or bandit (business impact) → full rollout. Canary and A/B differ in purpose: a canary is a <em>safety</em> check that tries to detect harm quickly with small exposure; an A/B test is a <em>measurement</em> designed with enough power to estimate an effect.</p>
+
+  <h3>3.6 Bandits in one page</h3>
+  <p>A multi-armed bandit chooses among \( K \) arms (models) repeatedly, observes a reward (click, conversion), and balances <strong>exploration</strong> (learning which arm is best) against <strong>exploitation</strong> (using the best arm so far). Strategies: <em>epsilon-greedy</em> (exploit with probability \( 1 - \varepsilon \), explore uniformly otherwise); <em>UCB</em> (pick the arm with the highest optimistic estimate, mean plus an uncertainty bonus); and <em>Thompson sampling</em> (maintain a posterior over each arm's reward rate, sample one value from each posterior, pick the arm with the highest sample). Thompson sampling with Beta posteriors for binary rewards is simple, robust and usually the default. <strong>Contextual bandits</strong> condition the choice on features of the request (user segment), learning which model is best for whom. Bandits fit when rewards are quick (clicks within minutes) and stakes per decision are low; they fit poorly when rewards are delayed by weeks, when you need an unbiased effect estimate for a decision, or when the arms' behaviour changes over time unless you use discounting.</p>
+
+  <h3>3.7 What to monitor: four layers</h3>
+  <ol>
+    <li><strong>Operational (service health)</strong>: request rate, error rate, latency percentiles, saturation (CPU, memory, GPU utilisation, queue depth), model load failures, version currently loaded per instance. Your Micrometer and Prometheus setup covers this.</li>
+    <li><strong>Data quality of inputs</strong>: schema violations, missing features, null rates, out-of-range values, unseen categories, type coercions. These detect upstream breakage within minutes.</li>
+    <li><strong>Distribution (drift)</strong>: input feature distributions and prediction (output) distributions compared with a reference window (training data or a stable recent period). Detects that the world, or an upstream system, has changed.</li>
+    <li><strong>Model performance</strong>: accuracy, precision/recall, AUC, calibration, business KPIs, computed when ground truth becomes available, overall and per slice. The only direct measure of correctness.</li>
+  </ol>
+  <p>Layers 1 and 2 are real-time; layer 3 is typically computed over windows (hourly or daily); layer 4 is limited by <strong>label delay</strong>.</p>
+
+  <h3>3.8 Delayed labels and proxy metrics</h3>
+  <p>Ground truth often arrives late or never: a fraud label arrives when a chargeback is filed (weeks), a churn label after the renewal date (months), a loan default after years. Some labels are biased by the model itself: you only learn whether a rejected loan applicant would have repaid if you approved them. Strategies:</p>
+  <ul>
+    <li><strong>Proxy metrics</strong> available quickly: click-through instead of purchase, early-payment behaviour instead of default, human review outcomes on a sample.</li>
+    <li><strong>Prediction drift as an early warning</strong>: if the output distribution shifts, something changed, even if you cannot yet say whether accuracy changed. Booking.com described analysing the distribution of a binary classifier's outputs for this purpose (Section 9).</li>
+    <li><strong>Performance estimation without labels</strong>: for well-calibrated classifiers, the expected confusion matrix can be estimated from predicted probabilities (NannyML's confidence-based performance estimation); valid under covariate shift if calibration holds, not under concept drift.</li>
+    <li><strong>Labelled samples</strong>: send a small random sample to human labelling continuously; this also gives you unbiased evaluation data.</li>
+    <li><strong>Matured windows</strong>: compute true performance on cohorts whose labels have matured (predictions from 30–60 days ago) and track it as a lagging indicator.</li>
+  </ul>
+
+  <h3>3.9 Types of drift</h3>
+  <p>Write the joint distribution of inputs \( X \) and target \( Y \) as \( P(X, Y) = P(Y \mid X)\,P(X) \). Drift is any change in this joint distribution between training time and serving time:</p>
+  <ul>
+    <li><strong>Covariate shift (data drift, feature drift)</strong>: \( P(X) \) changes, \( P(Y \mid X) \) does not. Example: a marketing campaign brings many younger customers; the relationship between age and churn is unchanged, but the model now operates in a region it saw little of during training, so its errors there matter more.</li>
+    <li><strong>Prior probability shift (label shift)</strong>: \( P(Y) \) changes, \( P(X \mid Y) \) does not. Example: fraud prevalence doubles during a fraud wave; fraudulent transactions look the same as before. Calibrated probabilities become miscalibrated and thresholds need adjustment.</li>
+    <li><strong>Concept drift</strong>: \( P(Y \mid X) \) changes. Example: after a competitor launches a cheaper plan, the same usage pattern now predicts churn much more strongly. The model is wrong even on inputs it knows well. Only labels (or proxies) reveal it.</li>
+  </ul>
+  <p>Drift also has a temporal shape: <strong>sudden</strong> (a pandemic, a regulatory change, an upstream bug), <strong>gradual</strong> (a new behaviour slowly replacing an old one), <strong>incremental</strong> (a slow continuous change, like inflation in transaction amounts) and <strong>recurring/seasonal</strong> (weekends, holidays, Black Friday). Seasonal patterns are not drift your model should be alarmed by if the training data covered them; choose reference windows accordingly.</p>
+  <p>Finally, many "drift" alerts are actually <strong>data pipeline bugs</strong>: a unit change (cents to dollars), a default value introduced by a client release, a join that started dropping rows. In practice these are the most frequent and most actionable alerts <span class="tag opinion">Opinion</span>.</p>
+
+  <h3>3.10 Measuring drift</h3>
+  <p>Drift detection compares a <strong>reference</strong> sample (training data, or a validated recent window) with a <strong>current</strong> window. Methods per feature type:</p>
+  <ul>
+    <li><strong>Population Stability Index (PSI)</strong>: binned, symmetric, scale-free; widely used with rule-of-thumb thresholds. Numeric and categorical.</li>
+    <li><strong>Kolmogorov–Smirnov (KS) test</strong>: maximum distance between empirical CDFs; nonparametric, numeric features only; gives a p-value, which becomes hypersensitive at large sample sizes.</li>
+    <li><strong>Chi-squared test</strong>: for categorical frequencies.</li>
+    <li><strong>Kullback–Leibler (KL) divergence</strong>: information-theoretic, asymmetric, infinite when the current window has mass where the reference has none.</li>
+    <li><strong>Jensen–Shannon (JS) divergence and distance</strong>: symmetric, bounded (0 to \( \ln 2 \) nats or 0 to 1 bit), always finite; a good default for dashboards.</li>
+    <li><strong>Wasserstein (earth mover's) distance</strong>: in the units of the feature, sensitive to how far mass moved, useful for numeric features with meaningful scale.</li>
+    <li><strong>Multivariate methods</strong>: a <em>domain classifier</em> trained to distinguish reference from current rows (AUC near 0.5 means no detectable drift; its feature importances tell you what drifted), maximum mean discrepancy (MMD), or drift in embedding space for text and images.</li>
+  </ul>
+  <p>Section 6 works through PSI, KS, KL and JS with the same numbers so you can see how they relate.</p>
+
+  <h3>3.11 Training-serving skew</h3>
+  <p>Skew is a difference between the data the model sees in training and in serving that is caused by <em>your system</em>, not by the world. Sources:</p>
+  <ul>
+    <li><strong>Different code paths</strong>: features computed in a Spark job for training and reimplemented in Java for serving, with subtly different null handling, rounding, time zones or category mappings.</li>
+    <li><strong>Different data sources</strong>: training reads a cleaned warehouse table; serving reads a raw cache with different freshness or defaults.</li>
+    <li><strong>Time-travel leakage</strong>: training features computed with information not available at prediction time (Chapter 9.4), so the model relies on signals that are always absent in serving.</li>
+    <li><strong>Feedback from the model</strong>: the deployed model changes the data distribution it is later trained on.</li>
+  </ul>
+  <p>Detection: log the exact feature vector used for each served prediction, recompute features offline for the same entities and timestamps, and compare value by value (TFX called this skew detection). Prevention: one feature definition used by both paths (feature store, or preprocessing inside the model artifact), parity tests in CI (Chapter 10.1, Exercise 4), and "log and wait" training sets built from served features rather than recomputed ones.</p>
+
+  <h3>3.12 Retraining strategies and triggers</h3>
+  <ul>
+    <li><strong>Scheduled</strong>: retrain daily, weekly or monthly. Simple, predictable, and works well when drift is gradual. Choose the cadence from a <em>staleness experiment</em>: train on data up to month M and evaluate on months M+1, M+2, ...; the curve of performance versus age tells you how quickly the model decays.</li>
+    <li><strong>Drift-triggered</strong>: retrain when input or prediction drift exceeds a threshold. Faster reaction, but drift does not always hurt performance, so you can waste retrains; and retraining on drift caused by a pipeline bug bakes the bug into the model.</li>
+    <li><strong>Performance-triggered</strong>: retrain when measured performance (on matured labels or proxies) falls below a threshold. The most direct trigger, limited by label delay.</li>
+    <li><strong>Data-volume-triggered</strong>: retrain when enough new labelled data has accumulated to plausibly matter.</li>
+    <li><strong>Online/continual learning</strong>: update the model incrementally with each new batch or event (common in ads and recommendations). Fastest adaptation, hardest to evaluate and govern.</li>
+  </ul>
+  <p>Also decide the <strong>training window</strong>: all history (stable but slow to adapt), a sliding window (adapts, forgets rare patterns), or weighted history (recent data weighted more). Whatever triggers a retrain, the new model passes the same gate and rollout as any other version.</p>
+
+  <h3>3.13 Feedback loops</h3>
+  <p>A model's predictions often influence the data that will be used to train its successor:</p>
+  <ul>
+    <li><strong>Selection bias from actions</strong>: a fraud model blocks transactions it scores as fraudulent, so you never observe whether they were fraud; the next model learns from a censored dataset.</li>
+    <li><strong>Exposure bias in recommendations</strong>: users can only click what was shown; the model learns that shown items are popular, and popular items get shown more (a rich-get-richer loop).</li>
+    <li><strong>Behavioural adaptation</strong>: fraudsters adapt to the model; customers learn how to game a scoring system.</li>
+    <li><strong>Hidden loops between systems</strong>: a pricing model and a demand forecast influence each other through the market.</li>
+  </ul>
+  <p>Mitigations: keep a small randomised <strong>holdout or exploration</strong> slice (e.g. allow 1% of medium-risk transactions through for labelling, or show some random recommendations); log the <strong>propensity</strong> (probability that the system took the action it took) so that future training and evaluation can reweight with inverse propensity scoring; evaluate on data the model did not influence; and monitor diversity metrics (catalogue coverage) for recommenders.</p>
+</section>
+
+<section id="internals">
+  <h2>4. Internal Working</h2>
+
+  <h3>4.1 How a model server handles a request</h3>
+  <ol>
+    <li>The HTTP or gRPC front end parses the request into tensors (or a DataFrame) and validates them against model metadata.</li>
+    <li>The request is placed in a per-model <strong>queue</strong>. The scheduler forms batches: with <strong>dynamic batching</strong> it waits up to a configured delay (e.g. 2 ms) or until a preferred batch size is reached, then concatenates requests along the batch dimension.</li>
+    <li>The batch goes to a <strong>model instance</strong> (a copy of the model on a CPU thread pool or a GPU, possibly several instances per GPU for concurrency).</li>
+    <li>Outputs are split back into per-request responses and returned.</li>
+  </ol>
+  <p>Batching exists because accelerators are throughput machines: a GPU that processes one sample in 5 ms may process 32 in 7 ms. Dynamic batching trades a little latency (the queue delay) for a large gain in throughput and utilisation. For CPU-bound tree models in-process, batching matters less; the JVM's thread-per-request (or virtual threads) concurrency with a thread-safe session is usually sufficient.</p>
+
+  <h3>4.2 KServe internals</h3>
+  <p>An <code>InferenceService</code> resource declares a <strong>predictor</strong> (required: model format, storage URI, runtime, resources), an optional <strong>transformer</strong> (pre/post-processing service) and an optional <strong>explainer</strong>. The KServe controller (written in Go) reconciles it into either Knative Services (<em>serverless</em> mode: request-based autoscaling, scale to zero, revision-based traffic splitting) or plain Deployments with HPA (<em>raw deployment</em> mode, simpler and the usual choice without Knative). A <strong>storage initializer</strong> init container downloads the model from S3, GCS, a PVC or a Hugging Face repository into a shared volume before the runtime starts. <strong>ServingRuntimes</strong> map model formats to server images (sklearn, XGBoost and LightGBM via MLServer or KServe's Python servers, Triton for ONNX/TensorRT/PyTorch, vLLM for LLMs, and an MLflow format). In serverless mode, setting <code>canaryTrafficPercent</code> on an update creates a new Knative revision and routes that share of traffic to it, keeping the previous revision for the rest; promotion is removing the field, rollback is setting it to 0. <strong>ModelMesh</strong> (a separate mode) packs many small models into shared server pods with LRU loading, for multi-model scenarios with thousands of models <span class="tag version">Version-sensitive · checked Nov 2026</span>.</p>
+
+  <h3>4.3 Triton internals</h3>
+  <p>Triton loads models from a <strong>model repository</strong> laid out as <code>&lt;model&gt;/&lt;version&gt;/model.onnx</code> plus a <code>config.pbtxt</code> declaring backend, inputs, outputs, max batch size, dynamic batching preferences and instance groups (how many copies on which GPUs or CPUs). Backends exist for TensorRT, ONNX Runtime, PyTorch (LibTorch), TensorFlow, OpenVINO, Python and others. <strong>Ensembles</strong> and business logic scripting chain models (tokeniser, model, postprocessor) inside the server without network hops. The <strong>model analyzer</strong> tool sweeps configurations (batch sizes, instance counts) to find the best throughput under a latency constraint. Triton exposes Prometheus metrics per model: request counts, queue time, compute time, and GPU utilisation.</p>
+
+  <h3>4.4 Shadow traffic mechanics</h3>
+  <p>Shadowing can be done at three levels. At the <strong>mesh</strong> level, Istio's <code>mirror</code> with <code>mirrorPercentage</code> (or Envoy's request mirroring) sends a copy of each request to the shadow service asynchronously and discards its response; mirrored requests carry a modified Host header (with <code>-shadow</code> appended) so the shadow can recognise them. At the <strong>application</strong> level, the service calls the challenger asynchronously after computing the champion's answer and logs both, which lets you join outputs per request id (Section 7.3). At the <strong>log replay</strong> level, logged requests are replayed against the challenger offline, which is cheapest but misses live feature values unless the full feature vector was logged. In all cases the shadow must have <strong>no side effects</strong>: it must not write to production databases, send emails, or call downstream services that act.</p>
+
+  <h3>4.5 Canary analysis</h3>
+  <p>Progressive delivery controllers (Argo Rollouts, Flagger) shift traffic in steps and at each step run an <strong>analysis</strong>: queries against Prometheus (or Datadog, New Relic, a web hook) that must satisfy success conditions. For a model, include operational metrics (error rate, p99 latency) <em>and</em> model metrics computed from the canary's own predictions: the mean predicted score, the positive rate at the operating threshold, the share of fallback responses, and drift of the canary's output distribution relative to the stable version. Because the canary and stable versions see the same traffic mix at the same time, their output distributions should be comparable; a large gap is a strong, fast signal, available long before labels.</p>
+
+  <h3>4.6 How a drift job computes PSI</h3>
+  <ol>
+    <li><strong>Reference profile</strong>: at training time, for each numeric feature, compute bin edges from reference quantiles (e.g. deciles), so each bin holds about 10% of reference data; store edges and reference proportions with the model version (as an artifact). For categoricals, store category frequencies, with an "other" bucket for rare and unseen values.</li>
+    <li><strong>Current window</strong>: read the prediction log for the window (e.g. the last 24 hours), bin each feature using the <em>stored reference edges</em> (with open-ended first and last bins so out-of-range values are counted), compute proportions.</li>
+    <li><strong>Smoothing</strong>: replace zero proportions with a small epsilon (e.g. \( 10^{-4} \)) so logarithms stay finite.</li>
+    <li><strong>Score</strong>: compute PSI per feature, plus JS or KS as needed; compute the same on the prediction score.</li>
+    <li><strong>Interpret</strong>: compare against thresholds, weight by feature importance (drift in an unimportant feature rarely matters), and emit metrics and alerts.</li>
+  </ol>
+  <p>Using reference quantile edges is important: equal-width bins on a skewed feature put almost all data in one bin and make PSI insensitive.</p>
+
+  <h3>4.7 Joining delayed labels</h3>
+  <p>Every prediction event carries a <code>prediction_id</code>, entity key, timestamp, model version, feature vector and output. Outcome events (chargeback, cancellation) arrive later from other systems with the entity key and an outcome timestamp. A daily job joins outcomes to predictions using the business definition of the label (e.g. "churned within 30 days after the prediction"), only for predictions whose observation window has fully elapsed (<em>matured</em>), and computes metrics per model version, per day of prediction, per slice. Predictions whose window has not elapsed are excluded, not counted as negatives, which is the most common bug in label joins: counting "no outcome yet" as "negative outcome" inflates precision and deflates recall for recent cohorts.</p>
+
+  <h3>4.8 Thompson sampling step by step</h3>
+  <p>For each model arm \( k \), keep counts of successes \( s_k \) and failures \( f_k \); the posterior over its success rate is \( \mathrm{Beta}(1 + s_k, 1 + f_k) \). For each request: draw \( \theta_k \sim \mathrm{Beta}(1 + s_k, 1 + f_k) \) for every arm; route to the arm with the largest \( \theta_k \); when the reward is observed, increment \( s_k \) or \( f_k \). Arms with few observations have wide posteriors and are sometimes sampled high, so they get explored; arms with clearly lower rates are rarely chosen. Allocation converges to the best arm while exploration decays naturally. To handle non-stationarity, decay counts over time (multiply by \( \gamma &lt; 1 \) periodically).</p>
+</section>
+
+<section id="architecture">
+  <h2>5. Architecture</h2>
+
+  <h3>5.1 A production serving and monitoring architecture</h3>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  C["Clients"] --> GW["API gateway / mesh"]
+  GW --> SB["Spring Boot scoring service (ONNX Runtime in-process)"]
+  SB --> OFS[("Online feature store")]
+  SB -.->|"optional gRPC"| MS["Model server: KServe or Triton (GPU models)"]
+  SB -->|"async prediction events"| K[("Kafka: predictions topic")]
+  K --> LH[("Lakehouse: prediction log")]
+  OUT["Outcome events: chargebacks, cancellations"] --> LH
+  LH --> DJ["Daily drift and performance job"]
+  REF[("Reference profile per model version")] --> DJ
+  DJ --> PM["Prometheus and alerting"]
+  SB --> PM
+  DJ -->|"trigger"| CT["CT pipeline (Chapter 10.1)"]
+  CT --> MR[("Model registry")]
+  MR --> SB
+</pre>
+<figcaption>Figure 10.6 — Online scoring with asynchronous prediction logging, label joins, drift monitoring and retraining.</figcaption>
+</figure>
+  <p><strong>Reading the diagram:</strong> the request path is short and synchronous: gateway, scoring service, online features, in-process model. Everything else is off the request path. Prediction events go to Kafka asynchronously (a broker outage must degrade logging, not predictions). The lakehouse accumulates the prediction log and, later, outcome events; a daily job joins them, computes drift against the reference profile stored with the model version, and computes performance on matured labels. Operational metrics flow from the service to Prometheus directly; statistical metrics flow from the job. Alerts from both go to the same on-call system. The dotted edge shows the alternative topology for models that need GPUs or Python: a remote model server behind gRPC, called with a timeout and a fallback.</p>
+
+  <h3>5.2 Application-level shadow deployment</h3>
+<figure class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  participant CL as Client
+  participant SV as Scoring service
+  participant CH as Champion model
+  participant SH as Shadow model
+  participant KF as Kafka
+  CL->>SV: POST score request
+  SV->>CH: run inference
+  CH-->>SV: score 0.82
+  SV-->>CL: 200 with score and version
+  SV-)SH: async inference on same features
+  SH--)SV: score 0.77
+  SV-)KF: shadow event with both scores and request id
+  Note over SV,SH: shadow has its own timeout and thread pool, never blocks the response
+</pre>
+<figcaption>Figure 10.7 — Shadow scoring inside the service, after the response is sent.</figcaption>
+</figure>
+  <p><strong>Reading the diagram:</strong> the client's response depends only on the champion. The shadow call happens after (or concurrently with, but never awaited by) the response, on a bounded executor with its own timeout, so a slow or failing challenger cannot hurt users. Both scores are logged with the same request id, which makes per-request comparison trivial: agreement rate at the decision threshold, score correlation, and where they disagree. Because the shadow received exactly the same feature vector, any difference is due to the model, not to data. Mesh-level mirroring is an alternative when the challenger is a separate service, but it loses the per-request pairing unless both services log the request id.</p>
+
+  <h3>5.3 Progressive rollout as a state machine</h3>
+<figure class="diagram">
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --> Shadow
+  Shadow --> Canary5: agreement and latency ok
+  Shadow --> Aborted: errors or large disagreement
+  Canary5 --> Canary25: analysis passed
+  Canary25 --> Experiment: analysis passed
+  Canary5 --> Aborted: analysis failed
+  Canary25 --> Aborted: analysis failed
+  Experiment --> FullRollout: business metric not worse
+  Experiment --> Aborted: guardrail breached
+  FullRollout --> [*]
+  Aborted --> [*]
+</pre>
+<figcaption>Figure 10.8 — A model rollout from shadow through canary steps to an experiment and full rollout.</figcaption>
+</figure>
+  <p><strong>Reading the diagram:</strong> each transition is gated by evidence appropriate to the stage. Shadow proves operational safety and output agreement with zero user risk. Canary steps prove no harm on guardrails (errors, latency, prediction distribution, fallback rate) with limited exposure. The experiment stage, if the change is expected to affect business outcomes, holds the split long enough to reach the sample size computed in Section 6.6. Any failure aborts to the champion. In Argo Rollouts, the canary steps and analyses are declarative (Section 7.4); the shadow and experiment stages are usually orchestrated by the CD pipeline around it.</p>
+
+  <h3>5.4 Monitoring and retraining decision flow</h3>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart TD
+  A["Daily monitoring run"] --> B{"Input data quality violations?"}
+  B -->|yes| B1["Page data owner: likely pipeline bug, do NOT retrain"]
+  B -->|no| C{"Feature or prediction drift above threshold?"}
+  C -->|no| D{"Matured-label performance below SLO?"}
+  C -->|yes| E{"Drift in important features?"}
+  E -->|no| E1["Log and watch"]
+  E -->|yes| F["Open investigation, estimate impact, schedule retrain"]
+  D -->|yes| G["Trigger CT pipeline with recent window"]
+  D -->|no| H["Healthy"]
+  F --> G
+  G --> I["Gate and progressive rollout"]
+</pre>
+<figcaption>Figure 10.9 — Turning monitoring signals into actions.</figcaption>
+</figure>
+  <p><strong>Reading the diagram:</strong> the order of checks matters. Data quality violations come first because the most common cause of sudden drift is a broken upstream, and retraining on broken data would bake the bug in. Drift in unimportant features is logged, not acted on. Drift in important features prompts investigation and usually a retrain; a performance breach on matured labels triggers retraining directly. Every retrain still flows through the gate and rollout, so automation never bypasses safety.</p>
+</section>
+
+<section id="math">
+  <h2>6. Math: Drift Metrics and Rollout Statistics</h2>
+
+  <h3>6.1 A running example</h3>
+  <p>Take one feature, <code>monthly_charges</code>. At training time we binned the reference data into five quantile bins, so each holds 20% of reference rows. Yesterday's production traffic fell into the same bins with these proportions:</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Bin</th><th>1</th><th>2</th><th>3</th><th>4</th><th>5</th></tr></thead>
+    <tbody>
+      <tr><td>Reference \( r_i \)</td><td>0.20</td><td>0.20</td><td>0.20</td><td>0.20</td><td>0.20</td></tr>
+      <tr><td>Current \( c_i \)</td><td>0.10</td><td>0.15</td><td>0.20</td><td>0.25</td><td>0.30</td></tr>
+    </tbody>
+  </table></div>
+  <p>Intuitively, mass has moved toward higher charges (bins 4 and 5). Each metric below quantifies that shift differently.</p>
+
+  <h3>6.2 Population Stability Index</h3>
+  <p>PSI sums, over bins, the difference in proportions weighted by the log ratio:</p>
+  \[ \mathrm{PSI} = \sum_{i} (c_i - r_i)\,\ln\frac{c_i}{r_i} \]
+  <p>Every term is non-negative (if \( c_i &gt; r_i \), both factors are positive; if smaller, both negative). Worked:</p>
+  <ul>
+    <li>Bin 1: \( (0.10 - 0.20)\ln(0.5) = (-0.10)(-0.6931) = 0.0693 \)</li>
+    <li>Bin 2: \( (-0.05)\ln(0.75) = (-0.05)(-0.2877) = 0.0144 \)</li>
+    <li>Bin 3: \( 0 \)</li>
+    <li>Bin 4: \( (0.05)\ln(1.25) = (0.05)(0.2231) = 0.0112 \)</li>
+    <li>Bin 5: \( (0.10)\ln(1.5) = (0.10)(0.4055) = 0.0405 \)</li>
+  </ul>
+  <p>\( \mathrm{PSI} \approx 0.135 \). The conventional credit-scoring interpretation is: below 0.1, no significant shift; 0.1 to 0.25, moderate shift worth investigating; above 0.25, significant shift. These thresholds are conventions, not statistical tests, and depend on the number of bins and sample sizes <span class="tag opinion">Opinion</span>. With 0.135, investigate: the population has moved toward higher-paying customers.</p>
+  <p>PSI has a precise relation to KL divergence: \( \mathrm{PSI} = D_{\mathrm{KL}}(c \,\|\, r) + D_{\mathrm{KL}}(r \,\|\, c) \), the symmetrised KL (Jeffreys) divergence, which the next subsection verifies numerically.</p>
+
+  <h3>6.3 Kullback–Leibler divergence</h3>
+  \[ D_{\mathrm{KL}}(c \,\|\, r) = \sum_i c_i \ln\frac{c_i}{r_i} \]
+  <p>It measures the expected extra information (in nats) needed to encode samples from \( c \) using a code optimised for \( r \). Worked: \( 0.10\ln 0.5 = -0.0693 \); \( 0.15\ln 0.75 = -0.0432 \); \( 0 \); \( 0.25 \ln 1.25 = 0.0558 \); \( 0.30\ln 1.5 = 0.1216 \). Sum: \( D_{\mathrm{KL}}(c\|r) \approx 0.0650 \). The reverse direction: \( 0.2\ln 2 = 0.1386 \); \( 0.2\ln(4/3) = 0.0575 \); \( 0 \); \( 0.2\ln 0.8 = -0.0446 \); \( 0.2 \ln(2/3) = -0.0811 \). Sum: \( D_{\mathrm{KL}}(r\|c) \approx 0.0704 \). Note the asymmetry, and that \( 0.0650 + 0.0704 = 0.1354 \), exactly the PSI. KL is infinite if some \( c_i &gt; 0 \) where \( r_i = 0 \) (a value never seen in training), which is why implementations smooth with an epsilon.</p>
+
+  <h3>6.4 Jensen–Shannon divergence</h3>
+  <p>JS compares each distribution to their average \( m = \tfrac{1}{2}(c + r) \):</p>
+  \[ \mathrm{JS}(c, r) = \tfrac12 D_{\mathrm{KL}}(c \,\|\, m) + \tfrac12 D_{\mathrm{KL}}(r \,\|\, m) \]
+  <p>Here \( m = (0.15, 0.175, 0.20, 0.225, 0.25) \). \( D_{\mathrm{KL}}(r\|m) = 0.2[\ln(0.2/0.15) + \ln(0.2/0.175) + 0 + \ln(0.2/0.225) + \ln(0.2/0.25)] = 0.2[0.2877 + 0.1335 - 0.1178 - 0.2231] \approx 0.0161 \). \( D_{\mathrm{KL}}(c\|m) = 0.1\ln(0.667) + 0.15\ln(0.857) + 0 + 0.25\ln(1.111) + 0.3\ln(1.2) = -0.0405 - 0.0231 + 0.0263 + 0.0547 \approx 0.0174 \). So \( \mathrm{JS} \approx 0.0167 \) nats (0.0241 bits). The <strong>JS distance</strong> is its square root, \( \approx 0.129 \), which is a true metric and is what <code>scipy.spatial.distance.jensenshannon</code> returns. JS is bounded by \( \ln 2 \approx 0.693 \) nats (distance at most about 0.833 with natural logarithm, or 1 with base 2), always finite, and symmetric, which makes it easy to put on a dashboard with a fixed scale.</p>
+
+  <h3>6.5 Kolmogorov–Smirnov</h3>
+  <p>The two-sample KS statistic is the largest vertical gap between the two empirical cumulative distribution functions:</p>
+  \[ D = \sup_x \left| F_{\text{ref}}(x) - F_{\text{cur}}(x) \right| \]
+  <p>From the binned data (bins are only an approximation of the raw CDF): reference cumulative proportions \( 0.2, 0.4, 0.6, 0.8, 1.0 \); current \( 0.10, 0.25, 0.45, 0.70, 1.0 \); gaps \( 0.10, 0.15, 0.15, 0.10, 0 \); so \( D \approx 0.15 \). The null hypothesis (same distribution) is rejected at level \( \alpha \) when</p>
+  \[ D &gt; c(\alpha)\sqrt{\frac{n + m}{n\,m}}, \qquad c(0.05) \approx 1.358 \]
+  <p>With \( n = m = 1{,}000 \), the critical value is \( 1.358 \times \sqrt{0.002} \approx 0.061 \): \( D = 0.15 \) is clearly significant. Now the key practical lesson: with \( n = m = 100{,}000 \) (a modest day of traffic), the critical value is \( 0.0061 \). A KS distance of 0.01, a shift no model would notice, is "highly significant". At production volumes, <strong>p-values from KS or chi-squared tests flag almost everything</strong>; use the statistic \( D \) itself (an effect size) with a threshold such as 0.1, or subsample to a fixed size, rather than alerting on p &lt; 0.05.</p>
+
+  <h3>6.6 How long must a canary or A/B test run?</h3>
+  <p>To detect a change in a conversion rate from \( p_1 \) to \( p_2 \) with significance \( \alpha \) (two-sided) and power \( 1 - \beta \), the required sample size per arm is approximately</p>
+  \[ n \approx \frac{(z_{1-\alpha/2} + z_{1-\beta})^2\,[\,p_1(1-p_1) + p_2(1-p_2)\,]}{(p_1 - p_2)^2} \]
+  <p>Worked: baseline conversion 2.0%, hoping to detect a lift to 2.2% (a 10% relative lift), \( \alpha = 0.05 \) (\( z = 1.96 \)), power 80% (\( z = 0.84 \)): numerator \( 2.8^2 \times (0.0196 + 0.0215) = 7.84 \times 0.0411 \approx 0.322 \); denominator \( 0.002^2 = 4 \times 10^{-6} \); \( n \approx 80{,}600 \) users per arm. At 20,000 eligible users per day split 50/50, that is about 8 days, and you should run whole weeks to cover weekly seasonality, so two weeks. A 5% canary would need 80 days to reach the same power, which is why <em>canaries detect large harms; experiments measure small effects</em>. For the guardrail role, compute what effect size a canary can detect: with 4,000 canary users per day for 3 days, the minimum detectable drop from 2.0% is roughly \( 2.8\sqrt{2 \times 0.0196 / 12000} \approx 0.0051 \), i.e. only a 25% relative drop. Size expectations accordingly.</p>
+
+  <h3>6.7 Thompson sampling: a numeric snapshot</h3>
+  <p>After 1,000 requests, arm A (champion) has 52 successes out of 800; arm B (challenger) has 17 out of 200. Posteriors: A ~ Beta(53, 749), mean ≈ 0.066, standard deviation ≈ 0.0088; B ~ Beta(18, 184), mean ≈ 0.089, standard deviation ≈ 0.020. B's posterior is wider and its mean higher, so B wins most draws (roughly 85% of them by a normal approximation of the difference: \( (0.089 - 0.066)/\sqrt{0.0088^2 + 0.020^2} \approx 1.05 \) standard deviations, \( \Phi(1.05) \approx 0.85 \)). Traffic therefore shifts toward B, while A still gets about 15% of requests, which keeps refining both estimates.</p>
+
+  <h3>6.8 Capacity: Little's law for model servers</h3>
+  <p>Little's law relates concurrency \( L \), throughput \( \lambda \) and latency \( W \): \( L = \lambda W \). A model server instance that takes 20 ms per batch of 16 requests, with a 5 ms batching delay, has per-request latency \( W \approx 25 \) ms and throughput up to \( 16 / 0.020 = 800 \) requests per second per instance if batches are always full. To serve 4,000 requests per second at 60% target utilisation you need \( 4000 / (800 \times 0.6) \approx 8.3 \), so 9 instances. Without batching (one request per 6 ms call) an instance does about 167 requests per second and you would need 40. These are <span class="tag illus">Illustrative</span> numbers; measure your own with the server's performance analyser.</p>
+
+  <h3>6.9 Adjusting for label shift</h3>
+  <p>Under pure prior shift, a calibrated classifier's probabilities can be corrected without retraining. If the training positive rate was \( \pi_{\text{train}} \) and the current one is \( \pi_{\text{now}} \), Bayes' rule gives the adjusted probability</p>
+  \[ p' = \frac{p \cdot \frac{\pi_{\text{now}}}{\pi_{\text{train}}}}{p \cdot \frac{\pi_{\text{now}}}{\pi_{\text{train}}} + (1 - p)\cdot \frac{1 - \pi_{\text{now}}}{1 - \pi_{\text{train}}}} \]
+  <p>Worked: training fraud rate 1%, current 2%, model output 0.30: numerator \( 0.30 \times 2 = 0.60 \); denominator \( 0.60 + 0.70 \times (0.98/0.99) \approx 0.60 + 0.693 = 1.293 \); \( p' \approx 0.464 \). A threshold tuned at 0.4 now flags this transaction. The current prior can be estimated without labels by the EM procedure of Saerens et al. (2002) or by black-box shift estimation, both of which use the model's own predictions.</p>
+</section>
+
+<section id="code">
+  <h2>7. Code</h2>
+  <p>The code continues the churn example from Chapter 10.1: drift metrics in Python, prediction logging and shadow scoring in Spring Boot, an Argo Rollouts canary with model-aware analysis, deployments on KServe, Triton, BentoML and Ray Serve, a daily monitoring job with label joins, and a Thompson-sampling router in Go <span class="tag version">Version-sensitive · checked Nov 2026</span>.</p>
+
+  <h3>7.1 Drift metrics from scratch (and checked against scipy)</h3>
+<pre data-file="drift.py"><code class="language-python">"""Drift metrics: PSI, KL, JS, KS, chi-squared, with reference profiles that ship with the model."""
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass
+
+import numpy as np
+from scipy import stats
+from scipy.spatial.distance import jensenshannon
+
+EPS = 1e-4
+
+
+@dataclass
+class NumericProfile:
+    edges: list[float]        # interior quantile edges from the reference data
+    ref_props: list[float]    # proportion of reference rows in each bin
+
+
+def build_profile(reference: np.ndarray, n_bins: int = 10) -&gt; NumericProfile:
+    ref = reference[~np.isnan(reference)]
+    edges = np.unique(np.quantile(ref, np.linspace(0, 1, n_bins + 1)[1:-1]))
+    return NumericProfile(edges.tolist(), _props(ref, edges).tolist())
+
+
+def _props(x: np.ndarray, edges) -&gt; np.ndarray:
+    # open-ended outer bins: values outside the training range still get counted
+    idx = np.searchsorted(np.asarray(edges), x, side="right")
+    counts = np.bincount(idx, minlength=len(edges) + 1)
+    return counts / max(counts.sum(), 1)
+
+
+def _smooth(p: np.ndarray) -&gt; np.ndarray:
+    p = np.clip(np.asarray(p, dtype=float), EPS, None)
+    return p / p.sum()
+
+
+def psi(ref_props, cur_props) -&gt; float:
+    r, c = _smooth(ref_props), _smooth(cur_props)
+    return float(np.sum((c - r) * np.log(c / r)))
+
+
+def kl(p, q) -&gt; float:
+    p, q = _smooth(p), _smooth(q)
+    return float(np.sum(p * np.log(p / q)))
+
+
+def js_divergence(p, q) -&gt; float:
+    p, q = _smooth(p), _smooth(q)
+    m = 0.5 * (p + q)
+    return 0.5 * kl(p, m) + 0.5 * kl(q, m)
+
+
+def feature_report(profile: NumericProfile, current: np.ndarray) -&gt; dict:
+    cur = current[~np.isnan(current)]
+    cur_props = _props(cur, profile.edges)
+    return {"psi": psi(profile.ref_props, cur_props),
+            "js_distance": float(np.sqrt(js_divergence(profile.ref_props, cur_props))),
+            "null_rate": float(np.isnan(current).mean())}
+
+
+def ks(reference: np.ndarray, current: np.ndarray, max_n: int = 5000, seed: int = 0) -&gt; dict:
+    """KS on fixed-size subsamples so the p-value does not become hypersensitive at scale."""
+    rng = np.random.default_rng(seed)
+    a = rng.choice(reference, min(max_n, len(reference)), replace=False)
+    b = rng.choice(current, min(max_n, len(current)), replace=False)
+    res = stats.ks_2samp(a, b)
+    return {"ks_d": float(res.statistic), "ks_p": float(res.pvalue)}
+
+
+def chi2_categorical(ref_counts: dict, cur_counts: dict) -&gt; dict:
+    cats = sorted(set(ref_counts) | set(cur_counts))
+    table = np.array([[ref_counts.get(k, 0) + 0.5 for k in cats],
+                      [cur_counts.get(k, 0) + 0.5 for k in cats]])
+    chi2, p, _, _ = stats.chi2_contingency(table)
+    return {"chi2": float(chi2), "p": float(p)}
+
+
+if __name__ == "__main__":
+    r = np.array([0.2, 0.2, 0.2, 0.2, 0.2])
+    c = np.array([0.10, 0.15, 0.20, 0.25, 0.30])
+    print(f"PSI       {psi(r, c):.4f}")                       # 0.1354
+    print(f"KL(c||r)  {kl(c, r):.4f}  KL(r||c) {kl(r, c):.4f}")  # 0.0650 0.0704
+    print(f"JS div    {js_divergence(r, c):.4f}")             # 0.0167
+    print(f"JS dist   {jensenshannon(r, c):.4f} (scipy)")     # 0.1293
+
+    rng = np.random.default_rng(1)
+    train = rng.normal(65, 20, 200_000)
+    prod = rng.normal(66, 20, 200_000)                        # a tiny shift of 1 unit
+    print("full-sample KS:", stats.ks_2samp(train, prod).pvalue)   # astronomically small p
+    print("subsampled KS:", ks(train, prod))                        # D about 0.02, p not tiny
+    prof = build_profile(train)
+    print(json.dumps(asdict(prof))[:80], "...")
+    print("report:", feature_report(prof, prod))              # PSI about 0.003: no real drift
+</code></pre>
+  <p>Running it reproduces the hand calculations of Section 6 and demonstrates the large-sample trap: a one-unit shift in a feature with standard deviation 20 produces a vanishing p-value on 200,000 rows, while PSI (about 0.003) and the KS statistic (about 0.02) correctly say "negligible". The profile is a small JSON document; log it as an artifact of the model version at training time so the monitoring job compares against exactly the data the model learned from.</p>
+
+  <h3>7.2 Prediction logging and model metrics in Spring Boot</h3>
+<pre data-file="PredictionEvents.java"><code class="language-java">package com.example.churn.monitoring;
+
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.DistributionSummary;
+import io.micrometer.core.instrument.MeterRegistry;
+import java.time.Instant;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.stereotype.Component;
+
+@Component
+public class PredictionEvents {
+    private static final Logger log = LoggerFactory.getLogger(PredictionEvents.class);
+    private static final double[] SCORE_BUCKETS = {0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95};
+
+    public record PredictionEvent(String predictionId, String customerId, Instant ts,
+                                  String modelName, String modelVersion,
+                                  Map&lt;String, Float&gt; features, double score,
+                                  String decision, String variant) {}
+
+    private final KafkaTemplate&lt;String, PredictionEvent&gt; kafka;
+    private final MeterRegistry meters;
+    private final Map&lt;String, DistributionSummary&gt; scoreByVersion = new ConcurrentHashMap&lt;&gt;();
+    private final Counter dropped;
+
+    public PredictionEvents(KafkaTemplate&lt;String, PredictionEvent&gt; kafka, MeterRegistry meters) {
+        this.kafka = kafka;
+        this.meters = meters;
+        this.dropped = meters.counter("model.prediction.log.dropped");
+    }
+
+    /** Never throws and never blocks the request path. */
+    public String record(String customerId, String modelVersion, Map&lt;String, Float&gt; features,
+                         double score, String decision, String variant) {
+        String id = UUID.randomUUID().toString();
+        scoreByVersion.computeIfAbsent(modelVersion + "/" + variant, k -&gt;
+                DistributionSummary.builder("model.score")
+                        .tag("model", "churn").tag("model_version", modelVersion).tag("variant", variant)
+                        .serviceLevelObjectives(SCORE_BUCKETS)   // Prometheus histogram buckets
+                        .register(meters))
+                .record(score);
+        features.forEach((name, value) -&gt; {
+            if (value == null || value.isNaN()) {
+                meters.counter("model.feature.missing", "feature", name).increment();
+            }
+        });
+        var event = new PredictionEvent(id, customerId, Instant.now(), "churn", modelVersion,
+                features, score, decision, variant);
+        try {
+            kafka.send("predictions.churn", customerId, event)
+                 .whenComplete((ok, ex) -&gt; { if (ex != null) dropped.increment(); });
+        } catch (RuntimeException e) {          // e.g. buffer full with max.block.ms=0
+            dropped.increment();
+            log.debug("prediction event dropped", e);
+        }
+        return id;
+    }
+}
+</code></pre>
+<pre data-file="application.yml (excerpt)"><code class="language-yaml">spring:
+  kafka:
+    producer:
+      acks: 1                 # prediction logs: throughput over strict durability
+      linger-ms: 20
+      compression-type: zstd
+      properties:
+        max.block.ms: 0       # never block request threads when the buffer is full
+        enable.idempotence: false
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+management:
+  metrics:
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+</code></pre>
+  <p>The score histogram with fixed buckets turns the model's output distribution into a Prometheus time series per version and variant. That one metric enables fast, label-free checks in PromQL: the mean score (<code>rate(model_score_sum[10m]) / rate(model_score_count[10m])</code>), the share above the decision threshold, and canary-versus-stable comparisons. The Kafka producer is configured so that logging can lose events under pressure but can never slow down a prediction; the <code>dropped</code> counter makes that loss visible. If predictions are used for audit or billing, make logging durable instead (<code>acks=all</code>, an outbox table) and accept the cost.</p>
+
+  <h3>7.3 Shadow scoring with virtual threads</h3>
+<pre data-file="ShadowScorer.java"><code class="language-java">package com.example.churn.monitoring;
+
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
+import java.util.function.Function;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.stereotype.Component;
+
+@Component
+public class ShadowScorer {
+    public record ShadowEvent(String predictionId, String championVersion, double championScore,
+                              String shadowVersion, double shadowScore, long shadowNanos) {}
+
+    private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+    private final Semaphore inFlight = new Semaphore(64);   // bulkhead: bound shadow concurrency
+    private final KafkaTemplate&lt;String, ShadowEvent&gt; kafka;
+    private final MeterRegistry meters;
+    private final Timer shadowTimer;
+
+    public ShadowScorer(KafkaTemplate&lt;String, ShadowEvent&gt; kafka, MeterRegistry meters) {
+        this.kafka = kafka;
+        this.meters = meters;
+        this.shadowTimer = meters.timer("model.shadow.latency");
+    }
+
+    /** Fire-and-forget. Called after the champion result is computed. */
+    public void submit(String predictionId, String championVersion, double championScore,
+                       String shadowVersion, float[] features, Function&lt;float[], Double&gt; shadowModel) {
+        if (!inFlight.tryAcquire()) {                        // shed shadow load first
+            meters.counter("model.shadow.shed").increment();
+            return;
+        }
+        executor.submit(() -&gt; {
+            try {
+                long t0 = System.nanoTime();
+                double s = shadowModel.apply(features);
+                long dt = System.nanoTime() - t0;
+                shadowTimer.record(dt, java.util.concurrent.TimeUnit.NANOSECONDS);
+                boolean agree = (s &gt;= 0.5) == (championScore &gt;= 0.5);
+                meters.counter("model.shadow.agreement", "agree", Boolean.toString(agree)).increment();
+                kafka.send("predictions.churn.shadow", predictionId,
+                        new ShadowEvent(predictionId, championVersion, championScore, shadowVersion, s, dt));
+            } catch (Exception e) {
+                meters.counter("model.shadow.errors").increment();
+            } finally {
+                inFlight.release();
+            }
+        });
+    }
+}
+</code></pre>
+  <p>The semaphore is a bulkhead: if the shadow model is slow, shadow work is shed rather than accumulating unbounded virtual threads and memory. The agreement counter gives a live agreement rate at the decision threshold; the Kafka event supports offline analysis of where the models disagree. If the shadow model is a remote service, wrap the call in a Resilience4j <code>TimeLimiter</code> as well.</p>
+
+  <h3>7.4 Model-aware canary with Argo Rollouts</h3>
+  <p>For progressive delivery, pin the model version in the pod template (the CD pipeline writes the version resolved from <code>@challenger</code> into Git), so the rollout controller knows exactly which pods run which model:</p>
+<pre data-file="rollout.yaml"><code class="language-yaml">apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: churn-scoring
+spec:
+  replicas: 10
+  selector: {matchLabels: {app: churn-scoring}}
+  template:
+    metadata: {labels: {app: churn-scoring}}
+    spec:
+      containers:
+        - name: app
+          image: registry.example.com/churn-scoring:2.14.0
+          env:
+            - {name: MODEL_VERSION, value: "9"}     # pinned by the CD pipeline from @challenger
+          readinessProbe: {httpGet: {path: /actuator/health/readiness, port: 8080}}
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {memory: 1Gi}
+  strategy:
+    canary:
+      canaryMetadata: {labels: {variant: canary}}
+      stableMetadata: {labels: {variant: stable}}
+      steps:
+        - setWeight: 5
+        - analysis: {templates: [{templateName: churn-model-canary}]}
+        - setWeight: 25
+        - analysis: {templates: [{templateName: churn-model-canary}]}
+        - setWeight: 50
+        - pause: {duration: 30m}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: churn-model-canary
+spec:
+  metrics:
+    - name: error-rate
+      interval: 2m
+      count: 5
+      failureLimit: 1
+      successCondition: result[0] &lt; 0.01
+      provider:
+        prometheus:
+          address: http://prometheus.monitoring:9090
+          query: |
+            sum(rate(http_server_requests_seconds_count{app="churn-scoring",variant="canary",status=~"5.."}[2m]))
+            /
+            sum(rate(http_server_requests_seconds_count{app="churn-scoring",variant="canary"}[2m]))
+    - name: p99-latency
+      interval: 2m
+      count: 5
+      failureLimit: 1
+      successCondition: result[0] &lt; 0.050
+      provider:
+        prometheus:
+          address: http://prometheus.monitoring:9090
+          query: |
+            histogram_quantile(0.99, sum by (le) (rate(
+              http_server_requests_seconds_bucket{app="churn-scoring",variant="canary",uri="/v1/churn/score"}[2m])))
+    - name: mean-score-shift
+      interval: 5m
+      count: 3
+      failureLimit: 0
+      successCondition: result[0] &lt; 0.03
+      provider:
+        prometheus:
+          address: http://prometheus.monitoring:9090
+          query: |
+            abs(
+              sum(rate(model_score_sum{variant="canary"}[15m])) / sum(rate(model_score_count{variant="canary"}[15m]))
+              -
+              sum(rate(model_score_sum{variant="stable"}[15m])) / sum(rate(model_score_count{variant="stable"}[15m]))
+            )
+    - name: positive-rate-shift
+      interval: 5m
+      count: 3
+      failureLimit: 0
+      successCondition: result[0] &lt; 0.05
+      provider:
+        prometheus:
+          address: http://prometheus.monitoring:9090
+          query: |
+            abs(
+              (1 - sum(rate(model_score_bucket{variant="canary",le="0.5"}[15m])) / sum(rate(model_score_count{variant="canary"}[15m])))
+              -
+              (1 - sum(rate(model_score_bucket{variant="stable",le="0.5"}[15m])) / sum(rate(model_score_count{variant="stable"}[15m])))
+            )
+</code></pre>
+  <p>The first two metrics are the analysis you already run for services. The last two are what make this a <em>model</em> canary: they compare the canary's output distribution with the stable version's on the same live traffic, and abort if the mean score or the share of positive decisions moves more than a tolerance. They catch a mis-wired feature, a wrong preprocessing step or a broken export within minutes, with no labels. The <code>variant</code> label must reach the metrics: either have the application add it as a common tag from an environment variable populated by the downward API, or relabel the pod label in the Prometheus scrape config. Set the tolerances from the shadow stage's observed differences, since a legitimately better model will shift scores somewhat.</p>
+
+  <h3>7.5 KServe: an InferenceService with a canary, and a Java client for the Open Inference Protocol</h3>
+<pre data-file="inferenceservice.yaml"><code class="language-yaml">apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: churn
+  namespace: ml-serving
+  annotations:
+    serving.kserve.io/deploymentMode: Serverless   # canaryTrafficPercent needs Knative revisions
+spec:
+  predictor:
+    canaryTrafficPercent: 10                        # remove to promote, set 0 to roll back
+    minReplicas: 2
+    maxReplicas: 10
+    serviceAccountName: kserve-s3-reader            # credentials for the storage initializer
+    model:
+      modelFormat: {name: mlflow}
+      protocolVersion: v2
+      storageUri: s3://mlflow/1/models/m-3f9c.../artifacts   # the registered version's artifacts
+      resources:
+        requests: {cpu: "1", memory: 2Gi}
+        limits: {memory: 2Gi}
+</code></pre>
+<pre data-file="request.json (Open Inference Protocol)"><code class="language-json">{
+  "id": "req-42",
+  "inputs": [
+    {"name": "tenure_months",         "shape": [2], "datatype": "FP32", "data": [3, 40]},
+    {"name": "monthly_charges",       "shape": [2], "datatype": "FP32", "data": [89.5, 40.0]},
+    {"name": "support_tickets_90d",   "shape": [2], "datatype": "FP32", "data": [6, 0]},
+    {"name": "days_since_last_login", "shape": [2], "datatype": "FP32", "data": [45, 2]},
+    {"name": "is_enterprise",         "shape": [2], "datatype": "FP32", "data": [0, 1]},
+    {"name": "is_pro",                "shape": [2], "datatype": "FP32", "data": [1, 0]}
+  ]
+}
+</code></pre>
+<pre data-file="OipClient.java"><code class="language-java">package com.example.churn.remote;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.web.client.RestClient;
+
+/** Minimal Open Inference Protocol (KServe V2) client: works against KServe, Triton or MLServer. */
+public class OipClient {
+    private final RestClient http;
+    private final String model;
+
+    public OipClient(String baseUrl, String model) {
+        var factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(Duration.ofMillis(200));
+        factory.setReadTimeout(Duration.ofMillis(150));     // inference budget; fall back on timeout
+        this.http = RestClient.builder().baseUrl(baseUrl).requestFactory(factory).build();
+        this.model = model;
+    }
+
+    public JsonNode infer(Map&lt;String, float[]&gt; columns) {
+        List&lt;Map&lt;String, Object&gt;&gt; inputs = new ArrayList&lt;&gt;();
+        columns.forEach((name, values) -&gt; inputs.add(Map.of(
+                "name", name, "shape", List.of(values.length), "datatype", "FP32", "data", values)));
+        return http.post().uri("/v2/models/{m}/infer", model)
+                .body(Map.of("inputs", inputs))
+                .retrieve().body(JsonNode.class);   // {"model_name", "model_version", "outputs": [...]}
+    }
+
+    public boolean ready() {
+        try {
+            return http.get().uri("/v2/models/{m}/ready", model).retrieve().toBodilessEntity()
+                    .getStatusCode().is2xx();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+}
+</code></pre>
+  <p>The input naming above matches an MLflow model whose signature has named columns; for a raw ONNX model on Triton the input would be a single tensor <code>X</code> of shape [2, 6]. Wrap <code>infer</code> in a Resilience4j circuit breaker with a fallback (the batch-precomputed score, or a simple rule) so the remote model server is a soft dependency.</p>
+
+  <h3>7.6 Triton: dynamic batching configuration</h3>
+<pre data-file="model_repository/churn/config.pbtxt"><code class="language-plaintext">name: "churn"
+backend: "onnxruntime"
+max_batch_size: 256
+input  [ { name: "X"             data_type: TYPE_FP32  dims: [ 6 ] } ]
+output [ { name: "probabilities" data_type: TYPE_FP32  dims: [ 2 ] },
+         { name: "label"         data_type: TYPE_INT64 dims: [ 1 ] } ]
+dynamic_batching {
+  preferred_batch_size: [ 32, 64 ]
+  max_queue_delay_microseconds: 2000
+}
+instance_group [ { count: 2  kind: KIND_CPU } ]
+version_policy: { latest { num_versions: 2 } }
+</code></pre>
+<pre data-file="layout"><code class="language-plaintext">model_repository/
+└── churn/
+    ├── config.pbtxt
+    ├── 8/model.onnx
+    └── 9/model.onnx
+# docker run --rm -p8000:8000 -p8001:8001 -p8002:8002 \
+#   -v $PWD/model_repository:/models nvcr.io/nvidia/tritonserver:&lt;yy.mm&gt;-py3 \
+#   tritonserver --model-repository=/models
+</code></pre>
+  <p>Requests wait at most 2 ms to be grouped into batches of 32 or 64; two CPU instances run concurrently; the two latest versions stay loaded so a client can pin <code>/v2/models/churn/versions/8/infer</code> during a transition. Metrics on port 8002 include queue time and compute time per model, which tell you whether to add instances (high queue time) or optimise the model (high compute time).</p>
+
+  <h3>7.7 BentoML and Ray Serve: the same model, Python-first</h3>
+  <div class="code-tabs">
+<pre data-lang="BentoML"><code class="language-python"># service.py   run: bentoml serve service:ChurnService
+import bentoml
+import mlflow
+import numpy as np
+
+
+@bentoml.service(resources={"cpu": "2"}, traffic={"timeout": 5})
+class ChurnService:
+    def __init__(self) -&gt; None:
+        self.model = mlflow.pyfunc.load_model("models:/churn-classifier@champion")
+
+    @bentoml.api(batchable=True, max_batch_size=128, max_latency_ms=10)
+    def predict(self, rows: np.ndarray) -&gt; np.ndarray:
+        # rows: (batch, 6) float32; BentoML merges concurrent requests into one batch
+        return np.asarray(self.model.predict(rows))[:, 1]
+</code></pre>
+<pre data-lang="Ray Serve"><code class="language-python"># app.py   run: serve run app:app
+import mlflow
+import numpy as np
+from ray import serve
+from starlette.requests import Request
+
+
+@serve.deployment(num_replicas=2, ray_actor_options={"num_cpus": 1})
+class Churn:
+    def __init__(self) -&gt; None:
+        self.model = mlflow.pyfunc.load_model("models:/churn-classifier@champion")
+
+    @serve.batch(max_batch_size=64, batch_wait_timeout_s=0.005)
+    async def score(self, rows: list[list[float]]) -&gt; list[float]:
+        probs = np.asarray(self.model.predict(np.asarray(rows, dtype=np.float32)))[:, 1]
+        return probs.tolist()
+
+    async def __call__(self, request: Request) -&gt; dict:
+        body = await request.json()
+        return {"churn_probability": await self.score(body["features"])}
+
+
+app = Churn.bind()
+</code></pre>
+  </div>
+  <p>Both frameworks implement adaptive batching for you (BentoML with <code>batchable=True</code>, Ray Serve with <code>@serve.batch</code>): concurrent requests are merged into one array within a latency bound. Ray Serve's strength is composing several deployments (feature lookup, model A, model B, ensembler) in one Python application that scales each component independently on a Ray cluster; BentoML's is packaging a service with its dependencies into a portable artifact and container. Both load <code>@champion</code> at start-up, so a promotion requires a rolling restart, or a reload endpoint you implement.</p>
+
+  <h3>7.8 The daily monitoring job: drift, matured-label performance and triggers</h3>
+<pre data-file="monitor.py"><code class="language-python">"""Daily: per-feature drift vs. the model version's reference profile, performance on
+matured labels, and a retraining decision. Runs in the orchestrator after the log lands."""
+import json
+import os
+from datetime import date, timedelta
+
+import duckdb
+import mlflow
+import numpy as np
+import requests
+from prometheus_client import CollectorRegistry, Gauge, push_to_gateway
+from sklearn.metrics import roc_auc_score
+
+from drift import NumericProfile, feature_report
+
+MODEL, LOOKBACK_DAYS, LABEL_WINDOW_DAYS = "churn-classifier", 1, 30
+IMPORTANT = {"days_since_last_login", "support_tickets_90d", "tenure_months"}
+PSI_ALERT, AUC_SLO = 0.25, 0.80
+today = date.today()
+
+con = duckdb.connect()
+con.execute("CREATE VIEW predictions AS SELECT * FROM read_parquet('s3://lake/predictions/churn/*/*.parquet')")
+con.execute("CREATE VIEW outcomes AS SELECT * FROM read_parquet('s3://lake/outcomes/cancellations/*.parquet')")
+
+# ---------- 1. drift on yesterday's traffic, per served model version ----------
+registry = CollectorRegistry()
+g_psi = Gauge("model_feature_psi", "PSI vs reference", ["model_version", "feature"], registry=registry)
+g_auc = Gauge("model_matured_auc", "AUC on matured labels", ["model_version"], registry=registry)
+
+drift_flags = []
+versions = con.execute("""
+    SELECT DISTINCT model_version FROM predictions
+    WHERE ts &gt;= ?::DATE - INTERVAL 1 DAY AND ts &lt; ?::DATE""", [today, today]).fetchall()
+for (version,) in versions:
+    run_id = mlflow.MlflowClient().get_model_version(MODEL, version).run_id
+    profiles = json.load(open(mlflow.artifacts.download_artifacts(
+        run_id=run_id, artifact_path="monitoring/reference_profile.json")))
+    for feature, prof in profiles.items():
+        cur = con.execute(f"""
+            SELECT CAST(features['{feature}'] AS DOUBLE) FROM predictions
+            WHERE model_version = ? AND ts &gt;= ?::DATE - INTERVAL 1 DAY AND ts &lt; ?::DATE""",
+            [version, today, today]).fetchnumpy()
+        values = next(iter(cur.values())).astype(float)
+        rep = feature_report(NumericProfile(**prof), values)
+        g_psi.labels(version, feature).set(rep["psi"])
+        if rep["psi"] &gt; PSI_ALERT and feature in IMPORTANT:
+            drift_flags.append((version, feature, round(rep["psi"], 3)))
+
+# ---------- 2. performance on matured cohorts (label window fully elapsed) ----------
+matured = con.execute(f"""
+    SELECT p.model_version, p.score,
+           CASE WHEN o.customer_id IS NOT NULL THEN 1 ELSE 0 END AS churned
+    FROM predictions p
+    LEFT JOIN outcomes o
+      ON o.customer_id = p.customer_id
+     AND o.cancelled_at &gt; p.ts
+     AND o.cancelled_at &lt;= p.ts + INTERVAL {LABEL_WINDOW_DAYS} DAY
+    WHERE p.ts &gt;= ?::DATE - INTERVAL {LABEL_WINDOW_DAYS + 7} DAY
+      AND p.ts &lt;  ?::DATE - INTERVAL {LABEL_WINDOW_DAYS} DAY     -- only matured predictions
+""", [today, today]).df()
+
+perf_breach = []
+for version, part in matured.groupby("model_version"):
+    if part.churned.nunique() &lt; 2 or len(part) &lt; 2000:
+        continue
+    auc = roc_auc_score(part.churned, part.score)
+    g_auc.labels(version).set(auc)
+    if auc &lt; AUC_SLO:
+        perf_breach.append((version, round(auc, 4)))
+
+push_to_gateway(os.environ["PUSHGATEWAY"], job="churn-monitoring", registry=registry)
+
+# ---------- 3. decision ----------
+if perf_breach or drift_flags:
+    reason = {"perf_breach": perf_breach, "drift": drift_flags, "date": str(today)}
+    print("retrain requested:", reason)
+    requests.post(  # start the CT workflow from Chapter 10.1
+        "https://api.github.com/repos/acme/churn-model/actions/workflows/ct.yml/dispatches",
+        headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                 "Accept": "application/vnd.github+json"},
+        json={"ref": "main", "inputs": {"reason": json.dumps(reason)[:500]}}, timeout=10,
+    ).raise_for_status()
+else:
+    print("healthy")
+</code></pre>
+  <p>Key details: the reference profile is loaded from the <em>served version's</em> training run, so each version is compared with its own training data; drift alerts are restricted to important features; performance uses only predictions whose 30-day label window has fully elapsed, and the outcome join is bounded to that window so later cancellations are not attributed; small cohorts are skipped. The job should run only after an upstream data-quality check passes (Figure 10.9), so that a broken pipeline pages a data owner instead of triggering a retrain. To create the reference profile, add to <code>train.py</code> from Chapter 10.1: <code>mlflow.log_dict({f: asdict(build_profile(X_train[f].to_numpy())) for f in FEATURES}, "monitoring/reference_profile.json")</code>.</p>
+
+  <h3>7.9 A Thompson-sampling model router in Go</h3>
+<pre data-file="bandit/main.go"><code class="language-go">package main
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"sync"
+
+	"gonum.org/v1/gonum/stat/distuv"
+)
+
+// Arm is one model variant behind the router.
+type Arm struct {
+	Name      string
+	successes float64
+	failures  float64
+}
+
+// Router allocates traffic with Thompson sampling over Beta posteriors.
+type Router struct {
+	mu    sync.Mutex
+	arms  []*Arm
+	decay float64 // multiply counts by decay on each update to forget old evidence (1 = never)
+	rng   *rand.Rand
+}
+
+func NewRouter(decay float64, names ...string) *Router {
+	r := &amp;Router{decay: decay, rng: rand.New(rand.NewPCG(1, 2))}
+	for _, n := range names {
+		r.arms = append(r.arms, &amp;Arm{Name: n})
+	}
+	return r
+}
+
+// Choose returns the index of the arm whose posterior sample is largest.
+func (r *Router) Choose() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	best, bestSample := 0, -1.0
+	for i, a := range r.arms {
+		beta := distuv.Beta{Alpha: 1 + a.successes, Beta: 1 + a.failures, Src: r.rng}
+		if s := beta.Rand(); s &gt; bestSample {
+			best, bestSample = i, s
+		}
+	}
+	return best
+}
+
+// Reward records the outcome observed for a request routed to arm i.
+func (r *Router) Reward(i int, success bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, a := range r.arms {
+		a.successes *= r.decay
+		a.failures *= r.decay
+	}
+	if success {
+		r.arms[i].successes++
+	} else {
+		r.arms[i].failures++
+	}
+}
+
+func main() {
+	trueRates := []float64{0.050, 0.060} // unknown to the router: challenger is better
+	router := NewRouter(1.0, "champion-v8", "challenger-v9")
+	env := rand.New(rand.NewPCG(7, 7))
+	counts := make([]int, len(trueRates))
+
+	for t := 1; t &lt;= 50_000; t++ {
+		i := router.Choose()
+		counts[i]++
+		router.Reward(i, env.Float64() &lt; trueRates[i])
+		if t%10_000 == 0 {
+			fmt.Printf("after %6d requests: champion %5.1f%%  challenger %5.1f%%\n", t,
+				100*float64(counts[0])/float64(t), 100*float64(counts[1])/float64(t))
+		}
+	}
+}
+</code></pre>
+  <p>Run with <code>go mod init bandit &amp;&amp; go get gonum.org/v1/gonum &amp;&amp; go run .</code> (Go 1.22+ for <code>math/rand/v2</code>). The simulation shows traffic shifting toward the challenger as evidence accumulates, while the champion keeps receiving a shrinking share. In production, <code>Reward</code> is called from a consumer of outcome events keyed by request id; with delayed rewards, update in batches, and set <code>decay</code> slightly below 1 (for example 0.9999 per update) if arm quality may change over time.</p>
+</section>
