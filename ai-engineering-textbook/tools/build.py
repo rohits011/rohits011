@@ -263,6 +263,9 @@ def main(argv: list[str]) -> int:
             print(f"{len(planned)} chapters are placeholders (data-status=planned)")
         # index every page that exists, in TOC order
         order = {c: i for i, c in enumerate(toc_ids())}
+        # chapters still flagged planned in the TOC may be half-written: keep them out of search
+        planned_ids = set(re.findall(r'id:\s*"([^"]+)",\s*planned:\s*true', TOC_JS.read_text(encoding="utf-8")))
+        parsed = {k: v for k, v in parsed.items() if k not in planned_ids}
         build_index(dict(sorted(parsed.items(), key=lambda kv: order.get(kv[0], 999))))
     return 1 if total_err else 0
 
