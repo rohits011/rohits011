@@ -159,8 +159,8 @@ window.BOOK_TOC = [
     short: "P13",
     chapters: [
       { id: "p13-01-ai-saas-platform", title: "Capstone: Scalable AI-Powered SaaS Platform", mins: 90 },
-      { id: "p13-02-enterprise-rag-platform", planned: true, title: "Capstone: Enterprise RAG Platform", mins: 90 },
-      { id: "p13-03-realtime-event-processing", planned: true, title: "Capstone: Real-Time Event Processing System", mins: 80 },
+      { id: "p13-02-enterprise-rag-platform", title: "Capstone: Enterprise RAG Platform", mins: 90 },
+      { id: "p13-03-realtime-event-processing", title: "Capstone: Real-Time Event Processing System", mins: 80 },
       { id: "p13-04-ai-analytics-platform", title: "Capstone: AI-Powered Analytics Platform", mins: 80 },
       { id: "p13-05-secure-microservices", title: "Capstone: Secure Microservices Architecture", mins: 80 },
       { id: "p13-06-developer-productivity-platform", title: "Capstone: Intelligent Developer Productivity Platform", mins: 80 }
