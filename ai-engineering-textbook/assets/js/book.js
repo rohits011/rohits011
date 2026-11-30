@@ -593,6 +593,21 @@
     };
     v.fontFamily = font;
     v.fontSize = "14px";
+    // Book palette for charts (bars/lines, then pie slices) so default charts never fall back to pale tints
+    var series = dark ? ["#4fb8bf", "#7ea6e0", "#e3a35c", "#b1a2ee", "#9cc287", "#f08a80"] : ["#0e7c86", "#2b5ba8", "#c07a2c", "#5b4a9e", "#6f8f5b", "#b03a32"];
+    v.xyChart = {
+      plotColorPalette: series.join(","),
+      backgroundColor: dark ? "#161e28" : "#ffffff",
+      titleColor: dark ? "#f2f5f8" : "#0f1c2e",
+      xAxisLabelColor: v.textColor, yAxisLabelColor: v.textColor, xAxisTitleColor: v.textColor, yAxisTitleColor: v.textColor,
+      xAxisLineColor: v.lineColor, yAxisLineColor: v.lineColor, xAxisTickColor: v.lineColor, yAxisTickColor: v.lineColor
+    };
+    series.concat(dark ? ["#5b8fa8", "#c98f6a", "#8a7fc4", "#6fa58a", "#d4b25c", "#9aa5b3"] : ["#4a8fa8", "#a4522a", "#7d6bb8", "#3f8f6a", "#a9690e", "#586273"]).forEach(function (c, i) { v["pie" + (i + 1)] = c; });
+    v.pieStrokeColor = dark ? "#161e28" : "#ffffff";
+    v.pieOuterStrokeColor = dark ? "#364356" : "#cdc6b8";
+    v.pieTitleTextColor = dark ? "#f2f5f8" : "#0f1c2e";
+    v.pieSectionTextColor = "#ffffff";
+    v.pieLegendTextColor = v.textColor;
     return {
       startOnLoad: false,
       securityLevel: "strict",
