@@ -16,9 +16,9 @@ window.BOOK_TOC = [
     part: "Part 1 — Modern Software Engineering and the AI Industry",
     short: "P1",
     chapters: [
-      { id: "p1-01-evolution-ai-native", planned: true, title: "From Mainframes to AI-Native Engineering", mins: 45 },
-      { id: "p1-02-ai-assisted-development", planned: true, title: "The Modern Backend Landscape & AI-Assisted Development", mins: 50 },
-      { id: "p1-03-career-strategy", planned: true, title: "Durable Skills, Emerging Roles & Career Positioning", mins: 40 }
+      { id: "p1-01-evolution-ai-native", title: "From Mainframes to AI-Native Engineering", mins: 45 },
+      { id: "p1-02-ai-assisted-development", title: "The Modern Backend Landscape & AI-Assisted Development", mins: 50 },
+      { id: "p1-03-career-strategy", title: "Durable Skills, Emerging Roles & Career Positioning", mins: 40 }
     ]
   },
   {
