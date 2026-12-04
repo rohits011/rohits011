@@ -3,13 +3,13 @@
 Living document. Updated whenever a requirement is confirmed or changes.
 Status: **Phase 1 (research and design). Nothing is built, no accounts opened, no orders placed.**
 
-Last updated: 2026-12-04
+Last updated: 2026-12-04 (after Phase 1 research)
 
 ## 1. Confirmed by the trader
 
 | # | Topic | Answer | Source |
 |---|---|---|---|
-| R1 | Markets / instruments | NSE index options; MCX commodities / currency derivatives; BTCUSD | Trader, 2026-12-04 |
+| R1 | Markets / instruments | NSE index options; MCX commodities / currency derivatives; BTCUSD (currency derivatives proposed out of scope; see O3) | Trader, 2026-12-04 |
 | R2 | Broker (NSE / MCX) | Angel One (SmartAPI) | Trader, 2026-12-04 |
 | R3 | BTCUSD venue (current) | Exness (offshore CFD broker) — **legality under review, see §3** | Trader, 2026-12-04 |
 | R4 | Automation target | Semi-automatic: the system scans and proposes with risk calculated; the trader approves every order | Trader, 2026-12-04 |
@@ -35,8 +35,11 @@ Last updated: 2026-12-04
 
 | # | Issue | Status |
 |---|---|---|
-| O1 | Exness is an offshore forex/CFD broker. RBI's Alert List and FEMA rules on margined offshore forex/CFD trading by Indian residents may make it unlawful to use. Being verified in research; the system will not integrate with a venue that is not lawful for an Indian resident. | Researching |
-| O2 | Hosting: a static IP for broker order APIs may be required (laptop with home ISP, or a VPS) | Researching |
+| O1 | Exness is on RBI's Alert List of unauthorised forex platforms. LRS bars remitting margin to overseas counterparties. **The system will not integrate with Exness.** Compliant alternative: Delta Exchange India (INR-funded, says it is FIU-registered, official API and testnet) | Researched; awaiting trader's choice (report §O Q3) |
+| O2 | Angel One accepts API orders only from a registered static IP (since 1 Apr 2026). NSE (20 Nov 2026) and MCX (25 Nov 2026) limit static-IP API access to "tech-savvy" self-built-algo clients who sign an undertaking. Every API order counts as an algo order; algo orders must be limit orders | Researched; design uses manual execution until Stage 4 |
+| O3 | NSE/BSE currency derivatives require a genuine underlying forex exposure, so intraday speculation is excluded | Researched; awaiting confirmation (report §O Q4) |
+| O4 | Angel One provides no history for expired F&O or MCX contracts, so option backtests are approximate until the system has archived its own data | Researched; mitigation in report §D |
+| O5 | The GitHub repository is **public**; requirements and research are visible to anyone | Flagged to trader (report §O Q14) |
 
 ## 4. Still to confirm (asked once; answers recorded here)
 
@@ -50,3 +53,10 @@ Last updated: 2026-12-04
 | Q6 | Option style preference: buying options only, or also selling or spreads (selling needs far more margin than ₹2 lakh usually covers) | — |
 | Q7 | Which MCX products specifically (crude, natural gas, gold/silver minis, currency pairs) | — |
 | Q8 | BTCUSD: keep it in scope if it has to move to an FIU-registered Indian venue, or drop it? | — |
+
+## 5. Phase 1 outcome
+
+- Report: `reports/AI intraday trading assistant - Phase 1 report.md`
+- Recommended: Option B (Balanced), staged: research on the trader's PC, then paper trading on AWS Lightsail Mumbai, then manual execution, then optional API execution
+- Expected running cost: ₹0–150/month in Stage 1; ₹800–1,500/month from Stage 2
+- Waiting for: answers to report §O and the phrase "APPROVE PHASE 1 — START BUILDING"
