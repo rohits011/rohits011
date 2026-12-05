@@ -13,12 +13,14 @@ public record CareerForgeProperties(Auth auth, Cors cors, Limits limits, Crypto 
      * @param jwkSetUri Google's JWKS for Firebase ID tokens.
      * @param staticJwks JWKS JSON used instead of jwkSetUri. Tests/local only; rejected in prod profile.
      * @param reauthMaxAge maximum age of auth_time for sensitive operations.
+     * @param emulator accept unsigned tokens from the Firebase Auth Emulator. Local development only; refused in prod.
      */
     public record Auth(
             String firebaseProjectId,
             @DefaultValue("https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com") String jwkSetUri,
             String staticJwks,
-            @DefaultValue("5m") Duration reauthMaxAge) {}
+            @DefaultValue("5m") Duration reauthMaxAge,
+            @DefaultValue("false") boolean emulator) {}
 
     public record Cors(@DefaultValue("http://localhost:4200") List<String> allowedOrigins) {}
 

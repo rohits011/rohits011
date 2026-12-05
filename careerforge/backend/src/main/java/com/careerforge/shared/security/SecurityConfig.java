@@ -49,10 +49,18 @@ public class SecurityConfig {
     }
 
     @Bean
-    JwtDecoder jwtDecoder(CareerForgeProperties props, Environment env) throws Exception {
+    public JwtDecoder jwtDecoder(CareerForgeProperties props, Environment env) throws Exception {
         CareerForgeProperties.Auth auth = props.auth();
         if (auth == null || auth.firebaseProjectId() == null || auth.firebaseProjectId().isBlank()) {
             throw new IllegalStateException("careerforge.auth.firebase-project-id must be configured");
+        }
+        if (auth.emulator()) {
+            if (env.acceptsProfiles(Profiles.of("prod"))) {
+                throw new IllegalStateException("careerforge.auth.emulator must not be enabled in prod");
+            }
+            org.slf4j.LoggerFactory.getLogger(SecurityConfig.class).warn(
+                    "Accepting UNSIGNED Firebase Auth Emulator tokens. Never enable this outside local development.");
+            return new EmulatorJwtDecoder(firebaseValidator(auth.firebaseProjectId()));
         }
         NimbusJwtDecoder decoder;
         if (auth.staticJwks() != null && !auth.staticJwks().isBlank()) {
