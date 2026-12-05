@@ -185,6 +185,13 @@ function expect(cond, msg) { if (!cond) throw new Error(msg); }
     await page.getByLabel('Type DELETE to confirm').fill('DELETE');
     await page.getByRole('button', { name: 'Delete my account' }).click();
     await page.waitForURL(`${BASE}/login`);
+    const r = await fetch(`${AUTH_EMU}/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=demo-key`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: EMAIL, password: PASSWORD, returnSecureToken: true }),
+    });
+    const body = await r.json();
+    expect(body.error?.message?.startsWith('EMAIL_NOT_FOUND') || body.error?.message?.startsWith('INVALID_LOGIN_CREDENTIALS'),
+      `sign-in account still exists: ${JSON.stringify(body).slice(0, 200)}`);
     await shot('07-after-delete');
   });
 

@@ -168,7 +168,13 @@ export class SettingsPage {
     await this.sensitive('delete', async () => {
       await firstValueFrom(this.api.deleteAccount());
       this.session.clear();
-      await this.auth.signOut();
+      try {
+        await this.auth.deleteSignInAccount();
+      } catch {
+        // Data is already gone; the empty sign-in account can be removed by signing in and deleting again.
+        this.notify.info('Your data was deleted, but the sign-in account could not be removed. Sign in again and repeat to remove it.');
+        await this.auth.signOut();
+      }
       await this.router.navigate(['/login']);
     });
   }

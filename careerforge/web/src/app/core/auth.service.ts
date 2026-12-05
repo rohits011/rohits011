@@ -2,7 +2,7 @@ import { Injectable, computed, inject, signal } from '@angular/core';
 import { FirebaseApp, initializeApp } from 'firebase/app';
 import {
   Auth, EmailAuthProvider, GoogleAuthProvider, User, browserLocalPersistence, browserPopupRedirectResolver,
-  connectAuthEmulator, createUserWithEmailAndPassword, getIdTokenResult, initializeAuth, onIdTokenChanged,
+  connectAuthEmulator, createUserWithEmailAndPassword, deleteUser, getIdTokenResult, initializeAuth, onIdTokenChanged,
   reauthenticateWithCredential, reauthenticateWithPopup, sendEmailVerification, sendPasswordResetEmail,
   signInWithEmailAndPassword, signInWithPopup, signOut,
 } from 'firebase/auth';
@@ -103,6 +103,15 @@ export class AuthService {
 
   async signOut(): Promise<void> {
     await signOut(this.auth);
+  }
+
+  /**
+   * Deletes the Firebase sign-in account itself (after the API has deleted the user's data). Firebase requires a recent
+   * sign-in, which the API's own re-authentication check already ensured.
+   */
+  async deleteSignInAccount(): Promise<void> {
+    const u = this.auth.currentUser;
+    if (u) await deleteUser(u);
   }
 }
 
