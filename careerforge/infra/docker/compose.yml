@@ -1,0 +1,84 @@
+# Production stack for a single VM (Plan A): PostgreSQL, the API and nginx (TLS) on one host.
+# Layout on the VM (see docs/deploy.md):
+#   /opt/careerforge/compose.yml        this file
+#   /opt/careerforge/.env               non-secret settings (CF_API_IMAGE, API_DOMAIN, CF_FIREBASE_PROJECT_ID, CF_CORS_ORIGINS)
+#   /opt/careerforge/nginx/careerforge.conf.template
+#   /opt/careerforge/secrets/db_password, key_encryption_key   (dir 0700 root, files 0444, no trailing newline)
+name: careerforge
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: careerforge
+      POSTGRES_USER: careerforge
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets: [db_password]
+    command: ["postgres", "-c", "shared_buffers=128MB", "-c", "max_connections=30", "-c", "work_mem=4MB"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U careerforge -d careerforge"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    mem_limit: 384m
+    networks: [internal]
+
+  api:
+    image: ${CF_API_IMAGE:?set CF_API_IMAGE in .env}
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      # secrets are read from files named after the property (Spring Boot config tree)
+      SPRING_CONFIG_IMPORT: "optional:configtree:/run/secrets/"
+      CF_DB_URL: jdbc:postgresql://db:5432/careerforge
+      CF_DB_USER: careerforge
+      CF_FIREBASE_PROJECT_ID: ${CF_FIREBASE_PROJECT_ID:?set CF_FIREBASE_PROJECT_ID in .env}
+      CF_CORS_ORIGINS: ${CF_CORS_ORIGINS:?set CF_CORS_ORIGINS in .env}
+    secrets:
+      - source: db_password
+        target: spring.datasource.password
+      - source: key_encryption_key
+        target: careerforge.crypto.key-encryption-key
+    read_only: true
+    tmpfs: [/tmp]
+    mem_limit: 1g
+    networks: [internal]
+
+  nginx:
+    image: nginx:1.28-alpine
+    restart: unless-stopped
+    depends_on: [api]
+    ports: ["80:80", "443:443"]
+    environment:
+      API_DOMAIN: ${API_DOMAIN:?set API_DOMAIN in .env}
+      NGINX_ENVSUBST_FILTER: "^API_DOMAIN$"
+    volumes:
+      - ${NGINX_TEMPLATE:-./nginx/careerforge.conf.template}:/etc/nginx/templates/default.conf.template:ro
+      - ${LETSENCRYPT_DIR:-/etc/letsencrypt}:/etc/letsencrypt:ro
+      - certbot-www:/var/www/certbot:ro
+    mem_limit: 64m
+    networks: [internal]
+
+  # One-off tool, not started by `up`:  docker compose run --rm certbot renew
+  certbot:
+    image: certbot/certbot:latest
+    profiles: ["tools"]
+    volumes:
+      - ${LETSENCRYPT_DIR:-/etc/letsencrypt}:/etc/letsencrypt
+      - certbot-www:/var/www/certbot
+
+secrets:
+  db_password:
+    file: ${SECRETS_DIR:-./secrets}/db_password
+  key_encryption_key:
+    file: ${SECRETS_DIR:-./secrets}/key_encryption_key
+
+volumes:
+  pgdata:
+  certbot-www:
+
+networks:
+  internal:

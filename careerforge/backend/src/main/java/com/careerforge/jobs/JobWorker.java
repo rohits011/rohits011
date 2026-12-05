@@ -138,17 +138,22 @@ public class JobWorker {
 
     @Scheduled(fixedDelayString = "PT1M", initialDelayString = "PT1M")
     public void requeueStale() {
-        if (!enabled) return;
+        if (enabled) recoverStale();
+    }
+
+    /** Re-queues jobs whose worker vanished (crash, redeploy); jobs out of attempts fail with "job-timeout". */
+    public int recoverStale() {
         Timestamp cutoff = Timestamp.from(clock.instant().minus(STALE_AFTER));
         int n = jdbc.sql("""
                 update background_jobs set status = case when attempts >= max_attempts then 'failed' else 'queued' end,
                     error = case when attempts >= max_attempts
                         then '{"type":"job-timeout","title":"Processing timed out"}'::jsonb else error end,
-                    finished_at = case when attempts >= max_attempts then :now else null end,
+                    finished_at = case when attempts >= max_attempts then cast(:now as timestamptz) else null end,
                     locked_at = null
                 where status = 'running' and locked_at < :cutoff""")
                 .param("now", Timestamp.from(clock.instant())).param("cutoff", cutoff).update();
         if (n > 0) log.warn("Recovered {} stale job(s)", n);
+        return n;
     }
 
     /** Finished jobs are kept for 7 days for status polling, then removed. */

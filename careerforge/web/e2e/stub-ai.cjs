@@ -78,4 +78,4 @@ http.createServer((req, res) => {
       usage: { prompt_tokens: Math.ceil(prompt.length / 4), completion_tokens: Math.ceil(content.length / 4), total_tokens: 0 },
     }));
   });
-}).listen(port, '127.0.0.1', () => console.log(`stub AI listening on ${port}`));
+}).listen(port, process.env.STUB_HOST ?? '127.0.0.1', () => console.log(`stub AI listening on ${port}`));

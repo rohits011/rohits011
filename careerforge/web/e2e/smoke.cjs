@@ -36,8 +36,10 @@ const fieldValues = () => page.evaluate(() => [...document.querySelectorAll('inp
 function expect(cond, msg) { if (!cond) throw new Error(msg); }
 
 (async () => {
-  const browser = await chromium.launch();
-  const context = await browser.newContext({ viewport: { width: 1400, height: 900 }, deviceScaleFactor: 1, acceptDownloads: true });
+  // E2E_HOST_RULES / E2E_IGNORE_HTTPS_ERRORS let the test reach a local TLS reverse proxy with a self-signed certificate.
+  const browser = await chromium.launch({ args: process.env.E2E_HOST_RULES ? [`--host-resolver-rules=${process.env.E2E_HOST_RULES}`] : [] });
+  const context = await browser.newContext({ viewport: { width: 1400, height: 900 }, deviceScaleFactor: 1, acceptDownloads: true,
+    ignoreHTTPSErrors: process.env.E2E_IGNORE_HTTPS_ERRORS === '1' });
   page = await context.newPage();
   page.on('pageerror', e => problems.push(`pageerror: ${e.message}`));
   page.on('console', m => { if (m.type() === 'error') problems.push(`console: ${m.text()}`); });

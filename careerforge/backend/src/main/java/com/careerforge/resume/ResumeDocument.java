@@ -12,7 +12,7 @@ import java.util.UUID;
  * A rendered-ready résumé: ordered sections of items and bullets. Bullets and items carry the profile fact ids they
  * were built from, so every line can be traced back to the master profile (and checked by the fact guard).
  */
-public record ResumeDocument(@Valid @NotNull Header header, @Valid @Size(max = 12) List<Section> sections) {
+public record ResumeDocument(@Valid @NotNull Header header, @Size(max = 12) List<@Valid Section> sections) {
 
     public ResumeDocument {
         sections = sections == null ? List.of() : List.copyOf(sections);
@@ -29,7 +29,7 @@ public record ResumeDocument(@Valid @NotNull Header header, @Valid @Size(max = 1
     public record Section(
             @NotBlank @Pattern(regexp = "summary|experience|education|skills|projects|certifications|custom") String kind,
             @NotBlank @Size(max = 60) String title,
-            @Valid @Size(max = 60) List<Item> items) {
+            @Size(max = 60) List<@Valid Item> items) {
         public Section {
             items = items == null ? List.of() : List.copyOf(items);
         }
@@ -43,7 +43,7 @@ public record ResumeDocument(@Valid @NotNull Header header, @Valid @Size(max = 1
      */
     public record Item(UUID id, @Size(max = 200) String title, @Size(max = 200) String organization,
                        @Size(max = 120) String location, @Size(max = 60) String dates, @Size(max = 4000) String text,
-                       @Valid @Size(max = 40) List<Bullet> bullets, List<UUID> factIds) {
+                       @Size(max = 40) List<@Valid Bullet> bullets, List<UUID> factIds) {
         public Item {
             bullets = bullets == null ? List.of() : List.copyOf(bullets);
             factIds = factIds == null ? List.of() : List.copyOf(factIds);

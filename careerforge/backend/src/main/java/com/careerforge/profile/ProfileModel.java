@@ -38,16 +38,16 @@ public final class ProfileModel {
             @Valid Contact contact,
             @Size(max = 200) String headline,
             @Size(max = 4000) String summary,
-            @Valid @Size(max = 20) List<Link> links,
+            @Size(max = 20) List<@Valid Link> links,
             @Size(max = 20) List<@Size(max = 100) String> preferredIndustries,
             @Size(max = 20) List<@Size(max = 100) String> preferredLocations,
             @Size(max = 20) List<@Size(max = 120) String> targetTitles,
-            @Valid @Size(max = 60) List<Employment> employments,
-            @Valid @Size(max = 300) List<ProfileSkill> skills,
-            @Valid @Size(max = 30) List<Education> educations,
-            @Valid @Size(max = 60) List<Certification> certifications,
-            @Valid @Size(max = 60) List<Project> projects,
-            @Valid @Size(max = 10) List<CareerTrack> tracks) {
+            @Size(max = 60) List<@Valid Employment> employments,
+            @Size(max = 300) List<@Valid ProfileSkill> skills,
+            @Size(max = 30) List<@Valid Education> educations,
+            @Size(max = 60) List<@Valid Certification> certifications,
+            @Size(max = 60) List<@Valid Project> projects,
+            @Size(max = 10) List<@Valid CareerTrack> tracks) {
 
         public Content {
             links = nz(links); preferredIndustries = nz(preferredIndustries); preferredLocations = nz(preferredLocations);
@@ -77,7 +77,7 @@ public final class ProfileModel {
             PartialDate end,
             boolean current,
             @Size(max = 4000) String description,
-            @Valid @Size(max = 40) List<Achievement> achievements,
+            @Size(max = 40) List<@Valid Achievement> achievements,
             List<String> skillIds,
             Verification verification,
             @Size(max = 4000) String sourceSnippet) {
@@ -124,7 +124,7 @@ public final class ProfileModel {
 
     public record Project(UUID id, @NotBlank @Size(max = 160) String name, @Size(max = 120) String role,
                           @Size(max = 2000) String description, @Size(max = 300) String url, @Size(max = 300) String repoUrl,
-                          PartialDate start, PartialDate end, @Valid @Size(max = 20) List<Achievement> highlights,
+                          PartialDate start, PartialDate end, @Size(max = 20) List<@Valid Achievement> highlights,
                           List<String> skillIds, Verification verification, @Size(max = 4000) String sourceSnippet) {
         public Project {
             highlights = nz(highlights);
