@@ -63,6 +63,7 @@ http.createServer((req, res) => {
   let body = '';
   req.on('data', c => (body += c));
   req.on('end', () => {
+    if (req.method === 'GET' && req.url === '/health') { res.writeHead(200).end('ok'); return; }
     if (req.method !== 'POST' || !req.url.endsWith('/chat/completions')) { res.writeHead(404).end(); return; }
     const r = JSON.parse(body);
     const prompt = r.messages.map(m => m.content).join('\n');
