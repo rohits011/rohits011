@@ -1,10 +1,23 @@
 # CareerForge AI — Architecture & Implementation Plan
 
-Status: **Draft for approval. No application code has been written.**
-Date: 2026-12-01
+Status: **Phase 1 (Foundation) implemented and verified locally; not yet deployed to real infrastructure.**
+Plan approved 2026-12-01; Phase 1 report 2026-12-05.
 
-This folder is the pre-implementation deliverable requested in the master prompt
-(section 14). Phase 1 starts only after you approve it.
+The numbered documents below are the pre-implementation design (master prompt, section 14). Where Phase 1 differs
+from them, the ADRs and the "as built" notes take precedence.
+
+## Phase 1 documents
+
+| Document | File |
+|----------|------|
+| Phase 1 verification report: what works, how it was tested, known gaps | [phase-1-report.md](phase-1-report.md) |
+| Local development setup and configuration reference | [setup.md](setup.md) |
+| Deployment: Oracle VM (Plan A), Cloud Run (Plan B), Firebase Hosting | [deploy.md](deploy.md) |
+| ADR-001: platform versions and library compatibility | [adr/001-platform-compatibility.md](adr/001-platform-compatibility.md) |
+| ADR-002: career profile stored as one validated JSON document | [adr/002-profile-aggregate-jsonb.md](adr/002-profile-aggregate-jsonb.md) |
+| API as built in Phase 1 | [04-api-spec.md § Phase 1 as built](04-api-spec.md#phase-1-as-built) |
+
+## Design documents
 
 | # | Deliverable | File |
 |---|-------------|------|
@@ -22,7 +35,7 @@ This folder is the pre-implementation deliverable requested in the master prompt
 | 12 | Phased implementation plan, risks, QA | [08-implementation-plan.md](08-implementation-plan.md) |
 | — | Oracle server inspection script (read-only) | [../infra/oracle/inspect.sh](../infra/oracle/inspect.sh) |
 
-## Decisions that need your approval
+## Approved decisions
 
 These depart from, or narrow, the master prompt. Each one is explained in the linked doc.
 
@@ -48,7 +61,7 @@ These depart from, or narrow, the master prompt. Each one is explained in the li
    AI-result cache in Postgres. Background jobs use a Postgres job table
    (`FOR UPDATE SKIP LOCKED`). Rate limiting uses Bucket4j in memory.
 
-## Information I need from you
+## Information still needed before deployment
 
 | Needed | Why | How |
 |--------|-----|-----|
@@ -57,4 +70,3 @@ These depart from, or narrow, the master prompt. Each one is explained in the li
 | A domain or subdomain for the API | HTTPS on Oracle needs a hostname for Let's Encrypt | Any registrar, or a subdomain you own |
 | Which AI provider(s) you will use first | Sets the default adapter and model routing | e.g. OpenAI-compatible, Anthropic, local Ollama |
 | Intended audience: personal/invite-only or public sign-up | Public sign-up needs a privacy policy and terms, and has GDPR and India DPDP Act implications | — |
-| Where the code should live | This repo also holds an unrelated video-pipeline project | Keep it under `careerforge/`, or I can create a new private repo |

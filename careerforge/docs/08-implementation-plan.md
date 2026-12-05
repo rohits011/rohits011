@@ -20,6 +20,14 @@ careerforge/
 └── .github/workflows/       ci.yml, deploy-api.yml, deploy-web.yml
 ```
 
+**As built in Phase 1.** The layout differs in a few places. `firebase.json` sits at the `careerforge/` root, and
+`firebase/` holds only the rules and `.firebaserc.example`. CI is one workflow at the **repository root**
+(`.github/workflows/careerforge-ci.yml`), because GitHub reads workflows only from there. It contains no deploy jobs
+yet. There is a `scripts/` directory (`e2e.sh`, `prepare-hosting.mjs`, `local-test-db.sh`), and the browser smoke test
+lives in `web/e2e/`. Not created yet: `eval/` (golden dataset), `infra/cloudrun/` (Plan B is documented as `gcloud`
+commands in `docs/deploy.md`), the Oracle `bootstrap.sh`, and the backup scripts. See
+[phase-1-report.md](phase-1-report.md).
+
 ## 2. Phases
 
 Each phase ends with a **verification gate**: all tests green, demo script run end-to-end against

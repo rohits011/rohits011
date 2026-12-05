@@ -1,5 +1,9 @@
 # 4. API Specification (v1)
 
+> **Status.** The tables below are the design for all phases. What Phase 1 actually implements, and where it
+> differs from this design, is listed in [Phase 1 as built](#phase-1-as-built) at the end. Where the two disagree,
+> that section is correct for the current code.
+
 Base: `https://api.<domain>/api/v1`. JSON throughout; uploads use `multipart/form-data`.
 Auth: `Authorization: Bearer <Firebase ID token>` on everything except `GET /health`.
 Errors: RFC 9457 `application/problem+json`:
@@ -130,3 +134,84 @@ There is never a fake success.
 | Per-user API (Bucket4j) | 120 req/min |
 | Per-user AI jobs | 30/hour, 200k tokens/day (configurable; BYOK users get a separate, user-set cap) |
 | Concurrent renders | 2 per instance |
+
+## Phase 1 as built
+
+All paths are under `/api/v1` and need a Firebase ID token, except the health endpoints. List endpoints return plain
+JSON arrays (no cursor pagination yet; per-user lists are small and capped). Problem types are
+`https://careerforge.dev/problems/<slug>`, and every problem body carries `requestId`.
+
+### Implemented endpoints
+
+| Method | Path | Notes |
+|--------|------|-------|
+| GET | `/actuator/health` (+ `/liveness`, `/readiness`) | Unauthenticated. The only actuator endpoint nginx exposes. `/api/v1/health` also exists (`{"status":"ok"}`) |
+| GET | `/me` | Creates the user on first call. Returns `emailVerified`, settings, and whether AI consent is current |
+| PATCH | `/me/settings` | `theme`, `rawUploadRetentionDays` (0–90; the UI offers 0/7/30/90), `aiConsent` |
+| GET | `/me/export` | **Synchronous** JSON download of all the user's data. Stored API keys are excluded. Needs a sign-in within 5 minutes |
+| DELETE | `/me` | Deletes all data. Needs a sign-in within 5 minutes (`401 reauth-required` otherwise). The web client then deletes the Firebase account |
+| GET / DELETE | `/jobs/{id}` | Poll / cancel a background job: `{id, type, status, progress, attempts, result, error, createdAt, finishedAt}` |
+| GET / POST | `/profiles` | List / create. Only one master profile per user (`409 master-exists`) |
+| GET / PUT / DELETE | `/profiles/{id}` | **Whole-document** `PUT {name, content}` with `If-Match: "<version>"` → `412 version-conflict` on mismatch. The web client always sends `If-Match`; the API treats it as optional |
+| GET | `/profiles/{id}/experience` | `{totalMonths, internshipMonths, approximate, bySkill}`: overlapping jobs counted once; per skill the months, first and last use |
+| POST | `/imports/resume` | Multipart PDF/DOCX (≤ 5 MB, ≤ 10 pages). Deterministic extraction → `201`; with `?ai=true` (AI ready) it also queues AI extraction → `202 {…, jobId}` |
+| GET | `/imports` | Upload history (metadata only) |
+| GET / DELETE | `/imports/{id}` | Extracted text, warnings and structured draft (with provenance and `verification` flags) / delete |
+| POST | `/imports/{id}/ai-extraction` | Queue AI extraction for an existing upload → `202 {jobId}` |
+| POST | `/imports/{id}/apply` | `{mode:"create"}` or `{mode:"merge", profileId, expectedVersion}`, optional edited `content` → the updated profile |
+| GET | `/templates` | `classic`, `modern`, `senior` with their style options |
+| POST | `/resumes/generate` | `{profileId, name?, targetTitle?, targetCompany?, length, templateId, style?, sectionOrder?, ai?}` → `201 {resume, version, warnings, pageCount}`; with `ai:true` the deterministic version is created and an AI polish job queued → `202 {…, jobId}` |
+| GET | `/resumes`, `/resumes/{id}` | List / detail with version list |
+| PATCH / DELETE | `/resumes/{id}` | Rename / delete |
+| GET | `/resumes/{id}/versions/{vid}` | Content, style, provenance (snapshot, prompt id/version, provider, model) |
+| POST | `/resumes/{id}/versions` | Save edited content as a new immutable version (`parentVersionId` required). Bullets keep their profile fact link unless reworded by the user, which marks them as the user's own wording |
+| POST | `/resumes/{id}/versions/{vid}/polish` | Queue an AI polish of that version → `202 {jobId}`. The result is a new version; reworded lines that add facts not in the profile are rejected and reported |
+| GET | `/resumes/{id}/versions/{vid}/preview` | HTML from the same template as the PDF |
+| POST | `/resumes/preview` | Preview of **unsaved** content (the editor's live preview) |
+| GET | `/resumes/{id}/versions/{vid}/export?format=pdf\|docx` | File download; `X-Page-Count` header on PDF |
+| GET | `/ai/status` | `{providerConfigured, consentGiven, consentVersion, usable, platformTokensUsedToday, platformDailyQuota, platformProviders}` |
+| GET | `/ai/usage?days=30` | Per day and task: calls, cache hits, tokens, estimated cost, key source |
+| GET / POST | `/ai/providers` | List (keys shown only as `••••last4`) / create a BYOK provider (any OpenAI-compatible base URL; HTTPS public hosts only) |
+| PUT / DELETE | `/ai/providers/{id}` | Update (key optional, write-only) / delete |
+| DELETE | `/ai/providers/{id}/key` | Remove only the stored key |
+| POST | `/ai/providers/{id}/test` | Minimal call to check connectivity and the model |
+
+### Differences from the design above
+
+- **Health** is `/actuator/health`, not `/health`.
+- **Data export** is a synchronous JSON download (`GET /me/export`), not an asynchronous ZIP with a download link.
+  Generated documents can be re-exported from their versions at any time.
+- **Profile editing** is whole-document `PUT` with `If-Match` (see [ADR-002](adr/002-profile-aggregate-jsonb.md)).
+  There are no per-section sub-resources (`/employments`, `/achievements`, `/skills`, …), no `PATCH /profiles/{id}`,
+  and no `/facts/{id}/confirm`: confirming an imported item is a field change inside the document.
+- **Import draft** is part of `GET /imports/{id}`; there is no separate `/draft` endpoint. `GET /imports`,
+  `DELETE /imports/{id}` and `POST /imports/{id}/ai-extraction` were added.
+- **Résumé generation** without AI is synchronous (`201`); only the AI step is asynchronous. `POST /resumes/preview`,
+  `PATCH /resumes/{id}` and `POST /resumes/{id}/versions/{vid}/polish` were added. `trackId`, `jdId`,
+  `marketSnapshotId` and `level` are not accepted yet (Phases 2–3).
+- **Version compare** (`/resumes/{id}/compare`) is deferred to Phase 4, together with validation and scoring.
+- **AI configuration:** `GET /ai/status` and `DELETE /ai/providers/{id}/key` were added. `/ai/usage` takes `days`
+  instead of `from`/`to`.
+- **OpenAPI** is generated at `/v3/api-docs` only when `CF_API_DOCS=true`. `api/openapi.yaml` is not committed yet,
+  and the Angular client is hand-written (`core/api.service.ts`), not generated.
+- The **cross-tenant rule** is enforced and tested: any id that belongs to another user returns `404`, never `403`,
+  including ids passed in request bodies. `CrossTenantIsolationIntegrationTest` discovers every id-scoped endpoint
+  from the route table, so a new endpoint fails the build until it is covered.
+
+### Problem types in use
+
+| Status | Slugs |
+|--------|-------|
+| 400 | `validation`, `invalid-if-match`, `invalid-base-url`, `empty-file`, `unknown-template`, `unsupported-format`, `profile-required` |
+| 401 | `reauth-required` |
+| 403 | `email-not-verified` |
+| 404 | `not-found` |
+| 409 | `master-exists`, `ai-consent-required`, `ai-not-configured`, `too-many-providers` |
+| 412 | `version-conflict` |
+| 413 | `file-too-large` |
+| 415 | `unsupported-file-type` |
+| 422 | `encrypted-document`, `too-many-pages`, `no-text`, `unreadable-document`, `suspicious-document`, `input-too-large`, `no-draft`, `nothing-to-polish`, `unknown-fact` |
+| 429 | `rate-limited`, `ai-quota-exceeded` (with `Retry-After`) |
+| 502 | `ai-failed` |
+| 503 | `renderer-busy`, `encryption-unavailable` |
+

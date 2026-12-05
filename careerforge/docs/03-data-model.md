@@ -11,6 +11,13 @@ Conventions:
 
 This is the logical schema. Phase migrations (`V1__…sql`, …) implement it incrementally.
 
+> **Phase 1 deviation.** The profile is stored as one validated JSONB document per profile
+> (`career_profiles.content`) with `profile_snapshots`, and the skill taxonomy is a versioned resource file rather than
+> the `skills` / `skill_relations` tables. The `employments`, `achievements`, `profile_skills`, `educations`,
+> `certifications`, `projects` and `career_tracks` tables below were **not** created. The reasons and the consequences
+> are in [ADR-002](adr/002-profile-aggregate-jsonb.md). The implemented schema is
+> `backend/src/main/resources/db/migration/V1__foundation.sql`.
+
 ## ER overview
 
 ```mermaid
