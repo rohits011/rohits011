@@ -22,7 +22,7 @@ flowchart LR
 ```
 
 Plan B, the fallback when Oracle resources are insufficient, is the same container on Google Cloud Run
-with a Neon Postgres database. See [07](07-infrastructure-deployment-cost.md#5-plan-b--fallback-deployment).
+with a Neon Postgres database. See [07](07-infrastructure-deployment-cost.md#5-plan-b-fallback-deployment).
 
 ## 2. Backend: modular monolith
 

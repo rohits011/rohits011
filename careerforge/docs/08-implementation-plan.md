@@ -119,6 +119,6 @@ written by hand and reviewed. The dataset is versioned with its own changelog.
 
 ## 6. What happens after approval
 
-1. Apply your answers to the decisions in [README](README.md#decisions-that-need-your-approval).
+1. Apply your answers to the decisions in [README](README.md#approved-decisions).
 2. Phase 1, step 1: the compatibility spike (ADR-001), reported back before the full build.
 3. Phase 1 build with the verification gate; report with test results.
