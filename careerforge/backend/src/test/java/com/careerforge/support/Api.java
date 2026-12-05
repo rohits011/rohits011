@@ -29,7 +29,7 @@ public final class Api {
         return auth(MockMvcRequestBuilders.patch(path, vars), uid).contentType(MediaType.APPLICATION_JSON).content(json);
     }
 
-    public static MockHttpServletRequestBuilder auth(MockHttpServletRequestBuilder b, String uid) {
+    public static <B extends org.springframework.test.web.servlet.request.AbstractMockHttpServletRequestBuilder<B>> B auth(B b, String uid) {
         return b.header(HttpHeaders.AUTHORIZATION, "Bearer " + TestTokens.token(uid));
     }
 

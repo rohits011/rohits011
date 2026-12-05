@@ -48,6 +48,13 @@ public final class GroundingVerifier {
         return Result.UNVERIFIED;
     }
 
+    /** Exact containment after normalisation; suitable for short values such as names, skills and e-mail addresses. */
+    public boolean containsExact(String value) {
+        if (value == null) return false;
+        String v = normalize(value);
+        return !v.isEmpty() && normalizedSource.contains(v);
+    }
+
     public boolean isGrounded(String quote) {
         return verify(quote) != Result.UNVERIFIED;
     }

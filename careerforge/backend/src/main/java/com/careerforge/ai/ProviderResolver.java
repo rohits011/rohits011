@@ -14,7 +14,10 @@ public class ProviderResolver {
     private final AiProperties props;
     private final SecretCipher cipher;
 
-    public ProviderResolver(AiProviderConfigRepository repo, AiProperties props, SecretCipher cipher) {
+    private final BaseUrlPolicy urlPolicy;
+
+    public ProviderResolver(AiProviderConfigRepository repo, AiProperties props, SecretCipher cipher, BaseUrlPolicy urlPolicy) {
+        this.urlPolicy = urlPolicy;
         this.repo = repo;
         this.props = props;
         this.cipher = cipher;
@@ -24,6 +27,11 @@ public class ProviderResolver {
         List<ResolvedProvider> out = new ArrayList<>();
         for (var r : repo.list(userId)) {
             if (!r.enabled()) continue;
+            try {
+                urlPolicy.validate(r.baseUrl()); // re-checked at call time: DNS may have changed since it was saved
+            } catch (RuntimeException e) {
+                continue;
+            }
             String key = r.keyCiphertext() == null ? null : cipher.decrypt(r.keyCiphertext(), aad(userId, r.id()));
             out.add(new ResolvedProvider("byok:" + r.id(), r.displayName(), r.kind(), r.baseUrl(), key, r.modelSmall(),
                     r.modelLarge(), r.supportsJsonSchema(), ResolvedProvider.KeySource.BYOK, r.priceIn(), r.priceOut(),

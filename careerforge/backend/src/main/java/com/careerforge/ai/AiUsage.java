@@ -35,7 +35,7 @@ public class AiUsage {
                     input_tokens, output_tokens, latency_ms, cache_hit, attempt, outcome, estimated_cost, created_at)
                 values (:id, :u, :task, :pid, :pv, :prov, :model, :ks, :in, :out, :lat, :hit, :att, :outcome, :cost, :now)""")
                 .param("id", Ids.newId()).param("u", e.userId()).param("task", e.task()).param("pid", e.promptId())
-                .param("pv", e.promptVersion()).param("prov", e.provider() == null ? "cache" : e.provider().name())
+                .param("pv", e.promptVersion()).param("prov", e.provider() == null ? "cache" : e.provider().id())
                 .param("model", e.model() == null ? "n/a" : e.model())
                 .param("ks", e.provider() != null && e.provider().keySource() == ResolvedProvider.KeySource.BYOK ? "byok" : "platform")
                 .param("in", e.inputTokens()).param("out", e.outputTokens()).param("lat", (int) e.latencyMs())
@@ -52,12 +52,12 @@ public class AiUsage {
                 .divide(BigDecimal.valueOf(1_000_000), 6, RoundingMode.HALF_UP);
     }
 
-    public long tokensToday(UUID userId, String keySource, String providerName) {
+    public long tokensToday(UUID userId, String keySource, String providerId) {
         Timestamp start = Timestamp.from(LocalDate.now(clock.withZone(ZoneOffset.UTC)).atStartOfDay().toInstant(ZoneOffset.UTC));
         return jdbc.sql("""
                 select coalesce(sum(coalesce(input_tokens,0) + coalesce(output_tokens,0)), 0) from ai_usage_logs
-                where user_id = :u and key_source = :ks and created_at >= :start and (:prov is null or provider = :prov)""")
-                .param("u", userId).param("ks", keySource).param("start", start).param("prov", providerName)
+                where user_id = :u and key_source = :ks and created_at >= :start and (cast(:prov as text) is null or provider = cast(:prov as text))""")
+                .param("u", userId).param("ks", keySource).param("start", start).param("prov", providerId)
                 .query(Long.class).single();
     }
 

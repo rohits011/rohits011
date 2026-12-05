@@ -67,6 +67,12 @@ public class AiProviderConfigRepository {
         return rowId;
     }
 
+    public void clearKey(UUID userId, UUID id) {
+        jdbc.sql("update ai_provider_configs set api_key_ciphertext = null, api_key_last4 = null, updated_at = :now "
+                        + "where user_id = :u and id = :id")
+                .param("now", Timestamp.from(clock.instant())).param("u", userId).param("id", id).update();
+    }
+
     public boolean delete(UUID userId, UUID id) {
         return jdbc.sql("delete from ai_provider_configs where user_id = :u and id = :id")
                 .param("u", userId).param("id", id).update() == 1;
