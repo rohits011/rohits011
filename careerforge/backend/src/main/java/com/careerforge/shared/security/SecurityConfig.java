@@ -89,7 +89,7 @@ public class SecurityConfig {
         cfg.setAllowedOrigins(props.cors().allowedOrigins());
         cfg.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
         cfg.setAllowedHeaders(List.of("Authorization", "Content-Type", "If-Match", "X-Request-Id"));
-        cfg.setExposedHeaders(List.of("ETag", "X-Request-Id", "Retry-After", "Content-Disposition"));
+        cfg.setExposedHeaders(List.of("ETag", "X-Request-Id", "Retry-After", "Content-Disposition", "X-Page-Count"));
         cfg.setMaxAge(3600L);
         UrlBasedCorsConfigurationSource src = new UrlBasedCorsConfigurationSource();
         src.registerCorsConfiguration("/api/**", cfg);
