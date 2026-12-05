@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CareerForge — Oracle VM inspection (READ-ONLY).
+# CareerForge — Oracle VM inspection (READ-ONLY). Not needed with the Resource Manager stack (see docs/deploy.md).
 # Run on the Oracle VM:   bash inspect.sh > careerforge-inspect.txt 2>&1
 # It changes nothing on the server. Review the output before sharing it:
 # it contains hostnames and IP addresses; redact anything you consider sensitive.

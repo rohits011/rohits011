@@ -26,6 +26,7 @@ Read this before relying on any step below.
 | The `prod` profile refuses the Auth-emulator switch, static test keys and private-network AI endpoints | Pushing to GHCR / Artifact Registry |
 | `prepare-hosting.mjs` output: `config.json`, CSP additions, Cloud Run rewrite, input validation | Cloud Run, Neon, and the Hosting → Cloud Run rewrite |
 | Memory at idle after the smoke test: API ≈ 350–380 MiB, PostgreSQL ≈ 45 MiB, nginx ≈ 7 MiB | Backups and a restore drill (Phase 5) |
+| `bootstrap.sh` syntax, and its firewall-rules edit on a copy of Oracle's default rules file | The Resource Manager stack (Terraform was not available here to validate it) and a full `bootstrap.sh` run on a real VM |
 
 ## 1. Firebase project (both plans)
 
@@ -68,6 +69,46 @@ Pin a specific tag (the commit hash) in production instead of `latest`, so a dep
 a one-line change.
 
 ## 3. Plan A: Oracle Cloud VM
+
+### 3.0 Automated setup (recommended)
+
+`infra/oracle/careerforge-stack.zip` is an OCI **Resource Manager** stack (Terraform, sources in
+`infra/oracle/stack/`). Oracle runs it inside your own account, so no API keys leave Oracle. It creates:
+
+- a VCN with a public subnet, with ports 22, 80 and 443 open;
+- one Ampere A1 Ubuntu 24.04 server (1 OCPU, 6 GB and a 50 GB disk by default).
+
+On first boot the server clones this repository and runs `infra/oracle/bootstrap.sh`, which does sections 3.1–3.5
+for you:
+
+- OS updates, SSH hardening, fail2ban, automatic security updates and swap;
+- opens the host firewall and installs Docker;
+- generates the secrets on the server, so they never leave it;
+- builds the API image on the server;
+- retries every 5 minutes until your domain points at the server, then gets the certificate and starts the stack;
+- schedules certificate renewal.
+
+1. Switch the Oracle console to your **home region**; Always Free resources exist only there. Then open
+   **Resource Manager → Stacks → Create stack** (<https://cloud.oracle.com/resourcemanager/stacks/create>). Choose
+   **My configuration → .zip file**, upload `careerforge-stack.zip`, and click Next.
+2. Fill in your SSH public key, the API host name (e.g. `api.example.com`), an e-mail address for Let's Encrypt and
+   the Firebase project ID. The defaults are fine for the rest. Tick **Run apply** and click Create.
+3. When the job succeeds, its **Outputs** show the server's IP. Create a DNS **A record** for the API host name
+   pointing at that IP.
+4. Wait 15–25 minutes for the first boot (packages, Docker, image build). The server then picks up DNS within
+   5 minutes of it resolving. Follow along with `ssh ubuntu@<ip> sudo tail -f /var/log/careerforge-bootstrap.log`.
+   It is done when `https://<api-host>/actuator/health` returns `{"status":"UP"}`.
+
+Later deploys: `ssh ubuntu@<ip> sudo careerforge-update` pulls the configured branch, rebuilds and restarts. Settings
+live in `/etc/careerforge/stack.env` on the server; after editing it, run `sudo bash
+/opt/careerforge/src/careerforge/infra/oracle/bootstrap.sh`. Changing the stack's variables later does not touch
+the running server (the instance ignores metadata changes, so it is never re-created and the database is never lost).
+The boot volume is preserved even if the instance is terminated.
+
+If **Apply** fails with *Out of host capacity*, A1 capacity in that availability domain is exhausted. Pick another
+availability domain in the stack's variables (Edit stack) or retry later.
+
+After changing anything in `infra/oracle/stack/`, rebuild the zip with `python3 infra/oracle/package-stack.py`.
 
 ### 3.1 The VM
 
