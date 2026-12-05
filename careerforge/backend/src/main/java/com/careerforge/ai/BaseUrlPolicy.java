@@ -7,20 +7,32 @@ import java.net.InetAddress;
 import java.net.URI;
 import java.net.UnknownHostException;
 import java.util.Locale;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
+import org.springframework.core.env.Profiles;
 import org.springframework.stereotype.Component;
 
 /**
  * SSRF guard for user-supplied provider base URLs: HTTPS only, no credentials in the URL, and every resolved
  * address must be public. Checked when a provider is saved and again before each call (DNS can change).
  * Local endpoints (e.g. Ollama on a developer machine) require {@code careerforge.ai.allow-private-base-urls=true},
- * which must never be set in production.
+ * which the application refuses under the {@code prod} profile.
  */
 @Component
 public class BaseUrlPolicy {
     private final boolean allowPrivate;
 
-    public BaseUrlPolicy(@Value("${careerforge.ai.allow-private-base-urls:false}") boolean allowPrivate) {
+    @Autowired
+    public BaseUrlPolicy(@Value("${careerforge.ai.allow-private-base-urls:false}") boolean allowPrivate, Environment env) {
+        this(allowPrivate);
+        if (allowPrivate && env.acceptsProfiles(Profiles.of("prod"))) {
+            throw new IllegalStateException("careerforge.ai.allow-private-base-urls must not be enabled in prod");
+        }
+    }
+
+    /** For tests and code outside Spring; does not check the active profile. */
+    public BaseUrlPolicy(boolean allowPrivate) {
         this.allowPrivate = allowPrivate;
     }
 

@@ -70,8 +70,8 @@ AI features need a verified e-mail, consent in **Settings**, and a provider. Add
 with `CF_KEY_ENCRYPTION_KEY` and are never shown again.
 
 Provider URLs must be public HTTPS addresses. For a local model server (for example Ollama at
-`http://localhost:11434/v1`) start the API with `--careerforge.ai.allow-private-base-urls=true`; this switch exists
-for development and tests only and must never be set in production.
+`http://localhost:11434/v1`) start the API with `--careerforge.ai.allow-private-base-urls=true`; this switch is for
+development and tests only, and the API refuses to start with it under the `prod` profile.
 
 A platform-wide provider (paid by the operator, subject to the daily token quota) can be configured instead:
 
@@ -123,7 +123,7 @@ See [web/e2e/README.md](../web/e2e/README.md).
 | `careerforge.limits.*` | 5 MB upload, 10 pages, 50 000 chars, 120 req/min, 2 concurrent PDF renders | Abuse and resource limits |
 | `careerforge.jobs.enabled` | `true` | Background job worker (tests disable it and drain the queue explicitly) |
 | `careerforge.auth.emulator` | `false` | Accept Auth-emulator tokens. Development only; refused under the `prod` profile |
-| `careerforge.ai.allow-private-base-urls` | `false` | Allow `http` and private-network AI endpoints. Development and tests only |
+| `careerforge.ai.allow-private-base-urls` | `false` | Allow `http` and private-network AI endpoints. Development only; refused under the `prod` profile |
 
 In containers, secrets can be supplied as files instead of environment variables through Spring Boot's config tree
 (`SPRING_CONFIG_IMPORT=optional:configtree:/run/secrets/`, one file per property, e.g.

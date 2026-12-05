@@ -44,4 +44,14 @@ class BaseUrlPolicyTest {
     void devModeAllowsLocalHttp() {
         assertThat(new BaseUrlPolicy(true).validate("http://127.0.0.1:11434/v1")).isEqualTo("http://127.0.0.1:11434/v1");
     }
+
+    @org.junit.jupiter.api.Test
+    void devModeIsRefusedUnderProdProfile() {
+        var prod = new org.springframework.mock.env.MockEnvironment();
+        prod.setActiveProfiles("prod");
+        assertThatThrownBy(() -> new BaseUrlPolicy(true, prod)).isInstanceOf(IllegalStateException.class);
+        assertThat(new BaseUrlPolicy(false, prod).validate("https://8.8.8.8/v1/")).isEqualTo("https://8.8.8.8/v1");
+        assertThat(new BaseUrlPolicy(true, new org.springframework.mock.env.MockEnvironment())
+                .validate("http://127.0.0.1:11434/v1")).isEqualTo("http://127.0.0.1:11434/v1");
+    }
 }
