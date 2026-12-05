@@ -145,6 +145,7 @@ create index ai_usage_logs_user_idx on ai_usage_logs (user_id, created_at desc);
 
 create table ai_result_cache (
     cache_key   text primary key,
+    user_id     uuid references users (id) on delete cascade, -- set for results derived from personal data
     task        text not null,
     result      jsonb not null,
     meta        jsonb not null,
