@@ -108,6 +108,7 @@ public class AiTaskRunner {
             String model = provider.model(prompt.tier());
             List<Message> messages = base;
             int totalIn = 0, totalOut = 0;
+            Parsed<T> lastSemanticOnly = null;
             for (int attempt = 1; attempt <= 1 + props.maxRepairAttempts(); attempt++) {
                 long t0 = System.nanoTime();
                 ChatResult res;
@@ -127,7 +128,7 @@ public class AiTaskRunner {
                 Parsed<T> parsed = parse(res.content(), prompt, task);
                 usage.record(new AiUsage.Entry(task.userId(), task.taskName(), task.promptId(), prompt.versionTag(), provider,
                         model, res.inputTokens(), res.outputTokens(), elapsed(t0), false, attempt,
-                        parsed.errors().isEmpty() ? "ok" : "invalid_output"));
+                        parsed.errors().isEmpty() ? "ok" : parsed.value() != null ? "post_check_failed" : "invalid_output"));
                 if (parsed.errors().isEmpty()) {
                     var meta = new AiOutcome.Meta(task.promptId(), prompt.versionTag(), provider.name(), model,
                             provider.keySource().name().toLowerCase(), totalIn, totalOut, attempt, false);
@@ -136,9 +137,15 @@ public class AiTaskRunner {
                     }
                     return new AiOutcome<>(parsed.value(), meta);
                 }
+                if (parsed.value() != null) lastSemanticOnly = parsed;
                 lastFailure = "The AI response did not match the required format after " + attempt + " attempt(s).";
                 messages = OpenAiCompatibleAdapter.repairMessages(base, truncate(res.content(), 6000),
                         String.join("\n", parsed.errors().subList(0, Math.min(20, parsed.errors().size()))));
+            }
+            if (task.acceptUnresolvedPostCheck() && lastSemanticOnly != null) {
+                var meta = new AiOutcome.Meta(task.promptId(), prompt.versionTag(), provider.name(), model,
+                        provider.keySource().name().toLowerCase(), totalIn, totalOut, 1 + props.maxRepairAttempts(), false);
+                return new AiOutcome<>(lastSemanticOnly.value(), meta, lastSemanticOnly.errors());
             }
         }
         throw AiException.failed(lastFailure == null ? "No usable AI provider." : lastFailure);
@@ -182,8 +189,9 @@ public class AiTaskRunner {
         }
         List<String> semantic = new ArrayList<>();
         for (ConstraintViolation<T> v : validator.validate(value)) semantic.add(v.getPropertyPath() + ": " + v.getMessage());
-        if (semantic.isEmpty()) semantic.addAll(task.postCheck().apply(value));
-        return new Parsed<>(semantic.isEmpty() ? value : null, tree, semantic);
+        if (!semantic.isEmpty()) return new Parsed<>(null, tree, semantic);
+        // value is schema- and bean-valid here; post-check problems keep it so lenient tasks can use it
+        return new Parsed<>(value, tree, task.postCheck().apply(value));
     }
 
     static String stripFences(String s) {

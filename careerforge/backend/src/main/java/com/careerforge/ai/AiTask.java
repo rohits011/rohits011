@@ -14,14 +14,25 @@ import java.util.function.Function;
  * @param postCheck        semantic checks beyond the JSON schema; returned messages are fed back in a repair attempt
  */
 public record AiTask<T>(UUID userId, String taskName, String promptId, Map<String, String> vars, Class<T> resultType,
-                        String inputFingerprint, Duration cacheTtl, Function<T, List<String>> postCheck) {
+                        String inputFingerprint, Duration cacheTtl, Function<T, List<String>> postCheck,
+                        boolean acceptUnresolvedPostCheck) {
 
     public static <T> AiTask<T> of(UUID userId, String promptId, Map<String, String> vars, Class<T> type,
                                    String inputFingerprint, Duration cacheTtl) {
-        return new AiTask<>(userId, promptId, promptId, vars, type, inputFingerprint, cacheTtl, r -> List.of());
+        return new AiTask<>(userId, promptId, promptId, vars, type, inputFingerprint, cacheTtl, r -> List.of(), false);
     }
 
     public AiTask<T> withPostCheck(Function<T, List<String>> check) {
-        return new AiTask<>(userId, taskName, promptId, vars, resultType, inputFingerprint, cacheTtl, check);
+        return new AiTask<>(userId, taskName, promptId, vars, resultType, inputFingerprint, cacheTtl, check,
+                acceptUnresolvedPostCheck);
+    }
+
+    /**
+     * When post-check problems remain after the last repair attempt, return the (schema-valid) result with the
+     * problems listed in {@link AiOutcome#unresolved()} instead of failing. The caller must then handle them,
+     * e.g. by falling back to the original text for each rejected item. Such results are never cached.
+     */
+    public AiTask<T> acceptingUnresolved() {
+        return new AiTask<>(userId, taskName, promptId, vars, resultType, inputFingerprint, cacheTtl, postCheck, true);
     }
 }

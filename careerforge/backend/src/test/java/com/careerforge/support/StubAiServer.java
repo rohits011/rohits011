@@ -24,6 +24,7 @@ public final class StubAiServer implements AutoCloseable {
             requests.add(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
             authHeaders.add(ex.getRequestHeaders().getFirst("Authorization"));
             Reply r = replies.pollFirst();
+            if (r == null && dynamic != null) r = completion(dynamic.apply(requests.get(requests.size() - 1)), 500, 300);
             if (r == null) r = new Reply(500, "{\"error\":\"no scripted reply\"}");
             byte[] b = r.body().getBytes(StandardCharsets.UTF_8);
             ex.getResponseHeaders().add("Content-Type", "application/json");
@@ -39,13 +40,20 @@ public final class StubAiServer implements AutoCloseable {
     }
 
     /** Queues a successful completion whose message content is {@code content}. */
+    /** Used when no scripted reply is queued: computes the message content from the raw request body. */
+    public volatile java.util.function.Function<String, String> dynamic;
+
     public StubAiServer replyContent(String content, int promptTokens, int completionTokens) {
+        replies.add(completion(content, promptTokens, completionTokens));
+        return this;
+    }
+
+    private static Reply completion(String content, int promptTokens, int completionTokens) {
         var json = tools.jackson.databind.json.JsonMapper.builder().build();
         var root = json.createObjectNode();
         root.putArray("choices").addObject().putObject("message").put("role", "assistant").put("content", content);
         root.putObject("usage").put("prompt_tokens", promptTokens).put("completion_tokens", completionTokens);
-        replies.add(new Reply(200, json.writeValueAsString(root)));
-        return this;
+        return new Reply(200, json.writeValueAsString(root));
     }
 
     public StubAiServer replyStatus(int status) {
@@ -54,6 +62,7 @@ public final class StubAiServer implements AutoCloseable {
     }
 
     public void reset() {
+        dynamic = null;
         replies.clear();
         requests.clear();
         authHeaders.clear();
