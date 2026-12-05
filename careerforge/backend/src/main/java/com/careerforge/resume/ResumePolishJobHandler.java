@@ -104,8 +104,12 @@ class ResumePolishJobHandler implements JobHandler {
         var result = mapper.createObjectNode();
         result.put("resumeId", resumeId.toString());
         result.put("versionId", saved.id().toString());
-        result.put("bulletsRewritten", rewritten.size());
-        result.put("bulletsKeptOriginal", catalog.bulletFacts().size() - rewritten.size());
+        // count only lines whose wording actually changed; an accepted but identical line is not a rewrite
+        Map<UUID, String> originals = new HashMap<>();
+        catalog.bulletFacts().forEach(f -> originals.put(f.factId(), f.text().strip()));
+        long changed = rewritten.entrySet().stream().filter(e -> !e.getValue().equals(originals.get(e.getKey()))).count();
+        result.put("bulletsRewritten", changed);
+        result.put("bulletsKeptOriginal", catalog.bulletFacts().size() - changed);
         result.put("summaryWritten", summary != null);
         result.set("rejected", mapper.valueToTree(rejected));
         result.set("ai", mapper.valueToTree(outcome.meta()));

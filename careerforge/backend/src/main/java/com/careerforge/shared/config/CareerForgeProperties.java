@@ -5,8 +5,13 @@ import java.util.List;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.bind.DefaultValue;
 
+/**
+ * Application settings. Every nested section carries an empty {@link DefaultValue} so it is created with its defaults
+ * when the section is absent from the configuration (otherwise Spring binds it as {@code null}).
+ */
 @ConfigurationProperties("careerforge")
-public record CareerForgeProperties(Auth auth, Cors cors, Limits limits, Crypto crypto) {
+public record CareerForgeProperties(@DefaultValue Auth auth, @DefaultValue Cors cors, @DefaultValue Limits limits,
+                                    @DefaultValue Crypto crypto) {
 
     /**
      * @param firebaseProjectId Firebase project id; tokens must carry it as audience.

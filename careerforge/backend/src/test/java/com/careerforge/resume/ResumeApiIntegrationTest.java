@@ -206,7 +206,9 @@ class ResumeApiIntegrationTest {
         assertThat(stub.requests).hasSize(3); // first answer + 2 regeneration requests with the violations
         assertThat(stub.requests.get(1)).contains("45").contains("Google");
         assertThat(stub.requests.get(0)).contains("\"model\":\"l\""); // polish uses the large tier
-        assertThat(job.at("/result/bulletsKeptOriginal").asInt()).isEqualTo(2);
+        // 6 bullets: 1 accepted rewrite, 2 rejected (fall back to the fact), 3 returned unchanged (not counted as rewrites)
+        assertThat(job.at("/result/bulletsRewritten").asInt()).isEqualTo(1);
+        assertThat(job.at("/result/bulletsKeptOriginal").asInt()).isEqualTo(5);
         assertThat(job.at("/result/summaryWritten").asBoolean()).isFalse();
         assertThat(job.at("/result/rejected").toString()).contains("45%").contains("Google").contains("Rust");
 

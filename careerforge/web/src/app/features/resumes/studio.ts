@@ -198,10 +198,7 @@ export class StudioPage {
         this.job.set(j);
         if (j.status !== 'succeeded') return;
         const res = j.result ?? {};
-        const parts = [`${res.bulletsRewritten ?? 0} bullet(s) reworded`];
-        if (res.bulletsKeptOriginal) parts.push(`${res.bulletsKeptOriginal} kept as written`);
-        if (res.summaryWritten) parts.push('summary written');
-        this.notify.info(`AI polish finished: ${parts.join(', ')}. Changes that added unsupported facts were rejected.`);
+        this.notify.info(polishMessage(res));
         this.job.set(null);
         if (res.versionId) {
           this.dirty.set(false);
@@ -231,4 +228,15 @@ export class StudioPage {
       this.exporting.set(null);
     }
   }
+}
+
+/** Summarises a polish job result; it reports only what actually changed. */
+export function polishMessage(res: { bulletsRewritten?: number; bulletsKeptOriginal?: number; summaryWritten?: boolean; rejected?: string[] }): string {
+  const parts = [res.bulletsRewritten ? `${res.bulletsRewritten} bullet(s) reworded` : 'no bullet wording changed'];
+  if (res.bulletsKeptOriginal) parts.push(`${res.bulletsKeptOriginal} kept as written`);
+  if (res.summaryWritten) parts.push('summary written');
+  let msg = `AI polish finished: ${parts.join(', ')}.`;
+  const n = res.rejected?.length ?? 0;
+  if (n) msg += ` ${n} suggestion(s) were rejected because they added details not in your profile.`;
+  return msg;
 }
